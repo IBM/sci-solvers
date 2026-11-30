@@ -45,6 +45,33 @@ in an output-owned Triton kernel, avoiding excitation-by-spectator intermediates
 It supports full, owned-row, structural and staged tile layouts. Both options
 are disabled by default and can be enabled independently or together.
 
+`fused_plan_construction=True` is another opt-in in `gdb_kwargs`, requiring an
+enabled transition cache. On cold cache misses, one Triton kernel reads the
+moving-spin strings and ERI and produces the exact same-spin doubles factors
+and spectator XOR masks. This replaces determinant interleaving and the
+per-orbital PyTorch operations used by the ordinary constructor. It supports
+real FP32/FP64, dense or compact ERIs with their actual strides, and strings
+spanning multiple 64-bit limbs. NVIDIA builds reuse the native `popc.b64`
+primitive.
+
+```python
+gdb_kwargs = {
+    "block_matvec": "on",
+    "transition_cache_bytes": "auto",
+    "transition_workspace_bytes": 16 << 20,
+    "fused_plan_construction": True,
+}
+```
+
+The fused builder keeps the ordinary constructor's move batch size. Its
+factor/mask output chunks fit within `transition_workspace_bytes` and are
+released after copying into the CPU plan. CSR grouping, move enumeration,
+cache admission/content checks, CPU payload size and warm plan application
+retain their existing behavior. Entries that cannot be admitted use the
+ordinary uncached path. This option targets cold construction time and its
+temporary GPU allocations; an already-cached plan skips construction entirely.
+It is disabled by default and its GPU performance remains unmeasured.
+
 The cache is scoped to one fixed-basis solve. Content hashes validate regenerated
 move tables and moving-spin strings. ERI replacement or in-place modification
 invalidates cached factors. Full, local, structural and staged-tile block layouts
@@ -63,6 +90,10 @@ invalidations, evictions, peak resident payload, observed working-set bytes and 
 through their `_transition_cache.stats()` method. Cache bytes exclude Python
 metadata, total process RSS and construction temporaries; uploaded bytes count
 the active plans copied on cache hits.
+Fused construction additionally reports `fused_construction_chunks`,
+`fused_construction_moves` and `gpu_peak_construction_bytes`. The last counter
+bounds the factor/mask output payload of one construction chunk, not total GPU
+memory.
 
 ## Existing prototype evidence
 
@@ -100,5 +131,6 @@ The 1M/10M full-diagonalization speedup, convergence, CPU/GPU peaks and actual
 multi-GPU performance remain unverified.
 
 The first end-to-end grid and submission/report commands are documented in
-[triton_gdb](../../triton_gdb/README.md). Fused factor/plan construction is not
-implemented by this feature; factors and masks still use chunked PyTorch work.
+[triton_gdb](../../triton_gdb/README.md). The first grid uses the ordinary
+PyTorch constructor; fused factor/mask construction is available as an explicit
+opt-in for subsequent experiments.

@@ -34,10 +34,12 @@ from torch_sci_solver.torch_impl.mult_pair_blocks_triton import (  # noqa: E402
     _launch_transition_plan,
 )
 from torch_sci_solver.torch_impl.mult_pairs import (  # noqa: E402
+    make_diag_terms_pair_local,
     make_diag_terms_pair_torch,
     mult_pair_torch,
 )
 from torch_sci_solver.torch_impl.pair_tiles import pair_tile_bounds  # noqa: E402
+from torch_sci_solver.torch_impl.pairs import StructuralPairBasis  # noqa: E402
 from torch_sci_solver.torch_impl.transition_plans import _TransitionPlanCache  # noqa: E402
 
 pytestmark = pytest.mark.gpu
@@ -82,13 +84,20 @@ def test_plan_sign_matches_integer_popcount(
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("basis_name", ["full_product", "tier", "structural"])
-def test_changing_vectors_full_and_local(dtype: torch.dtype, basis_name: str) -> None:
+@pytest.mark.parametrize("fused_plan", [False, True])
+def test_changing_vectors_full_and_local(
+    dtype: torch.dtype, basis_name: str, fused_plan: bool
+) -> None:
     """Full, structural and owned-row plans reuse exact factors for fresh vectors."""
     device = _cuda()
     basis, norb = _basis(basis_name, device)
     helpers = _helpers(basis, norb, device)
     integrals = _integrals(norb, device, dtype)
-    hii = make_diag_terms_pair_torch(basis, norb, integrals)
+    if isinstance(basis, StructuralPairBasis):
+        alpha, beta = basis.pair_strings(torch.arange(basis.n_pairs, device=device))
+        hii = make_diag_terms_pair_local(alpha, beta, norb, integrals)
+    else:
+        hii = make_diag_terms_pair_torch(basis, norb, integrals)
     bounds = partition_vector(basis.n_pairs, 1, 0)
     local = LocalPairOperator(
         hii,
@@ -100,9 +109,10 @@ def test_changing_vectors_full_and_local(dtype: torch.dtype, basis_name: str) ->
         triton_matvec=True,
         transition_cache_bytes=1 << 20,
         transition_workspace_bytes=128,
+        fused_plan_construction=fused_plan,
         fused_singles=True,
     )
-    cache = _TransitionPlanCache(1 << 20, 128)
+    cache = _TransitionPlanCache(1 << 20, 128, fused_plan_construction=fused_plan)
     tolerance = 2e-5 if dtype == torch.float32 else 1e-12
     for seed in (0, 1, 2):
         x = _randn(basis.n_pairs, dtype, device, seed)
@@ -122,11 +132,17 @@ def test_changing_vectors_full_and_local(dtype: torch.dtype, basis_name: str) ->
         torch.testing.assert_close(local(x), expected, atol=tolerance, rtol=tolerance)
     assert cache.hits > 0 and local._transition_cache.hits > 0
     assert cache.used_bytes <= cache.budget_bytes
+    if fused_plan:
+        assert cache.fused_construction_moves > 0
+        assert cache.peak_construction_bytes <= 128
     assert all(value.device.type == "cpu" for plan in cache.entries.values() for value in plan)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_changing_vectors_staged_tiles(dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fused_plan", [False, True])
+def test_changing_vectors_staged_tiles(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch, fused_plan: bool
+) -> None:
     """Simulated peer stages preserve source strides and rank-local cache ownership."""
     device = _cuda()
     basis, norb = _basis("full_product", device)
@@ -151,6 +167,7 @@ def test_changing_vectors_staged_tiles(dtype: torch.dtype, monkeypatch: pytest.M
                 triton_matvec=True,
                 transition_cache_bytes=1 << 20,
                 transition_workspace_bytes=128,
+                fused_plan_construction=fused_plan,
                 fused_singles=True,
             )
         )
@@ -173,6 +190,8 @@ def test_changing_vectors_staged_tiles(dtype: torch.dtype, monkeypatch: pytest.M
             torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
     assert len({id(op._transition_cache) for op in operators}) == len(operators)
     assert sum(op._transition_cache.hits for op in operators) > 0
+    if fused_plan:
+        assert sum(op._transition_cache.fused_construction_moves for op in operators) > 0
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

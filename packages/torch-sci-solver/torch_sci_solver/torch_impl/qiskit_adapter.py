@@ -2168,6 +2168,7 @@ GDB_KWARG_DEFAULTS: dict[str, Any] = {
     "transition_cache_bytes": None,
     "transition_noncache_peak_bytes": 0,
     "fused_singles": False,
+    "fused_plan_construction": False,
     "transition_workspace_bytes": None,
     "needed_staging": "auto",
     "tile_move_cache_bytes": None,
@@ -2221,6 +2222,10 @@ def _validate_gdb_kwargs(gdb_kwargs: "Optional[dict[str, Any]]", *, mode: str) -
         raise ValueError("transition_workspace_bytes requires a positive transition_cache_bytes")
     if not isinstance(out["fused_singles"], bool):
         raise ValueError("fused_singles must be a bool")
+    if not isinstance(out["fused_plan_construction"], bool):
+        raise ValueError("fused_plan_construction must be a bool")
+    if out["fused_plan_construction"] and not out["transition_cache_bytes"]:
+        raise ValueError("fused_plan_construction requires a positive transition_cache_bytes")
     mode_flag = out["block_matvec"]
     if isinstance(mode_flag, bool):
         out["block_matvec"] = "on" if mode_flag else "off"
@@ -2655,6 +2660,13 @@ class TorchSCISolver:
                               ``fused_singles`` — opt-in real CUDA Triton kernel
                               that contracts singles directly into owned output
                               elements without excitation-by-spectator tensors.
+
+                              ``fused_plan_construction`` — opt-in Triton kernel
+                              that constructs doubles factors and spectator
+                              masks directly from moving-spin strings. Requires
+                              an enabled transition cache. GPU output chunks
+                              obey ``transition_workspace_bytes``; CPU plan
+                              storage and the application kernel are unchanged.
             seed_strategy:    which determinant to place at index 0 of the
                               basis — i.e., which determinant Davidson seeds
                               its initial vector ``W = [1, 0, ..., 0]`` on.
@@ -10201,6 +10213,7 @@ class TorchSCISolver:
                     move_cache_bytes=self.gdb_kwargs["move_cache_bytes"],
                     transition_cache_bytes=self.gdb_kwargs["transition_cache_bytes"],
                     transition_workspace_bytes=self.gdb_kwargs["transition_workspace_bytes"],
+                    fused_plan_construction=self.gdb_kwargs["fused_plan_construction"],
                     fused_singles=self.gdb_kwargs["fused_singles"],
                     needed_staging=self.gdb_kwargs["needed_staging"],
                     triton_matvec=self.matvec_impl == "triton",
@@ -10268,6 +10281,7 @@ class TorchSCISolver:
                     move_cache_bytes=self.gdb_kwargs["move_cache_bytes"],
                     transition_cache_bytes=self.gdb_kwargs["transition_cache_bytes"],
                     transition_workspace_bytes=self.gdb_kwargs["transition_workspace_bytes"],
+                    fused_plan_construction=self.gdb_kwargs["fused_plan_construction"],
                     fused_singles=self.gdb_kwargs["fused_singles"],
                 )
                 if self.apply_ab_projection:
@@ -10585,6 +10599,7 @@ class TorchSCISolver:
                 self.gdb_kwargs["transition_workspace_bytes"],
                 triton_matvec=self.matvec_impl == "triton",
                 dtype=integrals.I2_eri.dtype,
+                fused_plan_construction=self.gdb_kwargs["fused_plan_construction"],
             )
         )
 

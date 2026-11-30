@@ -223,6 +223,9 @@ def test_host_launch_reuses_plan_for_new_vector(monkeypatch: pytest.MonkeyPatch)
         {"transition_workspace_bytes": 16},
         {"transition_cache_bytes": 16, "transition_workspace_bytes": 0},
         {"transition_cache_bytes": 16, "block_matvec": "off"},
+        {"fused_plan_construction": True},
+        {"transition_cache_bytes": 0, "fused_plan_construction": True},
+        {"transition_cache_bytes": 16, "fused_plan_construction": "yes"},
     ],
 )
 def test_configuration_rejects_ignored_or_invalid_budgets(options: dict) -> None:
@@ -235,6 +238,10 @@ def test_cache_factory_keeps_default_off_and_rejects_other_backends() -> None:
     """The CPU cache is an explicit real-Triton opt-in, independent of GPU move-table memos."""
     assert _make_transition_cache(None, None, triton_matvec=False, dtype=torch.float64) is None
     assert _make_transition_cache(0, None, triton_matvec=False, dtype=torch.complex128) is None
+    with pytest.raises(ValueError, match="positive transition_cache_bytes"):
+        _make_transition_cache(
+            None, None, triton_matvec=True, dtype=torch.float64, fused_plan_construction=True
+        )
     for triton, dtype in ((False, torch.float64), (True, torch.complex128)):
         with pytest.raises(ValueError, match="real fp32/fp64"):
             _make_transition_cache(1024, None, triton_matvec=triton, dtype=dtype)
@@ -252,9 +259,15 @@ def test_solver_rejects_cpu_cache_request_before_solving() -> None:
             gdb_kwargs={"block_matvec": "on", "transition_cache_bytes": 1024},
         )
     opts = _validate_gdb_kwargs(
-        {"transition_cache_bytes": 1024, "transition_workspace_bytes": 128}, mode="gdb"
+        {
+            "transition_cache_bytes": 1024,
+            "transition_workspace_bytes": 128,
+            "fused_plan_construction": True,
+        },
+        mode="gdb",
     )
     assert opts["transition_cache_bytes"] == 1024 and opts["transition_workspace_bytes"] == 128
+    assert opts["fused_plan_construction"] is True
     with pytest.raises(ValueError, match="no effect"):
         _validate_gdb_kwargs({"transition_cache_bytes": 1024}, mode="tpb")
 

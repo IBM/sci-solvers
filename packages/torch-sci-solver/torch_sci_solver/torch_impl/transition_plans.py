@@ -27,9 +27,14 @@ def _make_transition_cache(
     *,
     triton_matvec: bool,
     dtype: torch.dtype,
+    fused_plan_construction: bool = False,
 ) -> _TransitionPlanCache | None:
     """Reject unsupported opt-ins and leave ordinary matvecs without cache state."""
     cpu_bytes = 1 if budget_bytes == "auto" else (0 if budget_bytes is None else int(budget_bytes))
+    if not isinstance(fused_plan_construction, bool):
+        raise ValueError("fused_plan_construction must be a bool")
+    if fused_plan_construction and cpu_bytes == 0:
+        raise ValueError("fused_plan_construction requires a positive transition_cache_bytes")
     if cpu_bytes < 0:
         raise ValueError("transition_cache_bytes must be >= 0 or None")
     if gpu_budget_bytes is not None and (cpu_bytes == 0 or int(gpu_budget_bytes) <= 0):
@@ -41,6 +46,7 @@ def _make_transition_cache(
     return _TransitionPlanCache(
         budget_bytes if budget_bytes == "auto" else cpu_bytes,
         _DEFAULT_GPU_BYTES if gpu_budget_bytes is None else int(gpu_budget_bytes),
+        fused_plan_construction=fused_plan_construction,
     )
 
 
@@ -55,7 +61,13 @@ class _TransitionPlanCache:
     not enumeration, construction or total solver memory.
     """
 
-    def __init__(self, budget_bytes: int | str, gpu_budget_bytes: int = _DEFAULT_GPU_BYTES) -> None:
+    def __init__(
+        self,
+        budget_bytes: int | str,
+        gpu_budget_bytes: int = _DEFAULT_GPU_BYTES,
+        *,
+        fused_plan_construction: bool = False,
+    ) -> None:
         """Configure independent CPU residency and active GPU plan limits."""
         if (budget_bytes != "auto" and int(budget_bytes) < 0) or int(gpu_budget_bytes) <= 0:
             raise ValueError("transition cache bytes must be >= 0 and GPU bytes must be > 0")
@@ -64,6 +76,9 @@ class _TransitionPlanCache:
         self.demand: dict[bytes, int] = {}
         self.peak_bytes = self.peak_upload_bytes = self.evictions = 0
         self.gpu_budget_bytes = int(gpu_budget_bytes)
+        self.fused_plan_construction = fused_plan_construction
+        self.fused_construction_chunks = self.fused_construction_moves = 0
+        self.peak_construction_bytes = 0
         self.entries: dict[bytes, _Plan] = {}
         self.used_bytes = 0
         self.hits = self.misses = self.skipped = self.invalidations = 0
@@ -221,6 +236,10 @@ class _TransitionPlanCache:
             "skipped": self.skipped,
             "invalidations": self.invalidations,
             "uploaded_bytes": self.uploaded_bytes,
+            "fused_plan_construction": int(self.fused_plan_construction),
+            "fused_construction_chunks": self.fused_construction_chunks,
+            "fused_construction_moves": self.fused_construction_moves,
+            "gpu_peak_construction_bytes": self.peak_construction_bytes,
         }
 
 
