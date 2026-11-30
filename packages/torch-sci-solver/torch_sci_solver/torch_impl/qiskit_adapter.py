@@ -2165,6 +2165,10 @@ GDB_KWARG_DEFAULTS: dict[str, Any] = {
     "block_table_bytes": None,
     "structural_blocks": None,
     "move_cache_bytes": None,
+    "transition_cache_bytes": None,
+    "transition_noncache_peak_bytes": 0,
+    "fused_singles": False,
+    "transition_workspace_bytes": None,
     "needed_staging": "auto",
     "tile_move_cache_bytes": None,
 }
@@ -2204,6 +2208,19 @@ def _validate_gdb_kwargs(gdb_kwargs: "Optional[dict[str, Any]]", *, mode: str) -
             f"determinant basis, or drop gdb_kwargs."
         )
     out = {**GDB_KWARG_DEFAULTS, **supplied}
+    for key in (
+        "transition_cache_bytes",
+        "transition_workspace_bytes",
+        "transition_noncache_peak_bytes",
+    ):
+        if out[key] is not None and not (key == "transition_cache_bytes" and out[key] == "auto"):
+            out[key] = int(out[key])
+            if out[key] < 0 or (key == "transition_workspace_bytes" and out[key] == 0):
+                raise ValueError(f"gdb_kwargs[{key!r}] has an invalid byte budget: {out[key]}")
+    if out["transition_workspace_bytes"] is not None and not out["transition_cache_bytes"]:
+        raise ValueError("transition_workspace_bytes requires a positive transition_cache_bytes")
+    if not isinstance(out["fused_singles"], bool):
+        raise ValueError("fused_singles must be a bool")
     mode_flag = out["block_matvec"]
     if isinstance(mode_flag, bool):
         out["block_matvec"] = "on" if mode_flag else "off"
@@ -2213,6 +2230,8 @@ def _validate_gdb_kwargs(gdb_kwargs: "Optional[dict[str, Any]]", *, mode: str) -
         )
     else:
         out["block_matvec"] = str(mode_flag).lower()
+    if (out["transition_cache_bytes"] or out["fused_singles"]) and out["block_matvec"] == "off":
+        raise ValueError("Experimental GDB kernels require the block matvec")
     table_bytes = out["block_table_bytes"]
     if table_bytes is not None and int(table_bytes) <= 0:
         raise ValueError(
@@ -2609,6 +2628,33 @@ class TorchSCISolver:
                               pair-index maps plus uid lists); the build is
                               gated out when the estimate exceeds it.
                               ``None`` leaves it uncapped.
+
+                              ``transition_cache_bytes`` — opt-in CPU payload
+                              budget for compiled same-spin doubles plans,
+                              reused within one fixed-basis Davidson solve.
+                              ``None``/``0`` disables caching; ``'auto'`` shares
+                              available host RAM across colocated ranks and
+                              adjusts budgets at matvec boundaries. Requires real
+                              fp32/fp64 CUDA and ``matvec_impl='triton'`` with
+                              a block decomposition. Entries that do not fit
+                              are recomputed; automatic budgets can evict under
+                              memory pressure. This cache is
+                              separate from the GPU move-table cache.
+
+                              ``transition_workspace_bytes`` — cap on one
+                              active GPU plan (default 16 MiB when caching
+                              is enabled). Larger CPU plans upload and apply
+                              in bounded chunks. Cold factor construction is
+                              also chunked. This does not bound total solver
+                              memory or excitation enumeration workspace.
+
+                              ``transition_noncache_peak_bytes`` — measured
+                              whole-host non-cache peak, reserved by automatic
+                              budgeting in addition to 20% safety headroom.
+
+                              ``fused_singles`` — opt-in real CUDA Triton kernel
+                              that contracts singles directly into owned output
+                              elements without excitation-by-spectator tensors.
             seed_strategy:    which determinant to place at index 0 of the
                               basis — i.e., which determinant Davidson seeds
                               its initial vector ``W = [1, 0, ..., 0]`` on.
@@ -3190,6 +3236,15 @@ class TorchSCISolver:
             else:
                 matvec_impl = "batched"
         self.matvec_impl = matvec_impl
+        if (self.gdb_kwargs["transition_cache_bytes"] or self.gdb_kwargs["fused_singles"]) and (
+            self.mode != "gdb"
+            or self.matvec_impl != "triton"
+            or self.dtype not in (torch.float32, torch.float64)
+            or self.device.type != "cuda"
+        ):
+            raise ValueError(
+                "Experimental GDB kernels require the real CUDA Triton GDB block matvec"
+            )
         # The caller's request before resolution: an explicit "triton" that a
         # path cannot honour is an error, while an "auto" that resolved to
         # "triton" may fall back to the batched kernels where they are the
@@ -5046,6 +5101,10 @@ class TorchSCISolver:
                     "configured, and basis larger than one Davidson block). Use "
                     "gdb_kwargs['move_cache_bytes'] for the 1-D block path."
                 )
+            if (
+                self.gdb_kwargs["transition_cache_bytes"] or self.gdb_kwargs["fused_singles"]
+            ) and pair_helpers.blocks is None:
+                raise ValueError("transition caching requires a GDB block decomposition")
             if self.gdb_kwargs.get("move_cache_bytes") is not None and pair_helpers.blocks is None:
                 raise ValueError(
                     "gdb_kwargs['move_cache_bytes'] caches the block matvec's move "
@@ -6702,6 +6761,8 @@ class TorchSCISolver:
             "t_davidson": t_dav,
             "t_occ": t_occ,
             "n_matvecs": info.get("n_matvecs", None),
+            "converged": bool(info.get("converged")),
+            "final_residual": info.get("final_residual", info.get("final_residual_norm")),
             "warm": warm,
             # Per missed-root search ({found, energy, n_matvecs}); None when not checked.
             "missed_root_checks": info.get("missed_root_checks"),
@@ -10058,6 +10119,10 @@ class TorchSCISolver:
                 "configured, and basis larger than one Davidson block). Use "
                 "gdb_kwargs['move_cache_bytes'] for the 1-D block path."
             )
+        if (
+            self.gdb_kwargs["transition_cache_bytes"] or self.gdb_kwargs["fused_singles"]
+        ) and pair_helpers.blocks is None:
+            raise ValueError("transition caching requires a GDB block decomposition")
         if self.gdb_kwargs.get("move_cache_bytes") is not None and pair_helpers.blocks is None:
             raise ValueError(
                 "gdb_kwargs['move_cache_bytes'] caches the block matvec's move "
@@ -10134,6 +10199,9 @@ class TorchSCISolver:
                     group=dist_ctx.group,
                     chunk_size=self.chunk_size,
                     move_cache_bytes=self.gdb_kwargs["move_cache_bytes"],
+                    transition_cache_bytes=self.gdb_kwargs["transition_cache_bytes"],
+                    transition_workspace_bytes=self.gdb_kwargs["transition_workspace_bytes"],
+                    fused_singles=self.gdb_kwargs["fused_singles"],
                     needed_staging=self.gdb_kwargs["needed_staging"],
                     triton_matvec=self.matvec_impl == "triton",
                 )
@@ -10198,6 +10266,9 @@ class TorchSCISolver:
                     chunk_size=self.chunk_size,
                     triton_matvec=self.matvec_impl == "triton",
                     move_cache_bytes=self.gdb_kwargs["move_cache_bytes"],
+                    transition_cache_bytes=self.gdb_kwargs["transition_cache_bytes"],
+                    transition_workspace_bytes=self.gdb_kwargs["transition_workspace_bytes"],
+                    fused_singles=self.gdb_kwargs["fused_singles"],
                 )
                 if self.apply_ab_projection:
                     k_swap, tau_signs = _pair_ab_swap(
@@ -10504,9 +10575,30 @@ class TorchSCISolver:
 
             _pair_move_cache = _MoveCache(int(self.gdb_kwargs["move_cache_bytes"]), evict=True)
 
+        from torch_sci_solver.torch_impl.transition_plans import _make_transition_cache
+
+        _pair_transition_cache = (
+            None
+            if local_gdb
+            else _make_transition_cache(
+                self.gdb_kwargs["transition_cache_bytes"],
+                self.gdb_kwargs["transition_workspace_bytes"],
+                triton_matvec=self.matvec_impl == "triton",
+                dtype=integrals.I2_eri.dtype,
+            )
+        )
+
+        cache_for_budget = local_operator._transition_cache if local_gdb else _pair_transition_cache
+        if cache_for_budget is not None and cache_for_budget.controller is not None:
+            cache_for_budget.controller.noncache_peak_bytes = int(
+                self.gdb_kwargs["transition_noncache_peak_bytes"]
+            )
+
         def matvec(v):
             """Matvec."""
             assert hii is not None  # never called on the local path
+            if _pair_transition_cache is not None:
+                _pair_transition_cache.refresh()
             return mult_pair_torch(
                 hii,
                 v,
@@ -10517,6 +10609,8 @@ class TorchSCISolver:
                 chunk_size=self.chunk_size,
                 triton_matvec=self.matvec_impl == "triton",
                 cache=_pair_move_cache,
+                plan_cache=_pair_transition_cache,
+                fused_singles=self.gdb_kwargs["fused_singles"],
             )
 
         if spin_sq is not None and gdb_penalty_layout is None:
@@ -10833,6 +10927,11 @@ class TorchSCISolver:
         t_dav = _time.perf_counter() - t0
         with self._stats_lock:
             self.stats["t_davidson"] += t_dav
+            transition_cache = (
+                local_operator._transition_cache if local_gdb else _pair_transition_cache
+            )
+            if transition_cache is not None:
+                self.stats.setdefault("gdb_transition_cache", []).append(transition_cache.stats())
 
         if local_gdb:
             assert local_bounds is not None and dist_ctx is not None

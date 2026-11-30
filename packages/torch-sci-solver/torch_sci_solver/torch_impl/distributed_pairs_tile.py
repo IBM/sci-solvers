@@ -147,6 +147,7 @@ from torch_sci_solver.torch_impl.pair_tiles import (
     pair_tile_fragments,
 )
 from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
+from torch_sci_solver.torch_impl.transition_plans import _make_transition_cache
 
 # Share of the move-table memory budget reserved for the same-spin channels.
 # The same-spin pass dominates the measured tile-matvec time and a tile rank
@@ -1075,6 +1076,9 @@ class LocalPairTileOperator:
     of :class:`StagedPairExchange`.
 
     Args:
+        transition_cache_bytes: opt-in CPU compiled-plan payload budget; None/0 disables it.
+        transition_workspace_bytes: active GPU plan cap, default 16 MiB. Does not cap
+            total matvec memory or cold enumeration/construction. Requires an enabled cache.
         hii_local: ``(N_local,)`` diagonal of the owned pair set, in sorted pair
             order (the caller slices the global diagonal by
             ``bounds.pair_index``).
@@ -1142,6 +1146,9 @@ class LocalPairTileOperator:
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         tag: int = 0,
         move_cache_bytes: int | None = None,
+        transition_cache_bytes: int | str | None = None,
+        transition_workspace_bytes: int | None = None,
+        fused_singles: bool = False,
         triton_matvec: bool = False,
         needed_staging: str = "auto",
     ) -> None:
@@ -1200,7 +1207,19 @@ class LocalPairTileOperator:
         self._integrals = integrals
         self._hii_local = hii_local
         self._chunk_size = int(chunk_size)
+        self._group = group
         self._triton_matvec = bool(triton_matvec)
+        self._fused_singles = bool(fused_singles)
+        if transition_cache_bytes and (
+            pair_helpers.blocks is None or integrals.I2_eri.device.type != "cuda"
+        ):
+            raise ValueError("transition caching requires CUDA and a GDB block decomposition")
+        self._transition_cache = _make_transition_cache(
+            transition_cache_bytes,
+            transition_workspace_bytes,
+            triton_matvec=self._triton_matvec,
+            dtype=integrals.I2_eri.dtype,
+        )
         if move_cache_bytes is None:
             cache_bytes = int(pair_helpers.string_cache_bytes)
         else:
@@ -1388,6 +1407,8 @@ class LocalPairTileOperator:
                     memo=self._ss_move_cache,
                     memo_key=("ss", dest, beta_rect.group),
                     triton_matvec=self._triton_matvec,
+                    plan_cache=self._transition_cache,
+                    fused_singles=self._fused_singles,
                 )
             for dest in beta_rect.ab_dests:
                 _timed(
@@ -1435,6 +1456,8 @@ class LocalPairTileOperator:
                     memo=self._ss_move_cache,
                     memo_key=("ss", dest, alpha_rect.group),
                     triton_matvec=self._triton_matvec,
+                    plan_cache=self._transition_cache,
+                    fused_singles=self._fused_singles,
                 )
 
     def __call__(self, x_local: Tensor) -> Tensor:
@@ -1447,6 +1470,8 @@ class LocalPairTileOperator:
             ``(N_local,)`` owned output block, in the same order.
         """
         _check_local_block(x_local, self.N_local, "x_local")
+        if self._transition_cache is not None:
+            self._transition_cache.refresh(self._group)
         if profile_enabled():
             reset_block_profile()
         y = self._hii_local * x_local

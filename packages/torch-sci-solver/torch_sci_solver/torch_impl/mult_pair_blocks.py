@@ -134,6 +134,7 @@ from torch_sci_solver.torch_impl.pair_helpers import (
     _triu_indices,
 )
 from torch_sci_solver.torch_impl.pair_tiles import PairFragment
+from torch_sci_solver.torch_impl.transition_plans import _TransitionPlanCache
 
 # Peak bytes per lifted (α move × β move) entry of one tile. A tile holds two
 # int64 block-position grids plus the gathered ket amplitudes, the matrix
@@ -463,6 +464,8 @@ def _structural_same_spin_pass(
     row_start: int | None,
     chunk_size: int,
     triton_matvec: bool = False,
+    plan_cache: _TransitionPlanCache | None = None,
+    fused_singles: bool = False,
 ) -> None:
     """Same-spin channels over a structural basis, fragment by fragment.
 
@@ -473,6 +476,7 @@ def _structural_same_spin_pass(
     contiguous row range and its β range inside the group.
 
     Args:
+        plan_cache: optional operator-local CPU cache of compiled real doubles plans.
         Wb: output vector (full) or owned block (``row_start`` is not ``None``).
         T: input vector, read at the group's global pair indices.
         pair_helpers: helpers carrying ``structural`` and ``blocks``.
@@ -522,6 +526,8 @@ def _structural_same_spin_pass(
                         frag,
                         chunk_size=chunk_size,
                         triton_matvec=triton_matvec,
+                        fused_singles=fused_singles,
+                        plan_cache=plan_cache,
                     )
                 else:
                     assert t_group is None
@@ -545,6 +551,8 @@ def _structural_same_spin_pass(
                         frag,
                         chunk_size=chunk_size,
                         triton_matvec=triton_matvec,
+                        fused_singles=fused_singles,
+                        plan_cache=plan_cache,
                     )
                 _structural_scatter(
                     Wb,
@@ -736,6 +744,8 @@ def add_same_spin_blocks(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     triton_matvec: bool = False,
     cache: _MoveCache | None = None,
+    plan_cache: _TransitionPlanCache | None = None,
+    fused_singles: bool = False,
 ) -> None:
     """Add the four same-spin channels of a full pair matvec, block by block.
 
@@ -744,6 +754,7 @@ def add_same_spin_blocks(
     kernels of :mod:`~torch_sci_solver.torch_impl.mult`.
 
     Args:
+        plan_cache: optional operator-local CPU cache of compiled real doubles plans.
         Wb: ``(N,)`` output vector; contributions are added in place.
         T: ``(N,)`` input vector. May be complex.
         pair_helpers: helpers for the same basis; its ``blocks`` field must be
@@ -770,6 +781,8 @@ def add_same_spin_blocks(
             row_start=None,
             chunk_size=chunk_size,
             triton_matvec=triton_matvec,
+            fused_singles=fused_singles,
+            plan_cache=plan_cache,
         )
         return
     _timed(
@@ -783,6 +796,8 @@ def add_same_spin_blocks(
         chunk_size=chunk_size,
         triton_matvec=triton_matvec,
         cache=cache,
+        fused_singles=fused_singles,
+        plan_cache=plan_cache,
     )
 
 
@@ -796,6 +811,8 @@ def add_same_spin_blocks_local(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     triton_matvec: bool = False,
     cache: _MoveCache | None = None,
+    plan_cache: _TransitionPlanCache | None = None,
+    fused_singles: bool = False,
 ) -> None:
     """Add the four same-spin channels of an owner-computes pair matvec.
 
@@ -806,6 +823,7 @@ def add_same_spin_blocks_local(
     the enumeration work scales with the owned rows rather than the group.
 
     Args:
+        plan_cache: optional operator-local CPU cache of compiled real doubles plans.
         Wb: ``(N_local,)`` owned output block; contributions are added in place.
         T_full: ``(N,)`` replicated input vector. May be complex.
         pair_helpers: helpers for the same basis; its ``blocks`` field must be
@@ -833,6 +851,8 @@ def add_same_spin_blocks_local(
             row_start=int(row_start),
             chunk_size=chunk_size,
             triton_matvec=triton_matvec,
+            fused_singles=fused_singles,
+            plan_cache=plan_cache,
         )
         return
     _timed(
@@ -846,6 +866,8 @@ def add_same_spin_blocks_local(
         chunk_size=chunk_size,
         triton_matvec=triton_matvec,
         cache=cache,
+        fused_singles=fused_singles,
+        plan_cache=plan_cache,
     )
 
 
@@ -871,6 +893,7 @@ def _apply_same_spin_double(
     T_stride: int | None = None,
     triton_matvec: bool = False,
     bra_sorted: bool = True,
+    plan_cache: _TransitionPlanCache | None = None,
 ) -> None:
     """Apply one same-spin doubles survivor slice to an output block.
 
@@ -881,6 +904,7 @@ def _apply_same_spin_double(
     when Triton, a CUDA device or a supported dtype is unavailable.
 
     Args:
+        plan_cache: optional operator-local CPU cache of compiled real doubles plans.
         out: output block, ``(M_a * M_b,)`` row-major, accumulated in place.
         T: input buffer the ket amplitudes are read from.
         adets: α strings of the output rows.
@@ -900,6 +924,8 @@ def _apply_same_spin_double(
             group by destination position; the forward full-vector pass does
             not).
     """
+    if plan_cache is not None and not triton_matvec:
+        raise ValueError("transition plan caching requires triton_matvec=True")
     if triton_matvec:
         from torch_sci_solver.torch_impl.mult_pair_blocks_triton import (
             apply_same_spin_doubles,
@@ -923,6 +949,7 @@ def _apply_same_spin_double(
             is_alpha=is_alpha,
             T_stride=int(M_b if T_stride is None else T_stride),
             bra_sorted=bra_sorted,
+            plan_cache=plan_cache,
         )
         return
     if is_alpha:
@@ -1393,6 +1420,8 @@ def add_same_spin_fragment(
     *,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     triton_matvec: bool = False,
+    plan_cache: _TransitionPlanCache | None = None,
+    fused_singles: bool = False,
 ) -> None:
     """Add one fragment's contributions of the same-spin channels.
 
@@ -1418,6 +1447,7 @@ def add_same_spin_fragment(
       ket β columns through ``T_stride = n_cols`` while ``M_b = frag.n_cols``.
 
     Args:
+        plan_cache: optional operator-local CPU cache of compiled real doubles plans.
         Wb: ``(frag.n_rows * frag.n_cols,)`` fragment output block, row-major
             over the fragment rectangle; contributions are added in place.
         T: the channel's input layout described above. May be complex.
@@ -1512,7 +1542,8 @@ def add_same_spin_fragment(
                 n_moves = int(bra.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_alpha_single_chunk_fast(
+                    _single_chunk(
+                        _apply_alpha_single_chunk_fast,
                         out,
                         T,
                         adets,
@@ -1526,6 +1557,7 @@ def add_same_spin_fragment(
                         M_a=frag.n_rows,
                         M_b=frag.n_cols,
                         chunk_size=chunk,
+                        fused_singles=fused_singles,
                     )
 
         if double_a > 0:
@@ -1566,6 +1598,7 @@ def add_same_spin_fragment(
                         M_b=frag.n_cols,
                         chunk_size=chunk,
                         triton_matvec=triton_matvec,
+                        plan_cache=plan_cache,
                     )
     else:
         # ---- β channels: the caller supplied the full-width row slab --------
@@ -1588,7 +1621,8 @@ def add_same_spin_fragment(
                 n_moves = int(r_dst.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_beta_single_chunk_fast(
+                    _single_chunk(
+                        _apply_beta_single_chunk_fast,
                         out,
                         T,
                         adets,
@@ -1603,6 +1637,7 @@ def add_same_spin_fragment(
                         M_b=frag.n_cols,
                         chunk_size=chunk,
                         T_stride=n_cols,
+                        fused_singles=fused_singles,
                     )
 
         if double_b > 0:
@@ -1644,6 +1679,7 @@ def add_same_spin_fragment(
                         chunk_size=chunk,
                         T_stride=n_cols,
                         triton_matvec=triton_matvec,
+                        plan_cache=plan_cache,
                     )
 
     Wb.add_(out)
@@ -1663,6 +1699,8 @@ def add_same_spin_slab(
     memo: _MoveCache | None = None,
     memo_key: tuple = (),
     triton_matvec: bool = False,
+    plan_cache: _TransitionPlanCache | None = None,
+    fused_singles: bool = False,
 ) -> None:
     """Add one source slab's same-spin contributions to a fragment block.
 
@@ -1690,6 +1728,7 @@ def add_same_spin_slab(
       the ket rows are the fragment's own α rows. ``row_offset`` is ignored.
 
     Args:
+        plan_cache: optional operator-local CPU cache of compiled real doubles plans.
         Wb: ``(frag.n_rows * frag.n_cols,)`` fragment output block, row-major
             over the fragment rectangle; contributions are added in place.
         T: the channel's staged source-slab layout described above. May be
@@ -1801,7 +1840,8 @@ def add_same_spin_slab(
                 n_moves = int(bra.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_alpha_single_chunk_fast(
+                    _single_chunk(
+                        _apply_alpha_single_chunk_fast,
                         out,
                         T,
                         adets,
@@ -1815,6 +1855,7 @@ def add_same_spin_slab(
                         M_a=frag.n_rows,
                         M_b=frag.n_cols,
                         chunk_size=chunk,
+                        fused_singles=fused_singles,
                     )
 
         if double_a > 0:
@@ -1861,6 +1902,7 @@ def add_same_spin_slab(
                         M_b=frag.n_cols,
                         chunk_size=chunk,
                         triton_matvec=triton_matvec,
+                        plan_cache=plan_cache,
                     )
     else:
         # ---- β channels: the source slab is a β-column slab -----------------
@@ -1893,7 +1935,8 @@ def add_same_spin_slab(
                 n_moves = int(r_dst.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_beta_single_chunk_fast(
+                    _single_chunk(
+                        _apply_beta_single_chunk_fast,
                         out,
                         T,
                         adets,
@@ -1908,6 +1951,7 @@ def add_same_spin_slab(
                         M_b=frag.n_cols,
                         chunk_size=chunk,
                         T_stride=n_src_cols,
+                        fused_singles=fused_singles,
                     )
 
         if double_b > 0:
@@ -1955,6 +1999,7 @@ def add_same_spin_slab(
                         chunk_size=chunk,
                         T_stride=n_src_cols,
                         triton_matvec=triton_matvec,
+                        plan_cache=plan_cache,
                     )
 
     Wb.add_(out)
@@ -2704,10 +2749,13 @@ def _same_spin_block_pass(
     chunk_size: int,
     triton_matvec: bool = False,
     cache: _MoveCache | None = None,
+    plan_cache: _TransitionPlanCache | None = None,
+    fused_singles: bool = False,
 ) -> None:
     """Run the four same-spin channels group by group.
 
     Args:
+        plan_cache: optional operator-local CPU cache of compiled real doubles plans.
         Wb: output vector (full) or owned block (``row_start`` is not ``None``).
         T: input vector (full, and also the source of ket amplitudes).
         pair_helpers: helpers carrying the block decomposition and the uid
@@ -2831,7 +2879,8 @@ def _same_spin_block_pass(
                 n_moves = int(bra.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_alpha_single_chunk_fast(
+                    _single_chunk(
+                        _apply_alpha_single_chunk_fast,
                         out,
                         t_group,
                         adets,
@@ -2846,6 +2895,7 @@ def _same_spin_block_pass(
                         M_b=n_cols,
                         chunk_size=chunk,
                         T_full=t_group if local else None,
+                        fused_singles=fused_singles,
                     )
 
         if double_a > 0:
@@ -2897,6 +2947,7 @@ def _same_spin_block_pass(
                         T_full=t_group if local else None,
                         triton_matvec=triton_matvec,
                         bra_sorted=local,
+                        plan_cache=plan_cache,
                     )
 
         if local:
@@ -2980,7 +3031,8 @@ def _same_spin_block_pass(
                 n_moves = int(r_dst.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_beta_single_chunk_fast(
+                    _single_chunk(
+                        _apply_beta_single_chunk_fast,
                         out,
                         t_slab,
                         adets,
@@ -2994,6 +3046,7 @@ def _same_spin_block_pass(
                         M_a=n_rows,
                         M_b=n_cols,
                         chunk_size=chunk,
+                        fused_singles=fused_singles,
                     )
 
         if double_b > 0:
@@ -3047,6 +3100,7 @@ def _same_spin_block_pass(
                         chunk_size=chunk,
                         triton_matvec=triton_matvec,
                         bra_sorted=local,
+                        plan_cache=plan_cache,
                     )
 
         if local:
@@ -3057,3 +3111,14 @@ def _same_spin_block_pass(
             )
         else:
             Wb.index_add_(0, pair_idx, out)
+
+
+def _single_chunk(
+    original: Callable, *args: Any, fused_singles: bool = False, **kwargs: Any
+) -> None:
+    """Dispatch only explicitly requested real block singles to the fused kernel."""
+    if not fused_singles:
+        return original(*args, **kwargs)
+    from torch_sci_solver.torch_impl.mult_pair_singles_triton import apply_singles
+
+    apply_singles(original, original is _apply_alpha_single_chunk_fast, *args, **kwargs)

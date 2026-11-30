@@ -1,0 +1,104 @@
+# Experimental GDB transition-plan cache
+
+Repeated GDB matvecs can reuse same-spin double-excitation destinations, source
+indices, exact integral/sign factors and spectator parity masks. The input vector
+and matvec output are not cached. Plans live in CPU RAM; only the active slice
+is uploaded to the GPU. The feature is disabled by default.
+
+```python
+from torch_sci_solver.torch_impl.qiskit_adapter import TorchSCISolver
+import torch
+
+solver = TorchSCISolver(
+    mode="gdb",
+    device="cuda",
+    dtype=torch.float64,
+    matvec_impl="triton",
+    gdb_kwargs={
+        "block_matvec": "on",
+        "transition_cache_bytes": 256 << 20,
+        "transition_workspace_bytes": 16 << 20,
+    },
+)
+```
+
+`transition_cache_bytes` bounds resident cached tensor payloads in CPU RAM;
+`None` or `0` disables caching. An integer selects a per-rank byte cap. `"auto"`
+uses a coordinated host-memory pool based on portable psutil observations and
+standard Linux cgroup limits/usage when present. It reserves 20% of the effective
+limit and anticipated non-cache growth; `transition_noncache_peak_bytes` can
+supply a measured whole-host baseline peak. Ranks on the same host divide one
+pool and rebalance according to observed plan demand at collective matvec
+boundaries. Budgets can shrink under pressure, evicting entries as necessary.
+There is no Vela, COS or scheduler dependency in the package.
+
+`transition_workspace_bytes` bounds the payload of one uploaded GPU chunk and
+defaults to 16 MiB. CPU plans can exceed this cap: upload/application partitions
+CSR destination rows, splitting even one oversized row into sequential pieces.
+Cold factor/mask construction is also chunked using a conservative temporary
+estimate. Neither cap bounds total process/GPU memory. Fixed CPU budgets keep
+the retain-what-fits policy; automatic budgets can evict on shrinkage.
+
+`fused_singles=True` is a separate opt-in in `gdb_kwargs`, requiring the same
+real CUDA Triton block path. It computes occupied-orbital contractions directly
+in an output-owned Triton kernel, avoiding excitation-by-spectator intermediates.
+It supports full, owned-row, structural and staged tile layouts. Both options
+are disabled by default and can be enabled independently or together.
+
+The cache is scoped to one fixed-basis solve. Content hashes validate regenerated
+move tables and moving-spin strings. ERI replacement or in-place modification
+invalidates cached factors. Full, local, structural and staged-tile block layouts
+share the implementation. Complex arithmetic, CPU execution and the streamed
+GDB path reject an explicit cache request.
+
+The CPU plan stores only CSR offsets, source indices, factors and parity masks.
+It retains no GPU tensors. It is separate from `move_cache_bytes`, which controls
+the existing move-table memos; enabling CPU plans does not relocate those memos.
+The tiled operator can still retain GPU move tables under its existing policy.
+
+Cache counters are available in `solver.stats["gdb_transition_cache"]` after
+Davidson, with one entry per cached subspace on the reporting process. Each
+entry reports resident/budget bytes, hits, misses, skipped admissions,
+invalidations, evictions, peak resident payload, observed working-set bytes and uploaded bytes. Local operators also expose these counters
+through their `_transition_cache.stats()` method. Cache bytes exclude Python
+metadata, total process RSS and construction temporaries; uploaded bytes count
+the active plans copied on cache hits.
+
+## Existing prototype evidence
+
+An earlier KernelFoundry-guided prototype was measured on one exclusive
+A100-SXM4-80GB, with molecule 751, 60 spatial orbitals, 41+41 electrons,
+120 combined bits and 9,678 selected pairs. Results aggregate three random
+inputs. These are full instrumented matvecs, not diagonalizations.
+
+| Precision | Warm reference mean | Warm prototype mean | Paired speedup | Maximum CPU plans |
+|---|---:|---:|---:|---:|
+| FP32 | 7.15 s | 2.57 s | 2.78× | 124.4 MiB |
+| FP64 | 7.54 s | 3.59 s | 2.11× | 133.5 MiB |
+
+The first application was slower: reference/prototype means were 7.99/8.74 s
+for FP32 and 8.63/10.32 s for FP64. GPU peaks were effectively unchanged.
+Both warm implementations excluded snapshot capture; the reference was also
+warmed. All plan lookups hit within a 256 MiB CPU cache. The measured warm call
+repeated the same vector; content checks and CPU-to-GPU uploads were included.
+
+Those numbers describe the prototype, which also retained raw excitation
+indices. This integration compacts the plans, changes admission policy and
+scopes state to each solver/operator; its GPU performance has not been measured.
+KernelFoundry supplied the canonical task, frozen reference and correctness
+fixtures. The explicit CCC runner collected timings and non-root Nsight software
+instruction feedback; the full MCP build-and-test/evolution pipeline was not run.
+
+## Memory and performance limits
+
+The active-plan cap is not a bound on total GPU memory. Enumeration and cold
+plan construction still use GPU tensors; existing basis helpers, singles,
+Davidson vectors and communication buffers can determine the peak. CPU caching
+does not establish protection against OOM. A larger working set can produce
+many uncached slices, and concurrent rank uploads can compete for host bandwidth.
+The 1M/10M full-diagonalization speedup, convergence, CPU/GPU peaks and actual
+multi-GPU performance remain unverified.
+
+The first end-to-end grid and submission/report commands are documented in
+[triton_gdb](../../triton_gdb/README.md). Fused factor/plan construction is not
+implemented by this feature; factors and masks still use chunked PyTorch work.

@@ -93,6 +93,7 @@ from torch_sci_solver.torch_impl.mult_pair_blocks import (
 from torch_sci_solver.torch_impl.mult_pairs import DEFAULT_CHUNK_SIZE, mult_pair_local_torch
 from torch_sci_solver.torch_impl.pair_helpers import PairHelpers
 from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
+from torch_sci_solver.torch_impl.transition_plans import _make_transition_cache
 
 
 def _resolve_identity(
@@ -138,6 +139,9 @@ class LocalPairOperator:
     same order, because the input block is all-gathered into ``T_full``.
 
     Args:
+        transition_cache_bytes: opt-in CPU compiled-plan payload budget; None/0 disables it.
+        transition_workspace_bytes: active GPU plan cap, default 16 MiB. Does not cap
+            total matvec memory or cold enumeration/construction. Requires an enabled cache.
         hii_local: ``(N_local,)`` diagonal of the owned pair block (from
             :func:`~torch_sci_solver.torch_impl.mult_pairs.make_diag_terms_pair_local`).
         pair_basis: the global ``(α, β)`` pair list.
@@ -179,6 +183,9 @@ class LocalPairOperator:
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         triton_matvec: bool = False,
         move_cache_bytes: int | None = None,
+        transition_cache_bytes: int | str | None = None,
+        transition_workspace_bytes: int | None = None,
+        fused_singles: bool = False,
     ) -> None:
         """Validate the owned block and store the matvec inputs."""
         self.n = pair_basis.n_pairs
@@ -196,6 +203,17 @@ class LocalPairOperator:
         self._hii_local = hii_local
         self._chunk_size = int(chunk_size)
         self._triton_matvec = bool(triton_matvec)
+        self._fused_singles = bool(fused_singles)
+        if transition_cache_bytes and (
+            pair_helpers.blocks is None or integrals.I2_eri.device.type != "cuda"
+        ):
+            raise ValueError("transition caching requires CUDA and a GDB block decomposition")
+        self._transition_cache = _make_transition_cache(
+            transition_cache_bytes,
+            transition_workspace_bytes,
+            triton_matvec=self._triton_matvec,
+            dtype=integrals.I2_eri.dtype,
+        )
         self._group = group
         if move_cache_bytes is None:
             cache_bytes = 0
@@ -265,6 +283,8 @@ class LocalPairOperator:
             triton_matvec=self._triton_matvec,
             cache=self._move_cache,
             T_pending=T_pending,
+            plan_cache=self._transition_cache,
+            fused_singles=self._fused_singles,
         )
 
     def gather_full(self, x_local: Tensor) -> Tensor:
@@ -273,6 +293,8 @@ class LocalPairOperator:
         This is collective: every rank must call it in the same order.
         """
         _check_local_block(x_local, self.N_local, "x_local")
+        if self._transition_cache is not None:
+            self._transition_cache.refresh(self._group)
         return self._gather.start(x_local).wait()
 
     def matvec_from_full(self, x_local: Tensor, T_full: Tensor) -> Tensor:
@@ -283,6 +305,8 @@ class LocalPairOperator:
             T_full: ``(N,)`` replicated input vector from :meth:`gather_full`.
         """
         _check_local_block(x_local, self.N_local, "x_local")
+        if self._transition_cache is not None:
+            self._transition_cache.refresh(self._group)
         if T_full.shape != (self.n,):
             raise ValueError(f"T_full shape {tuple(T_full.shape)} != ({self.n},)")
         return self._matvec(x_local, T_full=T_full)
@@ -297,6 +321,8 @@ class LocalPairOperator:
             ``(N_local,)`` owned output block.
         """
         _check_local_block(x_local, self.N_local, "x_local")
+        if self._transition_cache is not None:
+            self._transition_cache.refresh(self._group)
         if not profile_enabled():
             # The gather runs while the diagonal and the first table chunk are
             # computed; the matvec waits on it before the first ket read.

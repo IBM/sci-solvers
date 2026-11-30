@@ -81,12 +81,14 @@ from torch import Tensor
 from torch_sci_solver.torch_impl.determinants import det_from_alpha_beta_batch, two_excite_batch
 from torch_sci_solver.torch_impl.integrals import TorchIntegrals
 from torch_sci_solver.torch_impl.mult_triton import _kernel_complex_args
+from torch_sci_solver.torch_impl.transition_plans import _TransitionPlanCache, _xor_parity_masks
 
 try:  # Triton is optional and CUDA-only; the package must import without it.
     import triton
     import triton.language as tl
 
     from torch_sci_solver.torch_impl.mult_triton import (
+        _popc64,
         _string_n_limbs,
         _string_range_popcount,
     )
@@ -127,6 +129,55 @@ def same_spin_doubles_available(out: Tensor, T: Tensor, integrals: TorchIntegral
 
 
 if _HAVE_TRITON:
+
+    @triton.jit
+    def _same_spin_plan_kernel(
+        adets_ptr,
+        bdets_ptr,
+        off_ptr,
+        ket_ptr,
+        eij_ptr,
+        masks_ptr,
+        T_ptr,
+        Wb_ptr,
+        M_b,
+        N,
+        T_stride,
+        ROW_START,
+        ROWS,
+        IS_ALPHA: tl.constexpr,
+        N_LIMBS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Accumulate exact real doubles using compiled spectator parity masks."""
+        out = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        active = out < N
+        ia = ROW_START + out // M_b if IS_ALPHA else out // ROWS
+        ib = out % M_b if IS_ALPHA else ROW_START + out % ROWS
+        out = ia * M_b + ib
+        key = (ia if IS_ALPHA else ib) - ROW_START
+        spectator = ib if IS_ALPHA else ia
+        sign_ptr = bdets_ptr if IS_ALPHA else adets_ptr
+        lo = tl.load(off_ptr + key, active, other=0)
+        hi = tl.load(off_ptr + key + 1, active, other=0)
+        count = tl.where(active, hi - lo, 0)
+        acc = tl.load(Wb_ptr + out, active, other=0.0)
+        for j in range(tl.max(count)):
+            on = active & (j < count)
+            move = tl.where(on, lo + j, 0)
+            parity = tl.full((BLOCK,), 0, tl.int64)
+            for limb in tl.static_range(N_LIMBS):
+                word = tl.load(sign_ptr + spectator * N_LIMBS + limb, active, other=0)
+                mask = tl.load(masks_ptr + move * N_LIMBS + limb, on, other=0)
+                # SWAR preserves unsigned input types; keep the sign arithmetic signed.
+                parity += _popc64(word.to(tl.uint64) & mask.to(tl.uint64)).to(tl.int64)
+            ket = tl.load(ket_ptr + move, on, other=0).to(tl.int64)
+            address = ket * T_stride + ib if IS_ALPHA else ia * T_stride + ket
+            value = tl.load(T_ptr + address, on, other=0.0)
+            element = tl.load(eij_ptr + move, on, other=0.0)
+            sign = (1 - 2 * (parity & 1)).to(acc.dtype)
+            acc += element * sign * value
+        tl.store(Wb_ptr + out, acc, active)
 
     @triton.jit
     def _same_spin_doubles_kernel(
@@ -358,6 +409,7 @@ def apply_same_spin_doubles(
     T_stride: int,
     bra_sorted: bool = True,
     BLOCK: int = _BLOCK,
+    plan_cache: _TransitionPlanCache | None = None,
 ) -> None:
     """Add one same-spin doubles survivor slice with the Triton kernel.
 
@@ -392,6 +444,9 @@ def apply_same_spin_doubles(
         T_stride: row width of ``T``.
         bra_sorted: whether ``bra`` is already non-decreasing.
         BLOCK: outputs per Triton program.
+        plan_cache: opt-in CPU cache of compiled real transition plans. Only
+            the active plan is uploaded. Enumeration and cold construction
+            retain their original GPU workspace requirements.
 
     Raises:
         RuntimeError: Triton is unavailable, the tensors are not on one CUDA
@@ -419,6 +474,51 @@ def apply_same_spin_doubles(
     adets = adets.contiguous()
     bdets = bdets.contiguous()
     n_limbs = _string_n_limbs(adets, bdets)
+    n_dest = int(M_a) if is_alpha else int(M_b)
+    n_outputs = int(M_a) * int(M_b)
+    if n_outputs == 0:
+        return
+    if plan_cache is not None and out.is_complex():
+        raise ValueError("transition plan caching supports real fp32/fp64 tensors only")
+    plan_key = None
+    if (
+        plan_cache is not None
+        and plan_cache.gpu_budget_bytes >= 16 + 8 + out.element_size() + 8 * n_limbs
+    ):
+        nbytes = 8 * (n_dest + 1) + bra.numel() * (8 + out.element_size() + 8 * n_limbs)
+        eri = getattr(integrals.I2_eri, "_spatial", integrals.I2_eri)
+        key = plan_cache.key(
+            (bra, ket, cr0, cr1, an0, an1),
+            adets if is_alpha else bdets,
+            eri,
+            n_orb=int(n_orb),
+            is_alpha=is_alpha,
+            n_dest=n_dest,
+        )
+        plan_cache.demand[key] = nbytes
+        plan = plan_cache.get(key)
+        if plan is not None:
+            _apply_cpu_transition_plan(
+                plan_cache,
+                plan,
+                adets,
+                bdets,
+                T.contiguous(),
+                out,
+                int(M_b),
+                n_outputs,
+                int(T_stride),
+                is_alpha,
+                n_limbs,
+                BLOCK,
+            )
+            return
+        if plan_cache.can_store(nbytes):
+            plan_key = key
+        else:
+            plan_cache.skipped += 1
+    elif plan_cache is not None:
+        plan_cache.skipped += 1
 
     if not bra_sorted:
         order = torch.argsort(bra, stable=True)
@@ -429,12 +529,60 @@ def apply_same_spin_doubles(
         an0 = an0[order]
         an1 = an1[order]
 
-    n_dest = int(M_a) if is_alpha else int(M_b)
     counts = torch.bincount(bra, minlength=n_dest)
     offsets = torch.empty(int(counts.numel()) + 1, dtype=torch.int64, device=device)
     offsets[0] = 0
     torch.cumsum(counts, 0, out=offsets[1:])
 
+    T = T.contiguous()
+    if plan_key is not None:
+        cpu_offsets, cpu_ket = offsets.cpu(), ket.to("cpu", copy=True)
+        cpu_eij = torch.empty(ket.numel(), dtype=out.dtype)
+        cpu_masks = torch.empty((ket.numel(), n_limbs), dtype=torch.int64)
+        # Bound cold PyTorch factor/mask construction separately from plan uploads.
+        chunk = max(1, plan_cache.gpu_budget_bytes // (640 * n_limbs))
+        for start in range(0, ket.numel(), chunk):
+            stop = min(start + chunk, ket.numel())
+            cpu_eij[start:stop].copy_(
+                _move_element_factor(
+                    bra[start:stop],
+                    an0[start:stop],
+                    an1[start:stop],
+                    cr0[start:stop],
+                    cr1[start:stop],
+                    adets if is_alpha else bdets,
+                    int(n_orb),
+                    integrals,
+                    is_alpha=is_alpha,
+                )
+            )
+            cpu_masks[start:stop].copy_(
+                _xor_parity_masks(
+                    cr0[start:stop],
+                    cr1[start:stop],
+                    an0[start:stop],
+                    an1[start:stop],
+                    n_limbs,
+                    is_alpha,
+                )
+            )
+        plan = (cpu_offsets, cpu_ket, cpu_eij, cpu_masks)
+        plan_cache.store(plan_key, plan, owned_cpu=True)
+        _apply_cpu_transition_plan(
+            plan_cache,
+            plan,
+            adets,
+            bdets,
+            T,
+            out,
+            int(M_b),
+            n_outputs,
+            int(T_stride),
+            is_alpha,
+            n_limbs,
+            BLOCK,
+        )
+        return
     eij = _move_element_factor(
         bra,
         an0,
@@ -446,11 +594,6 @@ def apply_same_spin_doubles(
         integrals,
         is_alpha=is_alpha,
     ).contiguous()
-    T = T.contiguous()
-
-    n_outputs = int(M_a) * int(M_b)
-    if n_outputs == 0:
-        return
     _launch_same_spin_doubles(
         adets,
         bdets,
@@ -470,3 +613,64 @@ def apply_same_spin_doubles(
         n_limbs=n_limbs,
         BLOCK=BLOCK,
     )
+
+
+def _launch_transition_plan(
+    plan: tuple[Tensor, Tensor, Tensor, Tensor],
+    adets: Tensor,
+    bdets: Tensor,
+    T: Tensor,
+    out: Tensor,
+    M_b: int,
+    N: int,
+    T_stride: int,
+    is_alpha: bool,
+    n_limbs: int,
+    BLOCK: int,
+    row_start: int = 0,
+) -> None:
+    """Launch one real plan with no persistent GPU cache or output retention."""
+    offsets, ket, eij, masks = plan
+    rows = offsets.numel() - 1
+    outputs = rows * M_b if is_alpha else (N // M_b) * rows
+    _same_spin_plan_kernel[(triton.cdiv(outputs, int(BLOCK)),)](
+        adets,
+        bdets,
+        offsets,
+        ket,
+        eij,
+        masks,
+        T,
+        out,
+        M_b,
+        outputs,
+        T_stride,
+        row_start,
+        rows,
+        IS_ALPHA=is_alpha,
+        N_LIMBS=n_limbs,
+        BLOCK=int(BLOCK),
+    )
+
+
+def _apply_cpu_transition_plan(
+    cache: _TransitionPlanCache,
+    plan: tuple[Tensor, Tensor, Tensor, Tensor],
+    adets: Tensor,
+    bdets: Tensor,
+    T: Tensor,
+    out: Tensor,
+    M_b: int,
+    N: int,
+    T_stride: int,
+    is_alpha: bool,
+    n_limbs: int,
+    BLOCK: int,
+) -> None:
+    """Release each active GPU plan before allocating the next chunk."""
+    for row, chunk in cache.chunks(plan):
+        gpu = cache.upload(chunk, out.device)
+        _launch_transition_plan(
+            gpu, adets, bdets, T, out, M_b, N, T_stride, is_alpha, n_limbs, BLOCK, row_start=row
+        )
+        del gpu
