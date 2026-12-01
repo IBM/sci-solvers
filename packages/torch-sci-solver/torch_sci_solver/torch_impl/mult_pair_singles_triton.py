@@ -82,13 +82,13 @@ def _block_singles_kernel(
     keys = tl.full((SPECTATORS,), key, tl.int64)
     ar, br = (keys, spec) if ALPHA else (spec, keys)
     lo, hi = tl.load(Off + key), tl.load(Off + key + 1)
-    acc = tl.load(Y + output, valid, other=0).to(tl.float64)
+    acc = tl.load(Y + output, valid, other=0)
     jlane = tl.arange(0, ORBITALS).to(tl.int64)
     for move in range(lo, hi):
         cr, an = tl.load(Cr + move).to(tl.int64), tl.load(An + move).to(tl.int64)
         ket = tl.load(Ket + move).to(tl.int64)
         p = pair_range(tl.minimum(cr, an), tl.maximum(cr, an), A, ar, B, br, valid, LIMBS)
-        element = tl.full((SPECTATORS,), 0, tl.float64)
+        element = tl.full((SPECTATORS,), 0, acc.dtype)
         for start in range(0, 2 * norb, ORBITALS):
             j = start + jlane
             on = valid[:, None] & (j[None, :] < 2 * norb)
@@ -113,13 +113,13 @@ def _block_singles_kernel(
                 d = cr * E0 + an * E1 + j * E2 + j * E3
                 ex = cr * E0 + j * E1 + j * E2 + an * E3
                 dm, em = on, on
-            direct = tl.load(ERI + d[None, :], dm, other=0).to(tl.float64)
-            exchange = tl.load(ERI + ex[None, :], em, other=0).to(tl.float64)
-            element += tl.sum((direct - exchange) * occ.to(tl.float64), axis=1)
-        element += tl.load(H1 + cr * H0 + an * H1_stride).to(tl.float64)
+            direct = tl.load(ERI + d[None, :], dm, other=0).to(acc.dtype)
+            exchange = tl.load(ERI + ex[None, :], em, other=0).to(acc.dtype)
+            element += tl.sum((direct - exchange) * occ.to(acc.dtype), axis=1)
+        element += tl.load(H1 + cr * H0 + an * H1_stride).to(acc.dtype)
         address = ket * stride + spec if ALPHA else spec * stride + ket
-        value = tl.load(X + address, valid, other=0).to(tl.float64)
-        acc += element * (1 - 2 * (p & 1)).to(tl.float64) * value
+        value = tl.load(X + address, valid, other=0).to(acc.dtype)
+        acc += element * (1 - 2 * (p & 1)).to(acc.dtype) * value
     tl.store(Y + output, acc.to(Y.dtype.element_ty), valid)
 
 

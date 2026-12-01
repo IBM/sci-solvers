@@ -45,6 +45,44 @@ pytestmark = pytest.mark.gpu
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_singles_arithmetic_matches_selected_precision(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compiled singles use FP32 arithmetic for FP32 inputs and FP64 for FP64 inputs."""
+    from torch_sci_solver.torch_impl import mult_pair_singles_triton as singles
+
+    device = _cuda()
+    basis, norb = _basis("full_product", device)
+    helpers = _helpers(basis, norb, device)
+    integrals = _integrals(norb, device, dtype)
+    hii = make_diag_terms_pair_torch(basis, norb, integrals)
+    kernel = singles._block_singles_kernel
+    assembly = []
+
+    class Capture:
+        """Forward actual CUDA launches and retain the generated PTX."""
+
+        def __getitem__(self, grid: tuple) -> object:
+            def launch(*args: object, **kwargs: object) -> object:
+                compiled = kernel[grid](*args, **kwargs)
+                assembly.append(compiled.asm["ptx"])
+                return compiled
+
+            return launch
+
+    monkeypatch.setattr(singles, "_block_singles_kernel", Capture())
+    vector = _randn(basis.n_pairs, dtype, device, 0)
+    expected = mult_pair_torch(hii, vector, basis, helpers, norb, integrals)
+    actual = mult_pair_torch(
+        hii, vector, basis, helpers, norb, integrals, triton_matvec=True,
+    )
+    tolerance = 2e-5 if dtype == torch.float32 else 1e-12
+    torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
+    assert assembly
+    assert all((".f64" in ptx) == (dtype == torch.float64) for ptx in assembly)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("is_alpha", [True, False])
 @pytest.mark.parametrize("n_limbs", [1, 2, 3])
 def test_plan_sign_matches_integer_popcount(
