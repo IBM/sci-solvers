@@ -313,8 +313,12 @@ def build_selected_complex_ci_problem(
     :class:`~sci_solvers.eigen_problem.EigenProblem`.
 
     Args:
-        strs_a: Alpha CI strings (int64 bitmask array).
-        strs_b: Beta CI strings (int64 bitmask array).
+        strs_a: Alpha CI strings. A 1-D bitmask array (or sequence of Python
+            ints); above 63 orbitals, Python ints of any width or an
+            ``(M, n_limbs)`` 8-byte integer limb matrix (limb 0 lowest). An
+            ``(M, 1)`` matrix at ``norb <= 63`` is accepted and normalized to
+            the 1-D single-word form.
+        strs_b: Beta CI strings, same representation as ``strs_a``.
         hcore: Complex Hermitian ``(norb, norb)`` one-electron integrals.
         eri: Full dense complex chemist-order ``(norb, norb, norb, norb)`` ERI.
         norb: Number of spatial orbitals.
@@ -373,14 +377,33 @@ def build_selected_complex_ci_problem(
     dev = torch.device(device) if isinstance(device, str) else device
     dtype = torch.complex128
 
-    strs_a = np.ascontiguousarray(strs_a, dtype=np.int64)
-    strs_b = np.ascontiguousarray(strs_b, dtype=np.int64)
-    dim = int(len(strs_a) * len(strs_b))
+    # Above 63 orbitals a signed int64 cannot carry the strings; the torch
+    # tables and kernels take low-limb-first int64 rows instead. At or below
+    # 63 a one-limb (M, 1) matrix is normalized to the 1-D single-word form, so
+    # the rest of the stack (RDM row maps, link tables) stays on the old path.
+    if norb > 63:
+        from sci_solvers.complex_rdm import _as_det_rows
 
-    adets = _to_int64_python(strs_a.tolist())
-    bdets = _to_int64_python(strs_b.tolist())
-    adets_t = torch.tensor(adets, dtype=torch.int64, device=dev)
-    bdets_t = torch.tensor(bdets, dtype=torch.int64, device=dev)
+        a_rows = _as_det_rows(strs_a, norb)
+        b_rows = _as_det_rows(strs_b, norb)
+        dim = int(a_rows.shape[0] * b_rows.shape[0])
+        adets_t = torch.tensor(a_rows, dtype=torch.int64, device=dev)
+        bdets_t = torch.tensor(b_rows, dtype=torch.int64, device=dev)
+        # The table builder and kernels consume the same rows directly.
+        adets, bdets = a_rows, b_rows
+        public_strs_a = a_rows if np.ndim(strs_a) == 2 else np.asarray(strs_a, dtype=object)
+        public_strs_b = b_rows if np.ndim(strs_b) == 2 else np.asarray(strs_b, dtype=object)
+    else:
+        from sci_solvers.complex_rdm import _as_single_word_strings
+
+        strs_a = np.ascontiguousarray(_as_single_word_strings(strs_a, norb), dtype=np.int64)
+        strs_b = np.ascontiguousarray(_as_single_word_strings(strs_b, norb), dtype=np.int64)
+        dim = int(len(strs_a) * len(strs_b))
+        adets = _to_int64_python(strs_a.tolist())
+        bdets = _to_int64_python(strs_b.tolist())
+        adets_t = torch.tensor(adets, dtype=torch.int64, device=dev)
+        bdets_t = torch.tensor(bdets, dtype=torch.int64, device=dev)
+        public_strs_a, public_strs_b = strs_a, strs_b
 
     integrals = _complex_torch_integrals(hcore, eri, norb, dev, dtype)
     helpers = list(generate_all_torch_helpers(adets, bdets, norb, device=dev))
@@ -419,10 +442,10 @@ def build_selected_complex_ci_problem(
     #     nelec/hcore/eri.
     # hcore/eri stay the ORIGINAL complex arrays (not float64-cast) so the
     # complex-correct RDM/energy rebuild sees the true integrals.
-    problem.strs_a = strs_a
-    problem.strs_b = strs_b
-    problem.Na = int(len(strs_a))
-    problem.Nb = int(len(strs_b))
+    problem.strs_a = public_strs_a
+    problem.strs_b = public_strs_b
+    problem.Na = int(len(public_strs_a))
+    problem.Nb = int(len(public_strs_b))
     problem.norb = norb
     problem.nelec = (int(nelec[0]), int(nelec[1]))
     problem.hcore = hcore

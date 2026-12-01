@@ -46,7 +46,8 @@ Scope / limitations
   re-indexed onto the **connected set** -- the selected determinants plus every
   destination reachable from them by one excitation (via a ``row_map`` built as a
   :class:`~sci_solvers.complex_rdm.SparseAddressMap` keyed directly on determinant
-  bitmasks -- see :func:`~sci_solvers.complex_rdm._link_arrays_selected`). The
+  bitmasks -- or on low-limb-first int64 rows above 63 spin-orbitals; see
+  :func:`~sci_solvers.complex_rdm._link_arrays_selected`). The
   connected set (not just the selected set) is
   required because the two-body Gram term ``sum_K conj(B[q,p,K]) B[r,s,K]`` sums over
   intermediates ``K`` outside the selected space; its size is bounded by
@@ -70,7 +71,7 @@ from typing import Tuple, Union
 
 import numpy as np
 
-from sci_solvers.complex_rdm import SparseAddressMap
+from sci_solvers.complex_rdm import SparseAddressMap, _dets_to_limb_rows, _sorted_address_union
 from sci_solvers.eigen_problem import HermitianOperator
 
 
@@ -541,23 +542,32 @@ def _attach_spinless_attributes(problem, det_list, nmo: int, n: int, hcore, eri)
 _RDM_CHUNK_DIM_THRESHOLD = 50_000
 
 
-def _selected_address_map(strs) -> SparseAddressMap:
+def _selected_address_map(strs, nmo: int) -> SparseAddressMap:
     """Map selected determinant bitmasks to their row in the amplitude vector.
 
     ``strs`` may be any subset of ``cistring.make_strings(range(nmo), N)``, in any
     order. Returns the ``row_map`` the ``complex_rdm`` link filter consumes to
     restrict every excitation to selected -> selected transitions: a
-    :class:`~sci_solvers.complex_rdm.SparseAddressMap` where ``row_map[bitmask]`` is
-    the row of that determinant in the selected amplitude vector, or ``-1`` when the
-    determinant is not selected.
+    :class:`~sci_solvers.complex_rdm.SparseAddressMap` where ``row_map[det]`` is
+    the row of that determinant in the selected amplitude vector, or ``-1`` when
+    the determinant is not selected.
 
-    Keyed directly on the determinant **bitmask** (not a pyscf canonical ``cistring``
+    Keyed directly on the determinant bitmask (not a pyscf canonical ``cistring``
     address): the link table this ``row_map`` filters
     (:func:`~sci_solvers.complex_rdm._link_arrays_selected`) is itself built from
     bitmasks, bypassing pyscf's ``cistring`` addressing entirely (its C ``binomial()``
     helper is an unmemoized, exponential-in-``norb`` recursion once ``norb > 20`` --
     unusable at e.g. ``nmo=56``, regardless of how few determinants are selected).
+
+    For ``nmo > 63`` the key is the ``(n_limbs,)`` int64 limb row of the
+    determinant instead (limb 0 lowest, see
+    :func:`~sci_solvers.complex_rdm._dets_to_limb_rows`), so the map is not
+    capped at a signed int64's 63 usable bits.
     """
+    if nmo > 63:
+        det_rows = _dets_to_limb_rows(strs, nmo)
+        rows = np.arange(det_rows.shape[0], dtype=np.int64)
+        return SparseAddressMap(det_rows, rows)
     det_ints = np.asarray([int(s) for s in strs], dtype=np.int64)
     rows = np.arange(det_ints.shape[0], dtype=np.int64)
     return SparseAddressMap(det_ints, rows)
@@ -585,22 +595,28 @@ def _row_map_for(strs, nmo: int, n: int):
         return None
     if _is_full_canonical_strs(strs, nmo, n):
         return None
-    return _selected_address_map(strs)
+    return _selected_address_map(strs, nmo)
 
 
-def _sorted_strs_for(strs, row_map):
-    """Sorted-ascending ``int64`` bitmasks for the selected-source link builder.
+def _sorted_strs_for(strs, row_map, nmo: int):
+    """Sorted determinants for the selected-source link builder.
 
     Returns ``None`` on the full-canonical path (``row_map is None``), else the
-    selected determinant bitmasks sorted ascending. Not required for correctness --
-    :func:`~sci_solvers.complex_rdm._link_arrays_selected` makes no ordering
-    assumption on ``strs`` -- but harmless and kept for a deterministic link-table
-    row order. The link builder addresses sources by bitmask directly and the
-    ``row_map`` filter keys on those same bitmasks, so re-sorting the strs here does
-    not disturb the amplitude-to-row alignment ``row_map`` encodes.
+    selected determinants sorted ascending -- single-word int64 bitmasks, or
+    ``(n_limbs,)`` int64 limb rows for ``nmo > 63``. Not required for
+    correctness -- :func:`~sci_solvers.complex_rdm._link_arrays_selected` makes
+    no ordering assumption on ``strs`` -- but harmless and kept for a
+    deterministic link-table row order. The link builder addresses sources by
+    determinant directly and the ``row_map`` filter keys on those same keys, so
+    re-sorting the strs here does not disturb the amplitude-to-row alignment
+    ``row_map`` encodes.
     """
     if row_map is None:
         return None
+    if nmo > 63:
+        rows = _dets_to_limb_rows(strs, nmo)
+        order = np.lexsort(tuple(rows[:, k] for k in range(rows.shape[1] - 1, -1, -1)))
+        return rows[order]
     return np.sort(np.asarray([int(s) for s in strs], dtype=np.int64))
 
 
@@ -642,7 +658,7 @@ def _alpha_link_sorted(nmo: int, n: int, *, row_map=None, strs=None):
         keep = row_map[src] >= 0
         p, q, dst, src, sign = p[keep], q[keep], dst[keep], src[keep], sign[keep]
         sel_addr = row_map.present_addrs()
-        connected = np.union1d(sel_addr, dst)
+        connected = _sorted_address_union(sel_addr, dst)
         canon_to_conn = SparseAddressMap(connected, np.arange(connected.shape[0], dtype=np.int64))
         src = canon_to_conn[src]
         dst = canon_to_conn[dst]
@@ -681,7 +697,7 @@ def _embed_connected(
     keep = row_map[src] >= 0
     dst = dst[keep]
     sel_addr = row_map.present_addrs()
-    connected = np.union1d(sel_addr, dst)
+    connected = _sorted_address_union(sel_addr, dst)
     canon_to_conn = SparseAddressMap(connected, np.arange(connected.shape[0], dtype=np.int64))
     C_conn = np.zeros(connected.shape[0], dtype=Cvec.dtype)
     C_conn[canon_to_conn[sel_addr]] = Cvec[row_map[sel_addr]]
@@ -798,7 +814,9 @@ def spinless_rdm12(
 
     Selected-CI support: pass ``strs`` (the selected determinant list parallel to
     ``amplitudes``) to reconstruct the RDMs over an arbitrary **subset** of the
-    canonical ``(nmo, N)`` determinants. A ``row_map`` derived from ``strs`` keeps
+    canonical ``(nmo, N)`` determinants. Determinants wider than 63 bits are
+    carried as low-limb-first int64 rows, so ``nmo`` is not capped there. A
+    ``row_map`` derived from ``strs`` keeps
     only links with a selected source and re-indexes the intermediate determinant
     axis onto the *connected set* (the selected determinants plus their
     single-excitation reachable destinations), threaded into both the direct and
@@ -828,7 +846,7 @@ def spinless_rdm12(
     C = np.ascontiguousarray(amplitudes).reshape(-1, 1).astype(np.complex128)
     dim = C.shape[0]
     row_map = _row_map_for(strs, int(nmo), int(n_particles))
-    strs_sorted = _sorted_strs_for(strs, row_map)
+    strs_sorted = _sorted_strs_for(strs, row_map, int(nmo))
     resolved = _resolve_rdm_chunk(chunk, dim, int(nmo))
     if resolved is not None:
         return _spinless_rdm12_chunked(
@@ -865,7 +883,7 @@ def spinless_rdm1(
     C = np.ascontiguousarray(amplitudes).reshape(-1, 1).astype(np.complex128)
     dim = C.shape[0]
     row_map = _row_map_for(strs, int(nmo), int(n_particles))
-    strs_sorted = _sorted_strs_for(strs, row_map)
+    strs_sorted = _sorted_strs_for(strs, row_map, int(nmo))
     resolved = _resolve_rdm_chunk(chunk, dim, int(nmo))
     if resolved is not None:
         nmo_i, n_i = int(nmo), int(n_particles)

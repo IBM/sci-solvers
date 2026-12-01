@@ -48,6 +48,133 @@ from typing import Tuple
 
 import numpy as np
 
+_MASK64 = (1 << 64) - 1
+
+
+def _n_limbs_for(norb: int) -> int:
+    """Number of int64 limbs needed to hold an ``norb``-bit determinant."""
+    return max(1, (int(norb) + 63) // 64)
+
+
+def _dets_to_limb_rows(dets, norb: int) -> np.ndarray:
+    """Pack determinant bitmasks into an ``(M, n_limbs)`` int64 matrix, low limb first.
+
+    Limb ``k`` holds bits ``[64k, 64k + 64)`` as a signed-int64 bit pattern, the
+    same convention the torch determinant code uses, so a determinant wider than
+    63 bits is representable even though a single signed int64 cannot hold it.
+
+    Raises:
+        TypeError: the input carries non-integer values.
+        ValueError: a determinant is negative (typically a signed-int64 input
+            whose bit 63 was set) or sets a bit at or above ``norb``.
+    """
+    arr = np.asarray(dets)
+    if arr.dtype.kind == "f":
+        # NumPy infers float64 for a *list* holding a value >= 2**63; recover
+        # the exact Python ints instead of truncating them through float.
+        if isinstance(dets, np.ndarray):
+            raise TypeError(f"determinant strings must be integers, got {arr.dtype}")
+        exact = np.asarray(dets, dtype=object)
+        if not all(isinstance(v, (int, np.integer)) for v in exact.ravel().tolist()):
+            raise TypeError(f"determinant strings must be integers, got {arr.dtype}")
+        dets = exact.tolist()
+    values = [int(s) for s in dets]
+    n_limbs = _n_limbs_for(norb)
+    out = np.empty((len(values), n_limbs), dtype=np.int64)
+    for i, value in enumerate(values):
+        if value < 0 or value.bit_length() > int(norb):
+            raise ValueError(
+                f"determinant {value} does not fit in norb={int(norb)} orbitals; "
+                "pass determinants wider than 63 bits as Python ints (an object "
+                "array), not signed int64."
+            )
+        for k in range(n_limbs):
+            word = (value >> (64 * k)) & _MASK64
+            out[i, k] = word - (1 << 64) if word >> 63 else word
+    return out
+
+
+def _as_det_rows(dets, norb: int) -> np.ndarray:
+    """Normalize determinant strings to ``(M, n_limbs)`` int64 limb rows.
+
+    Accepts Python ints of any width, a 1-D integer bitmask array (only the
+    low 64 bits of a fixed-width input), or an already-split
+    ``(M, n_limbs)`` 8-byte integer matrix (limb 0 lowest, signed or unsigned
+    bit patterns). A 2-D matrix must have exactly the limb count ``norb``
+    needs, and bits above ``norb`` are cleared -- the same normalization the
+    torch determinant helpers apply.
+    """
+    arr = np.asarray(dets)
+    if arr.ndim != 2:
+        return _dets_to_limb_rows(dets, norb)
+    n_limbs = _n_limbs_for(norb)
+    if arr.dtype.kind not in "iu" or arr.dtype.itemsize != 8:
+        raise TypeError(f"limb matrices must be 8-byte integer arrays, got {arr.dtype}")
+    if arr.shape[1] != n_limbs:
+        raise ValueError(
+            f"limb matrix has {arr.shape[1]} limbs, expected {n_limbs} for norb={int(norb)}"
+        )
+    rows = np.array(arr, dtype=np.uint64, copy=True)  # bit pattern, any byte order
+    valid = int(norb) - 64 * (n_limbs - 1)
+    if valid < 64:
+        rows[:, -1] &= np.uint64((1 << valid) - 1)
+    return rows.view(np.int64)
+
+
+def _as_single_word_strings(dets, norb: int) -> np.ndarray:
+    """Normalize 1-D bitmasks or an ``(M, 1)`` one-limb matrix to 1-D.
+
+    At ``norb <= 63`` a one-limb matrix and a single-word bitmask are the same
+    representation, so accept either and hand the single-word path a 1-D array.
+    A wider limb matrix is rejected: that basis needs the ``norb > 63`` path.
+    """
+    arr = np.asarray(dets)
+    if arr.ndim != 2:
+        return dets
+    n_limbs = _n_limbs_for(norb)
+    if arr.shape[1] != n_limbs:
+        raise ValueError(
+            f"limb matrix has {arr.shape[1]} limbs, expected {n_limbs} for norb={int(norb)}"
+        )
+    return _as_det_rows(arr, norb).reshape(-1)
+
+
+def _det_rows_view(rows: np.ndarray) -> np.ndarray:
+    """1-D comparison view of ``(M, n_limbs)`` determinant rows.
+
+    Each limb becomes a big-endian signed int64 field, so numpy's structured
+    comparison orders rows by limb 0 first (low limb primary) -- the same
+    lexicographic row order ``np.lexsort`` and ``np.unique(..., axis=0)`` give.
+    """
+    rows = np.ascontiguousarray(rows, dtype=np.int64)
+    dtype = np.dtype([(f"w{k}", ">i8") for k in range(rows.shape[1])])
+    return rows.view(dtype).reshape(-1)
+
+
+def _sorted_address_union(sel_addr: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Sorted union of determinant addresses, single-word or multi-limb rows."""
+    if np.ndim(sel_addr) == 2:
+        return np.unique(np.concatenate([sel_addr, dst], axis=0), axis=0)
+    return np.union1d(sel_addr, dst)
+
+
+def _xor_bit_at(rows: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """XOR the single bit at each orbital index ``positions`` into ``rows``.
+
+    ``rows`` is ``(..., n_limbs)`` low-limb-first int64; ``positions`` the
+    orbital indices, broadcastable to ``rows.shape[:-1]``. A single-bit mask at
+    orbital 63 is the sign bit of a signed int64, so the XOR is done through an
+    unsigned view of the same buffer (signed left shifts into that bit overflow).
+    """
+    rows = np.ascontiguousarray(rows)
+    pos = np.broadcast_to(positions, rows.shape[:-1]).reshape(-1).astype(np.int64)
+    flat = rows.reshape(-1, rows.shape[-1])
+    limb = pos >> 6
+    bits = np.uint64(1) << (pos & 63).astype(np.uint64)
+    idx = np.arange(flat.shape[0], dtype=np.int64)
+    np.bitwise_xor.at(flat.view(np.uint64), (idx, limb), bits)
+    return flat.reshape(rows.shape)
+
 
 class SparseAddressMap:
     """Canonical determinant address -> row/index, without a dense ``num_strings``-length array.
@@ -59,16 +186,37 @@ class SparseAddressMap:
     space (e.g. ``norb=56, nele=36`` -> ``C(56, 36) ~ 7.9e14`` addresses). Since only a handful
     of addresses (the selected determinants and their single-excitation neighbors) are ever
     looked up, a sorted-keys + ``searchsorted`` map costs ``O(len(addrs))`` instead.
+
+    ``addrs`` may also be ``(M, n_limbs)`` int64 determinant rows (limb 0 lowest,
+    see :func:`_dets_to_limb_rows`), for determinants wider than a signed
+    int64; lookups then take and return the same row representation.
     """
 
     def __init__(self, addrs: np.ndarray, rows: np.ndarray):
         """Build the map from parallel ``addrs`` (keys) and ``rows`` (values) arrays."""
-        order = np.argsort(addrs, kind="stable")
-        self._addrs = np.asarray(addrs, dtype=np.int64)[order]
+        addrs = np.asarray(addrs)
+        self._limbs = int(addrs.shape[1]) if addrs.ndim == 2 else None
+        if self._limbs is None:
+            self._addrs = np.asarray(addrs, dtype=np.int64)
+            order = np.argsort(self._addrs, kind="stable")
+        else:
+            self._addrs = np.ascontiguousarray(addrs, dtype=np.int64)
+            order = np.argsort(_det_rows_view(self._addrs), kind="stable")
+        self._addrs = self._addrs[order]
         self._rows = np.asarray(rows, dtype=np.int64)[order]
+        if self._limbs is not None:
+            self._view = _det_rows_view(self._addrs)
 
     def __getitem__(self, queries: np.ndarray) -> np.ndarray:
         """Vectorized lookup; ``-1`` for an address not in the map."""
+        if self._limbs is not None:
+            queries = np.ascontiguousarray(queries, dtype=np.int64)
+            pos = np.searchsorted(self._view, _det_rows_view(queries))
+            pos_c = np.clip(pos, 0, len(self._addrs) - 1)
+            found = (pos < len(self._addrs)) & np.all(self._addrs[pos_c] == queries, axis=1)
+            out = np.full(queries.shape[0], -1, dtype=np.int64)
+            out[found] = self._rows[pos_c[found]]
+            return out
         queries = np.asarray(queries, dtype=np.int64)
         pos = np.searchsorted(self._addrs, queries)
         pos_c = np.clip(pos, 0, len(self._addrs) - 1)
@@ -110,9 +258,10 @@ def _link_arrays_selected(norb: int, nele: int, strs: np.ndarray):
     determinant list ``strs`` (an arbitrary subset of the canonical ``(norb, nele)``
     strings). Unlike :func:`_link_arrays`, whose ``src``/``dst`` are **canonical
     ``cistring`` addresses** (meaningful only because the full-canonical table's row
-    index *is* its address), here ``src``/``dst`` are the determinant **bitmasks**
-    themselves -- the address space :class:`SparseAddressMap` keys the selected
-    ``row_map``/connected-set index on for this path.
+    index *is* its address), here ``src``/``dst`` are the determinant **keys**
+    themselves -- single-word bitmasks, or ``(n_links, n_limbs)`` int64 limb rows
+    for ``norb > 63`` -- the address space :class:`SparseAddressMap` keys the
+    selected ``row_map``/connected-set index on for this path.
 
     This never calls ``pyscf.fci.cistring.gen_linkstr_index``/``strs2addr``: both
     ultimately rely on pyscf's C ``binomial()`` helper, an unmemoized Pascal's-triangle
@@ -126,7 +275,18 @@ def _link_arrays_selected(norb: int, nele: int, strs: np.ndarray):
     ``len(strs) * nele * nvir`` entries, with no combinatorial addressing at all.
 
     ``strs`` need not be sorted (unlike the ``cistring``-backed version this replaces).
+    For ``norb > 63`` this dispatches to :func:`_link_arrays_selected_limbs` and
+    returns ``dst``/``src`` as ``(n_links, n_limbs)`` int64 rows instead of
+    single-word bitmasks.
     """
+    if norb > 63:
+        return _link_arrays_selected_limbs(norb, nele, _as_det_rows(strs, norb))
+    if np.ndim(strs) == 2:
+        raise ValueError(
+            "a 2-D limb matrix is the norb > 63 representation; "
+            f"norb={int(norb)} expects a 1-D bitmask array"
+        )
+
     strs = np.ascontiguousarray(np.asarray(strs, dtype=np.int64))
     nsel = strs.shape[0]
     orbs = np.arange(norb, dtype=np.int64)
@@ -164,6 +324,69 @@ def _link_arrays_selected(norb: int, nele: int, strs: np.ndarray):
     dst_all = np.concatenate([dst_diag.ravel(), dst.ravel()])
     sign_all = np.concatenate([sign_diag.ravel(), sign.ravel()])
     src_all = np.concatenate([src_diag.ravel(), src_off.ravel()])
+    return p, q, dst_all, src_all, sign_all
+
+
+def _link_arrays_selected_limbs(norb: int, nele: int, rows: np.ndarray):
+    """Multi-limb :func:`_link_arrays_selected` for ``norb > 63``.
+
+    Same ``(p, q, dst, src, sign)`` contract as the single-word builder, with
+    ``dst``/``src`` as ``(n_links, n_limbs)`` int64 rows (limb 0 lowest, see
+    :func:`_dets_to_limb_rows`). Annihilating or creating one orbital touches
+    exactly one limb; the sign is the parity of the occupied orbitals strictly
+    between the annihilated and created index, read from a prefix sum of the
+    occupancy bits so it spans limb boundaries without any wider integer type.
+    """
+    nsel, n_limbs = rows.shape
+    nvir = norb - nele
+
+    # Occupancy bits, one limb at a time (signed shifts still expose bit 63 via & 1).
+    occ_mask = np.empty((nsel, norb), dtype=bool)
+    for k in range(n_limbs):
+        limb_lo = 64 * k
+        limb_hi = min(norb, limb_lo + 64)
+        if limb_hi > limb_lo:
+            occ_mask[:, limb_lo:limb_hi] = (
+                (rows[:, k][:, None] >> np.arange(limb_hi - limb_lo, dtype=np.int64)) & 1
+            ).astype(bool)
+
+    order = np.argsort(~occ_mask, axis=1, kind="stable")  # occupied orbitals first
+    occ_idx = np.sort(order[:, :nele], axis=1)  # (nsel, nele) ascending occ orbitals
+    vir_idx = np.sort(order[:, nele:], axis=1)  # (nsel, nvir) ascending vir orbitals
+
+    # Diagonal (p == q) occupied-occupied entries: the string is unchanged, sign +1.
+    p_diag = occ_idx
+    q_diag = occ_idx
+    dst_diag = np.repeat(rows[:, None, :], nele, axis=1)
+    sign_diag = np.ones((nsel, nele), dtype=np.float64)
+    src_diag = dst_diag
+
+    # Off-diagonal (p != q): annihilate occupied i, create virtual a.
+    shape = (nsel, nele, nvir, n_limbs)
+    occ_b = occ_idx[:, :, None]  # (nsel, nele, 1)
+    vir_b = vir_idx[:, None, :]  # (nsel, 1, nvir)
+    dst = np.broadcast_to(rows[:, None, None, :], shape).copy()
+    dst = _xor_bit_at(dst, occ_b)
+    dst = _xor_bit_at(dst, vir_b)
+
+    # Parity of the occupied orbitals strictly between lo and hi (exclusive).
+    lo = np.minimum(occ_b, vir_b)
+    hi = np.maximum(occ_b, vir_b)
+    prefix = np.zeros((nsel, norb + 1), dtype=np.int64)
+    prefix[:, 1:] = np.cumsum(occ_mask, axis=1, dtype=np.int64)
+    det_idx = np.arange(nsel, dtype=np.int64)[:, None, None]
+    between = prefix[det_idx, hi] - prefix[det_idx, lo + 1]
+    sign = (1 - 2 * (between % 2)).astype(np.float64)
+
+    p_off = np.broadcast_to(vir_b, (nsel, nele, nvir))
+    q_off = np.broadcast_to(occ_b, (nsel, nele, nvir))
+    src_off = np.broadcast_to(rows[:, None, None, :], shape)
+
+    p = np.concatenate([p_diag.ravel(), p_off.ravel()])
+    q = np.concatenate([q_diag.ravel(), q_off.ravel()])
+    dst_all = np.concatenate([dst_diag.reshape(-1, n_limbs), dst.reshape(-1, n_limbs)])
+    sign_all = np.concatenate([sign_diag.ravel(), sign.ravel()])
+    src_all = np.concatenate([src_diag.reshape(-1, n_limbs), src_off.reshape(-1, n_limbs)])
     return p, q, dst_all, src_all, sign_all
 
 
@@ -210,7 +433,7 @@ def _restrict_to_connected_set(link, row_map: SparseAddressMap):
     # Connected set: selected determinants (so C is representable even for the
     # operators that never move them) plus every reachable destination.
     sel_addr = row_map.present_addrs()
-    connected = np.union1d(sel_addr, dst)
+    connected = _sorted_address_union(sel_addr, dst)
     canon_to_conn = SparseAddressMap(connected, np.arange(connected.shape[0], dtype=np.int64))
     n_conn = int(connected.shape[0])
 
@@ -504,10 +727,9 @@ def _make_rdm12_complex_product_chunked(
                     dmb_flat[q * norb + p] = np.conj(v_b)
         return dma_flat.reshape(norb, norb), dmb_flat.reshape(norb, norb), None, None
 
-    blocks: dict = {}
     for i0 in range(0, P, chunk):
         i1 = min(i0 + chunk, P)
-        Ba_i, Bb_i = blocks.pop(i0, None) or _block(i0, i1)
+        Ba_i, Bb_i = _block(i0, i1)
         # dma/dmb[p, q] = <C| E_pq |C> = sum_ij conj(C_ij) B[pq, ij], contracted
         # as an explicit reshape + matmul rather than np.einsum: even with
         # einsum(..., optimize=True), this "aij,ij->a" shape (a tiny leading
@@ -528,8 +750,10 @@ def _make_rdm12_complex_product_chunked(
                 Ba_j, Bb_j = Ba_i, Bb_i
                 B_j_flat = B_i_flat
             else:
+                # Rebuild rather than cache: keeping every block alive would
+                # reintroduce the full (norb*norb, n_ij) residency this path
+                # exists to avoid. The Gram matmuls dominate the scatter cost.
                 Ba_j, Bb_j = _block(j0, j1)
-                blocks[j0] = (Ba_j, Bb_j)
                 B_j_flat = (Ba_j + Bb_j).reshape(j1 - j0, n_ij)
             if G is not None:
                 G[i0:i1, j0:j1] = B_i_flat.conj() @ B_j_flat.T

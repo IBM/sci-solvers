@@ -71,6 +71,14 @@ def _selected_strings(norb: int, n_elec: int, picks: tuple[int, ...]) -> np.ndar
     return np.sort(canon[list(picks)])
 
 
+def _det(*orbs: int) -> int:
+    """Arbitrary-precision bitmask of the spatial orbitals in ``orbs``."""
+    mask = 0
+    for orb in orbs:
+        mask |= 1 << int(orb)
+    return mask
+
+
 def _embed_into_full_canonical(
     C_sel: np.ndarray, strs_a: np.ndarray, strs_b: np.ndarray, norb: int, nelec: tuple[int, int]
 ) -> np.ndarray:
@@ -300,3 +308,203 @@ def test_complex_capable_solvers_agree_on_selected_product_subspace(name):
     solver = create_solver(name, symmetrize_spin=False)
     results = solver.sci_solver_callable([(sel_a, sel_b)], hcore, eri, norb, (n_a, n_b))
     assert np.isclose(results[0].energy, w[0], atol=1e-6), name
+
+
+# ---------------------------------------------------------------------------
+# selected product subspaces past the 63-bit signed-int64 string limit
+# ---------------------------------------------------------------------------
+def _wide_product_strings() -> tuple[np.ndarray, np.ndarray]:
+    """4 alpha / 3 beta strings at 70 orbitals, with bits 63, 64, 65 and 69 set."""
+    sel_a = np.array(sorted([_det(64, 0), _det(65, 2), _det(69, 1), _det(63, 5)]), dtype=object)
+    sel_b = np.array(sorted([_det(64, 3), _det(66, 4), _det(69, 0)]), dtype=object)
+    return sel_a, sel_b
+
+
+def test_selected_problem_limb_rows_match_single_word():
+    """A one-limb matrix at ``norb <= 63`` is normalized to the single-word path.
+
+    The limb-row form is the ``norb > 63`` representation; below that the
+    builder must hand the rest of the stack (RDM row maps, link tables) the
+    same 1-D strings as the bitmask input, so both forms produce a bit-identical
+    operator and a working solver/RDM path.
+    """
+    norb, n_a, n_b = 5, 2, 2
+    hcore, eri = _random_complex_hermitian_integrals(norb, seed=5)
+    sel_a = _selected_strings(norb, n_a, (0, 2, 4, 6))
+    sel_b = _selected_strings(norb, n_b, (1, 3, 5, 7))
+
+    p_word = build_selected_complex_ci_problem(sel_a, sel_b, hcore, eri, norb, (n_a, n_b))
+    p_limb = build_selected_complex_ci_problem(
+        sel_a[:, None], sel_b[:, None], hcore, eri, norb, (n_a, n_b)
+    )
+    assert p_limb.strs_a.ndim == 1 and p_limb.strs_b.ndim == 1
+    H_word = p_word.sparse().toarray()
+    H_limb = p_limb.sparse().toarray()
+    np.testing.assert_array_equal(H_limb, H_word)
+    np.testing.assert_allclose(H_limb, H_limb.conj().T, atol=1e-12)
+
+    # A matrix that does not match the one-limb width is rejected rather than
+    # silently taking the wrong representation, and the RDM link builder
+    # refuses the multi-limb form below the width that needs it.
+    from sci_solvers.complex_rdm import _link_arrays_selected
+
+    with pytest.raises(ValueError, match="expected 1"):
+        build_selected_complex_ci_problem(
+            np.repeat(sel_a[:, None], 2, axis=1), sel_b, hcore, eri, norb, (n_a, n_b)
+        )
+    with pytest.raises(ValueError, match="norb > 63"):
+        _link_arrays_selected(norb, n_a, sel_a[:, None])
+
+    # End to end: the solver consumes the (M, 1) batches, builds the normalized
+    # problem, and its RDM path sees the 1-D strings.
+    w = np.linalg.eigvalsh(H_word)
+    solver = create_solver("arpack", symmetrize_spin=False)
+    results = solver.sci_solver_callable(
+        [(sel_a[:, None], sel_b[:, None])], hcore, eri, norb, (n_a, n_b)
+    )
+    assert np.isclose(results[0].energy, w[0], atol=1e-6)
+    np.testing.assert_allclose(results[0].rdm1, results[0].rdm1.conj().T, atol=1e-8)
+    assert np.isclose(np.real(results[0].rdm1.trace()), n_a + n_b, atol=1e-6)
+
+
+def test_product_mode_rdm1_beyond_63_orbitals_matches_limb_reference():
+    """Selected product 1-RDMs at 70 orbitals match the torch limb RDM builders.
+
+    The strings set bit 63 and the second limb (64/65/69), so the address maps
+    and link tables are keyed on low-limb-first int64 rows rather than a
+    signed bitmask.
+    """
+    import torch
+    from torch_sci_solver.torch_impl.helpers import generate_all_torch_helpers
+    from torch_sci_solver.torch_impl.rdm import make_one_rdm_torch
+
+    from sci_solvers.complex_rdm import _dets_to_limb_rows, make_rdm1_complex
+    from sci_solvers.energy_solvers.general_algebra_base import _selected_row_maps_for_product
+
+    norb, n_a, n_b = 70, 2, 2
+    sel_a, sel_b = _wide_product_strings()
+    rng = np.random.default_rng(70)
+    C = rng.standard_normal((len(sel_a), len(sel_b))) + 1j * rng.standard_normal((
+        len(sel_a),
+        len(sel_b),
+    ))
+    C = (C / np.linalg.norm(C)).astype(np.complex128)
+
+    row_map_a, row_map_b = _selected_row_maps_for_product(sel_a, sel_b, norb, (n_a, n_b))
+    assert row_map_a.present_addrs().ndim == 2  # limb-row keyed
+
+    dm1, (dma, dmb) = make_rdm1_complex(
+        C,
+        norb,
+        (n_a, n_b),
+        row_map_a=row_map_a,
+        row_map_b=row_map_b,
+        strs_a=sel_a,
+        strs_b=sel_b,
+    )
+
+    a_rows = _dets_to_limb_rows(sel_a, norb)
+    b_rows = _dets_to_limb_rows(sel_b, norb)
+    # A plain Python list of wide ints is inferred as float64 by numpy; the
+    # packing helper must recover the exact ints rather than their float image.
+    np.testing.assert_array_equal(_dets_to_limb_rows(list(sel_a), norb), a_rows)
+
+    helpers = generate_all_torch_helpers(a_rows, b_rows, norb)
+    eigvec = torch.tensor(C.reshape(-1), dtype=torch.complex128)
+    dma_ref, dmb_ref = make_one_rdm_torch(
+        eigvec,
+        torch.from_numpy(a_rows),
+        torch.from_numpy(b_rows),
+        norb,
+        helpers,
+        eigvec_in_interleaved_wick=False,
+    )
+    np.testing.assert_allclose(dma, dma_ref.numpy(), atol=1e-12)
+    np.testing.assert_allclose(dmb, dmb_ref.numpy(), atol=1e-12)
+    np.testing.assert_allclose(dm1, dma + dmb, atol=1e-12)
+    assert np.isclose(dma.trace().real, n_a, atol=1e-10)
+    assert np.isclose(dmb.trace().real, n_b, atol=1e-10)
+
+
+@pytest.mark.slow
+def test_product_mode_rdm12_beyond_63_orbitals_matches_limb_reference():
+    """Selected product 1-/2-RDMs and the alpha-beta block at 70 orbitals.
+
+    Cross-checked against the torch limb RDM builders (themselves validated
+    against an arbitrary-precision reference at 70/130 orbitals). The connected
+    grid is large enough that the RDM build takes its chunked path.
+    """
+    import torch
+    from torch_sci_solver.torch_impl.helpers import generate_all_torch_helpers
+    from torch_sci_solver.torch_impl.rdm import make_one_rdm_torch, make_two_rdm_torch
+
+    from sci_solvers.complex_rdm import _dets_to_limb_rows, make_rdm12_complex
+    from sci_solvers.energy_solvers.general_algebra_base import _selected_row_maps_for_product
+
+    norb, n_a, n_b = 70, 2, 2
+    sel_a, sel_b = _wide_product_strings()
+    rng = np.random.default_rng(71)
+    C = rng.standard_normal((len(sel_a), len(sel_b))) + 1j * rng.standard_normal((
+        len(sel_a),
+        len(sel_b),
+    ))
+    C = (C / np.linalg.norm(C)).astype(np.complex128)
+
+    row_map_a, row_map_b = _selected_row_maps_for_product(sel_a, sel_b, norb, (n_a, n_b))
+    dm1, dm2, gab = make_rdm12_complex(
+        C,
+        norb,
+        (n_a, n_b),
+        row_map_a=row_map_a,
+        row_map_b=row_map_b,
+        strs_a=sel_a,
+        strs_b=sel_b,
+    )
+
+    a_rows = _dets_to_limb_rows(sel_a, norb)
+    b_rows = _dets_to_limb_rows(sel_b, norb)
+    helpers = generate_all_torch_helpers(a_rows, b_rows, norb)
+    adets_t = torch.from_numpy(a_rows)
+    bdets_t = torch.from_numpy(b_rows)
+    eigvec = torch.tensor(C.reshape(-1), dtype=torch.complex128)
+    dma_ref, dmb_ref = make_one_rdm_torch(
+        eigvec, adets_t, bdets_t, norb, helpers, eigvec_in_interleaved_wick=False
+    )
+    gaa, gab_ref, gbb = make_two_rdm_torch(
+        eigvec, adets_t, bdets_t, norb, helpers, eigvec_in_interleaved_wick=False
+    )
+    dm2_ref = gaa + gab_ref + gab_ref.permute(2, 3, 0, 1) + gbb
+
+    np.testing.assert_allclose(dm1, (dma_ref + dmb_ref).numpy(), atol=1e-12)
+    np.testing.assert_allclose(dm2, dm2_ref.numpy(), atol=1e-12)
+    np.testing.assert_allclose(gab, gab_ref.numpy(), atol=1e-12)
+    assert np.isclose(np.einsum("pprr->", dm2).real, (n_a + n_b) * (n_a + n_b - 1), atol=1e-10)
+
+
+@pytest.mark.slow
+def test_solver_selected_product_subspace_beyond_63_orbitals():
+    """The solver path solves a product basis whose strings set bit 63.
+
+    Covers ``build_selected_complex_ci_problem``'s limb normalization, the
+    Davidson solve, and the RDM/energy extraction through limb-row maps.
+    """
+    norb, n_a, n_b = 64, 2, 2
+    hcore, eri = _random_complex_hermitian_integrals(norb, seed=6)
+    sel_a = np.array(sorted([_det(63, 0), _det(62, 2)]), dtype=object)
+    sel_b = np.array(sorted([_det(63, 1), _det(62, 3)]), dtype=object)
+
+    prob = build_selected_complex_ci_problem(
+        sel_a, sel_b, hcore, eri, norb, (n_a, n_b), device="cpu"
+    )
+    w = np.linalg.eigvalsh(prob.sparse().toarray())
+
+    solver = create_solver(
+        "davidson", symmetrize_spin=False, compute_rdm2=True, max_cycle=300, tol=1e-10
+    )
+    out = solver.sci_solver_callable_eigen_states([(sel_a, sel_b)], hcore, eri, norb, (n_a, n_b))
+    gs = out[0].states[0]
+
+    assert np.isclose(gs.energy, w[0], atol=1e-8)
+    assert np.isclose(np.real(gs.rdm1.trace()), n_a + n_b, atol=1e-8)
+    assert np.isclose(np.einsum("pprr->", gs.rdm2).real, (n_a + n_b) * (n_a + n_b - 1), atol=1e-8)
+    np.testing.assert_allclose(gs.rdm1, gs.rdm1.conj().T, atol=1e-8)

@@ -112,6 +112,12 @@ def _is_full_canonical_product_strs(
     """
     from pyscf.fci import cistring
 
+    if norb > 63:
+        # A full canonical product that wide cannot be materialized in
+        # practice, and pyscf's make_strings returns occupied-index rows (not
+        # bitmasks) there. The selected path below is exact for any list, so
+        # treat it as selected rather than pay for the comparison.
+        return False
     n_a, n_b = int(nelec[0]), int(nelec[1])
     if len(strs_a) != int(cistring.num_strings(norb, n_a)):
         return False
@@ -131,14 +137,22 @@ def _selected_row_maps_for_product(
     Returns ``(None, None)`` when the strings are exactly the full canonical product
     (see :func:`_is_full_canonical_product_strs`) -- the zero-overhead full-canonical
     RDM path, unchanged from before selected-CI support existed. Otherwise builds
-    two bitmask-keyed :class:`~sci_solvers.complex_rdm.SparseAddressMap` instances
-    (one per spin), mirroring
+    two :class:`~sci_solvers.complex_rdm.SparseAddressMap` instances (one per
+    spin) keyed on single-word bitmasks, or on low-limb-first int64 rows for
+    ``norb > 63``, mirroring
     :func:`sci_solvers.spinless_ci_problem._selected_address_map`'s convention.
     """
-    from sci_solvers.complex_rdm import SparseAddressMap
+    from sci_solvers.complex_rdm import SparseAddressMap, _as_det_rows
 
     if _is_full_canonical_product_strs(strs_a, strs_b, norb, nelec):
         return None, None
+    if norb > 63:
+        # Key the maps on low-limb-first int64 rows rather than a single
+        # signed bitmask (the same representation the link tables use).
+        return (
+            SparseAddressMap(_as_det_rows(strs_a, norb), np.arange(len(strs_a), dtype=np.int64)),
+            SparseAddressMap(_as_det_rows(strs_b, norb), np.arange(len(strs_b), dtype=np.int64)),
+        )
     row_map_a = SparseAddressMap(
         np.asarray(strs_a, dtype=np.int64), np.arange(len(strs_a), dtype=np.int64)
     )
