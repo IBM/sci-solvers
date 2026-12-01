@@ -2226,6 +2226,14 @@ def _single_moves(
         ``None`` when the two sets are empty, or no move lands in the target
         set.
     """
+    if unique.is_cuda:
+        from torch_sci_solver.torch_impl.mult_pair_moves_triton import enumerate_moves, moves_available
+
+        if moves_available(unique, n_orb):
+            return enumerate_moves(
+                source_uids, target_uids, unique, n_orb=n_orb, n_particles=n_particles,
+                spin_offset=spin_offset, order=1,
+            )
     n_src = int(source_uids.numel())
     n_dst = int(target_uids.numel())
     n_empty = int(n_orb) - int(n_particles)
@@ -2310,6 +2318,14 @@ def _double_moves(
         fewer than two electrons or empty orbitals, or no move lands in the
         target set.
     """
+    if unique.is_cuda:
+        from torch_sci_solver.torch_impl.mult_pair_moves_triton import enumerate_moves, moves_available
+
+        if moves_available(unique, n_orb):
+            return enumerate_moves(
+                source_uids, target_uids, unique, n_orb=n_orb, n_particles=n_particles,
+                spin_offset=spin_offset, order=2,
+            )
     n_src = int(source_uids.numel())
     n_dst = int(target_uids.numel())
     n_empty = int(n_orb) - int(n_particles)
