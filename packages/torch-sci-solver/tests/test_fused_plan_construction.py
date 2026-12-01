@@ -1,4 +1,4 @@
-"""Check fused factors against fermionic operators and bounded cache construction."""
+"""Check fused factors against fermionic operators and bounded GPU construction."""
 
 __copyright__ = """
 (C) Copyright IBM Corp. 2026
@@ -14,7 +14,23 @@ import pytest
 import torch
 from torch_sci_solver.torch_impl import mult_pair_blocks_triton as mpt
 from torch_sci_solver.torch_impl.integrals import CompactEri
-from torch_sci_solver.torch_impl.transition_plans import _TransitionPlanCache, _xor_parity_masks
+
+
+def _expected_masks(
+    cr0: torch.Tensor, cr1: torch.Tensor, an0: torch.Tensor, an1: torch.Tensor,
+    limbs: int, alpha: bool,
+) -> torch.Tensor:
+    """Build parity intervals with unbounded Python integers, then split signed limbs."""
+    result = []
+    shift = 0 if alpha else 1
+    for c0, c1, i0, i1 in zip(cr0.tolist(), cr1.tolist(), an0.tolist(), an1.tolist(), strict=True):
+        i, j = sorted((i0 // 2, i1 // 2))
+        a, b = sorted((c0 // 2, c1 // 2))
+        mask = ((1 << (max(i, a) + shift)) - (1 << (min(i, a) + shift)))
+        mask ^= ((1 << (max(j, b) + shift)) - (1 << (min(j, b) + shift)))
+        words = [(mask >> (64 * k)) & ((1 << 64) - 1) for k in range(limbs)]
+        result.append([w - (1 << 64) if w >= 1 << 63 else w for w in words])
+    return torch.tensor(result, dtype=torch.int64, device=cr0.device)
 
 
 def _factor_case(
@@ -95,7 +111,7 @@ def test_factor_convention_matches_fermionic_operators(
     expected = signs * (ints.I2_eri[a, i, b, j] - ints.I2_eri[a, j, b, i])
     actual = mpt._move_element_factor(bra, an0, an1, cr0, cr1, strings, norb, ints, is_alpha=alpha)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    moving_masks = _xor_parity_masks(cr0, cr1, an0, an1, (norb + 63) // 64, True)
+    moving_masks = _expected_masks(cr0, cr1, an0, an1, (norb + 63) // 64, True)
     for row in range(bra.numel()):
         words = strings[row].reshape(-1).tolist()
         bits = sum((w & ((1 << 64) - 1)) << (64 * k) for k, w in enumerate(words))
@@ -134,63 +150,15 @@ def test_fused_factor_masks_match_reference(
     )
     torch.testing.assert_close(factors, expected, atol=0, rtol=0)
     torch.testing.assert_close(
-        masks, _xor_parity_masks(cr0, cr1, an0, an1, (norb + 63) // 64, alpha), atol=0, rtol=0
+        masks, _expected_masks(cr0, cr1, an0, an1, (norb + 63) // 64, alpha), atol=0, rtol=0
     )
 
-
-def test_fused_cold_chunks_are_bounded_and_warm_calls_reuse_them(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Cold construction never calls the old builder; cached calls do no factor/mask construction."""
-    monkeypatch.setattr(mpt, "same_spin_doubles_available", lambda *_: True)
-    monkeypatch.setattr(mpt, "_string_n_limbs", lambda *_: 1, raising=False)
-    chunks = []
-
-    def build(
-        bra: torch.Tensor, *_args: object, **_kwargs: object
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        chunks.append(bra.numel())
-        return torch.ones(bra.numel()), torch.zeros((bra.numel(), 1), dtype=torch.int64)
-
-    def unexpected(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("The unfused constructor must not run")
-
-    monkeypatch.setattr(mpt, "_build_fused_factor_masks", build)
-    monkeypatch.setattr(mpt, "_move_element_factor", unexpected)
-    monkeypatch.setattr(mpt, "_xor_parity_masks", unexpected)
-    monkeypatch.setattr(mpt, "_launch_transition_plan", lambda *_args, **_kwargs: None)
-    cache = _TransitionPlanCache(4096, 3200, fused_plan_construction=True)
-    integrals = SimpleNamespace(I2_eri=torch.ones(1))
-    for _ in range(2):
-        mpt.apply_same_spin_doubles(
-            torch.zeros(9),
-            torch.ones(9),
-            torch.tensor([3, 5, 6]),
-            torch.tensor([3, 5, 6]),
-            4,
-            integrals,
-            bra=torch.tensor([0] * 5 + [1] * 5 + [2] * 3),
-            ket=torch.arange(13) % 3,
-            cr0=torch.full((13,), 4),
-            cr1=torch.full((13,), 6),
-            an0=torch.zeros(13, dtype=torch.int64),
-            an1=torch.full((13,), 2),
-            M_a=3,
-            M_b=3,
-            is_alpha=True,
-            T_stride=3,
-            plan_cache=cache,
-        )
-    assert chunks == [5, 5, 3]
-    assert cache.stats()["gpu_peak_construction_bytes"] == 60
-    assert cache.fused_construction_moves == 13
-    assert cache.hits == 1
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("alpha", [True, False])
 @pytest.mark.parametrize("limbs", [1, 2, 3])
-def test_transient_plans_split_sparse_rows_without_cpu_cache(
+def test_factor_batches_split_sparse_rows(
     monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, alpha: bool, limbs: int
 ) -> None:
     """Bound batches and accumulate repeated sparse rows with an independent scalar oracle."""
@@ -202,13 +170,12 @@ def test_transient_plans_split_sparse_rows_without_cpu_cache(
     a = torch.tensor([[0] * limbs, [-1] * limbs, [3] * limbs])
     b = torch.tensor([[0] * limbs, [-1] * limbs, [3] * limbs, [-(1 << 63)] * limbs])
     ints = SimpleNamespace(I2_eri=torch.ones(1, dtype=dtype))
-    state = _TransitionPlanCache(
-        0, 8 + 3 * (torch.tensor([], dtype=dtype).element_size() + 8 * limbs + 24),
-        fused_plan_construction=True,
-    )
+    budget = 8 + 3 * (torch.tensor([], dtype=dtype).element_size() + 8 * limbs + 24)
+    monkeypatch.setattr(mpt, "_FACTOR_WORKSPACE_BYTES", budget)
+    batch_bytes = []
 
     def unexpected(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("Transient GPU plans must not use a CPU cache or the old factor builder")
+        pytest.fail("The real path must always use fused factor construction")
 
     def build(
         rows: torch.Tensor, _an0: torch.Tensor, _an1: torch.Tensor, cr0: torch.Tensor,
@@ -222,6 +189,7 @@ def test_transient_plans_split_sparse_rows_without_cpu_cache(
         _limbs: int, _block: int, *, destinations: torch.Tensor,
     ) -> None:
         offsets, sources, elements, _masks = plan
+        batch_bytes.append(sum(t.numel() * t.element_size() for t in (*plan, destinations)))
         spectator = bdets if is_alpha else adets
         for row, destination in enumerate(destinations.tolist()):
             for spec, words in enumerate(spectator.tolist()):
@@ -231,12 +199,9 @@ def test_transient_plans_split_sparse_rows_without_cpu_cache(
                     src = int(sources[move]) * stride + ib if is_alpha else ia * stride + int(sources[move])
                     output[ia * width + ib] += elements[move] * sign * vector[src]
 
-    monkeypatch.setattr(state, "key", unexpected)
-    monkeypatch.setattr(state, "store", unexpected)
-    monkeypatch.setattr(state, "upload", unexpected)
     monkeypatch.setattr(mpt, "_move_element_factor", unexpected)
     monkeypatch.setattr(mpt, "_build_fused_factor_masks", build)
-    monkeypatch.setattr(mpt, "_launch_transition_plan", launch)
+    monkeypatch.setattr(mpt, "_launch_factor_batch", launch)
     for offset in (0, 5):
         vector = torch.arange(21, dtype=dtype) + offset
         expected = torch.full((12,), 0.25, dtype=dtype)
@@ -251,10 +216,7 @@ def test_transient_plans_split_sparse_rows_without_cpu_cache(
         mpt.apply_same_spin_doubles(
             actual, vector, a, b, 64 * limbs, ints, bra=bra, ket=ket, cr0=factors,
             cr1=factors, an0=factors, an1=factors, M_a=3, M_b=4, is_alpha=alpha,
-            T_stride=7, bra_sorted=False, plan_cache=state,
+            T_stride=7, bra_sorted=False,
         )
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert state.fused_construction_moves == 2 * bra.numel()
-    assert state.peak_construction_bytes <= state.gpu_budget_bytes
-    assert not state.entries and state.used_bytes == state.uploaded_bytes == 0
-    assert state.hits == state.misses == state.skipped == 0
+    assert batch_bytes and max(batch_bytes) <= budget

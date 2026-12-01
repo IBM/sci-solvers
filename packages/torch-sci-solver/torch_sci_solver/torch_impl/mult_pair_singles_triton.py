@@ -56,6 +56,12 @@ def _block_singles_kernel(
     An: tl.tensor,
     H1: tl.tensor,
     ERI: tl.tensor,
+    H0: tl.tensor,
+    H1_stride: tl.tensor,
+    E0: tl.tensor,
+    E1: tl.tensor,
+    E2: tl.tensor,
+    E3: tl.tensor,
     X: tl.tensor,
     Y: tl.tensor,
     width: tl.tensor,
@@ -99,19 +105,18 @@ def _block_singles_kernel(
             )
             if COMPACT:
                 c, i, q = cr // 2, an // 2, j // 2
-                d = ((c * norb + i) * norb + q) * norb + q
-                ex = ((c * norb + q) * norb + q) * norb + i
+                d = c * E0 + i * E1 + q * E2 + q * E3
+                ex = c * E0 + q * E1 + q * E2 + i * E3
                 dm = on & (((cr ^ an) & 1) == 0)
                 em = on & (((cr ^ j[None, :]) & 1) == 0) & (((an ^ j[None, :]) & 1) == 0)
             else:
-                ns = 2 * norb
-                d = ((cr * ns + an) * ns + j) * ns + j
-                ex = ((cr * ns + j) * ns + j) * ns + an
+                d = cr * E0 + an * E1 + j * E2 + j * E3
+                ex = cr * E0 + j * E1 + j * E2 + an * E3
                 dm, em = on, on
             direct = tl.load(ERI + d[None, :], dm, other=0).to(tl.float64)
             exchange = tl.load(ERI + ex[None, :], em, other=0).to(tl.float64)
             element += tl.sum((direct - exchange) * occ.to(tl.float64), axis=1)
-        element += tl.load(H1 + cr * (2 * norb) + an).to(tl.float64)
+        element += tl.load(H1 + cr * H0 + an * H1_stride).to(tl.float64)
         address = ket * stride + spec if ALPHA else spec * stride + ket
         value = tl.load(X + address, valid, other=0).to(tl.float64)
         acc += element * (1 - 2 * (p & 1)).to(tl.float64) * value
@@ -154,6 +159,8 @@ def apply_singles(original: Callable, alpha: bool, *args: object, **kwargs: obje
         an,
         ints.I1,
         eri,
+        *ints.I1.stride(),
+        *eri.stride(),
         x,
         y,
         p["M_b"],

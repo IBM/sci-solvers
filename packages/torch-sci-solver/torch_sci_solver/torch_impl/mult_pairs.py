@@ -63,7 +63,6 @@ from torch_sci_solver.torch_impl.mult_pair_blocks import (
 )
 from torch_sci_solver.torch_impl.pair_helpers import PairHelpers
 from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
-from torch_sci_solver.torch_impl.transition_plans import _TransitionPlanCache
 
 if TYPE_CHECKING:
     from torch_sci_solver.torch_impl.distributed_davidson import FlatGather
@@ -222,8 +221,6 @@ def mult_pair_torch(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     triton_matvec: bool = False,
     cache: _MoveCache | None = None,
-    plan_cache: _TransitionPlanCache | None = None,
-    fused_singles: bool = False,
 ) -> Tensor:
     """``Wb = H @ T`` in pair mode.
 
@@ -232,7 +229,6 @@ def mult_pair_torch(
     elementwise multiply.
 
     Args:
-        plan_cache: optional operator-local CPU cache for real CUDA Triton block doubles.
         hii: (N,) diagonal of H (from :func:`make_diag_terms_pair_torch`).
         T: (N,) input vector.
         pair_basis: the (α, β) pair list.
@@ -256,13 +252,6 @@ def mult_pair_torch(
     Returns:
         (N,) output vector on the same device as ``hii``.
     """
-    if (plan_cache is not None or fused_singles) and (
-        not triton_matvec
-        or integrals.I2_eri.dtype not in (torch.float32, torch.float64)
-        or pair_helpers.blocks is None
-        or integrals.I2_eri.device.type != "cuda"
-    ):
-        raise ValueError("transition caching requires the real CUDA Triton block matvec")
     n_pairs = pair_basis.n_pairs
     if T.shape != (n_pairs,):
         raise ValueError(f"pair-mode T shape {T.shape} != ({n_pairs},)")
@@ -304,8 +293,6 @@ def mult_pair_torch(
             chunk_size=chunk_size,
             triton_matvec=triton_matvec,
             cache=cache,
-            plan_cache=plan_cache,
-            fused_singles=fused_singles,
         )
     else:
         # Same-spin singles: α then β.
@@ -386,8 +373,6 @@ def mult_pair_local_torch(
     triton_matvec: bool = False,
     cache: _MoveCache | None = None,
     T_pending: "FlatGather | None" = None,
-    plan_cache: _TransitionPlanCache | None = None,
-    fused_singles: bool = False,
 ) -> Tensor:
     """Owner-computes pair matvec: ``y = H_local x`` from the replicated ``T_full``.
 
@@ -417,7 +402,6 @@ def mult_pair_local_torch(
     the replicated full vector — no halo exchange is required, unlike TPB.
 
     Args:
-        plan_cache: optional operator-local CPU cache for real CUDA Triton block doubles.
         hii_local: ``(N_local,)`` diagonal of the owned pair block.
         T_local: ``(N_local,)`` owned input block (used for the diagonal).
         T_full: ``(N,)`` replicated input vector, same values as ``T_local``
@@ -446,13 +430,6 @@ def mult_pair_local_torch(
     Returns:
         ``(N_local,)`` owned output block.
     """
-    if (plan_cache is not None or fused_singles) and (
-        not triton_matvec
-        or integrals.I2_eri.dtype not in (torch.float32, torch.float64)
-        or pair_helpers.blocks is None
-        or integrals.I2_eri.device.type != "cuda"
-    ):
-        raise ValueError("transition caching requires the real CUDA Triton block matvec")
     if (T_full is None) == (T_pending is None):
         raise ValueError("pass exactly one of T_full and T_pending")
     n_local = int(hii_local.shape[0])
@@ -514,8 +491,6 @@ def mult_pair_local_torch(
             chunk_size=chunk_size,
             triton_matvec=triton_matvec,
             cache=cache,
-            plan_cache=plan_cache,
-            fused_singles=fused_singles,
         )
     else:
         # Same-spin singles: α then β (α already started when prefetched).

@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Chemistry",
     "Topic :: Scientific/Engineering :: Physics",
 ]
-dependencies = ["torch>=2.0", "numpy>=1.24", "nvidia-ml-py>=12.0", "psutil"]
+dependencies = ["torch>=2.0", "numpy>=1.24", "nvidia-ml-py>=12.0"]
 
 [project.optional-dependencies]
 # PySCF reads the FCIDUMP and converts integrals; required for any
