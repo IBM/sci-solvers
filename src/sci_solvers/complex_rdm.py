@@ -121,6 +121,24 @@ def _as_det_rows(dets, norb: int) -> np.ndarray:
     return rows.view(np.int64)
 
 
+def _as_single_word_strings(dets, norb: int) -> np.ndarray:
+    """Normalize 1-D bitmasks or an ``(M, 1)`` one-limb matrix to 1-D.
+
+    At ``norb <= 63`` a one-limb matrix and a single-word bitmask are the same
+    representation, so accept either and hand the single-word path a 1-D array.
+    A wider limb matrix is rejected: that basis needs the ``norb > 63`` path.
+    """
+    arr = np.asarray(dets)
+    if arr.ndim != 2:
+        return dets
+    n_limbs = _n_limbs_for(norb)
+    if arr.shape[1] != n_limbs:
+        raise ValueError(
+            f"limb matrix has {arr.shape[1]} limbs, expected {n_limbs} for norb={int(norb)}"
+        )
+    return _as_det_rows(arr, norb).reshape(-1)
+
+
 def _det_rows_view(rows: np.ndarray) -> np.ndarray:
     """1-D comparison view of ``(M, n_limbs)`` determinant rows.
 
@@ -263,6 +281,11 @@ def _link_arrays_selected(norb: int, nele: int, strs: np.ndarray):
     """
     if norb > 63:
         return _link_arrays_selected_limbs(norb, nele, _as_det_rows(strs, norb))
+    if np.ndim(strs) == 2:
+        raise ValueError(
+            "a 2-D limb matrix is the norb > 63 representation; "
+            f"norb={int(norb)} expects a 1-D bitmask array"
+        )
 
     strs = np.ascontiguousarray(np.asarray(strs, dtype=np.int64))
     nsel = strs.shape[0]

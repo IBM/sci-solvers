@@ -314,8 +314,10 @@ def build_selected_complex_ci_problem(
 
     Args:
         strs_a: Alpha CI strings. A 1-D bitmask array (or sequence of Python
-            ints) for ``norb <= 63``; above that, Python ints of any width or
-            an ``(M, n_limbs)`` 8-byte integer limb matrix (limb 0 lowest).
+            ints); above 63 orbitals, Python ints of any width or an
+            ``(M, n_limbs)`` 8-byte integer limb matrix (limb 0 lowest). An
+            ``(M, 1)`` matrix at ``norb <= 63`` is accepted and normalized to
+            the 1-D single-word form.
         strs_b: Beta CI strings, same representation as ``strs_a``.
         hcore: Complex Hermitian ``(norb, norb)`` one-electron integrals.
         eri: Full dense complex chemist-order ``(norb, norb, norb, norb)`` ERI.
@@ -376,10 +378,10 @@ def build_selected_complex_ci_problem(
     dtype = torch.complex128
 
     # Above 63 orbitals a signed int64 cannot carry the strings; the torch
-    # tables and kernels take low-limb-first int64 rows instead. A caller that
-    # already has limb rows (2-D input) may pass them at any width -- with one
-    # limb that is the same bit pattern the single-word path uses.
-    if norb > 63 or np.ndim(strs_a) == 2 or np.ndim(strs_b) == 2:
+    # tables and kernels take low-limb-first int64 rows instead. At or below
+    # 63 a one-limb (M, 1) matrix is normalized to the 1-D single-word form, so
+    # the rest of the stack (RDM row maps, link tables) stays on the old path.
+    if norb > 63:
         from sci_solvers.complex_rdm import _as_det_rows
 
         a_rows = _as_det_rows(strs_a, norb)
@@ -392,8 +394,10 @@ def build_selected_complex_ci_problem(
         public_strs_a = a_rows if np.ndim(strs_a) == 2 else np.asarray(strs_a, dtype=object)
         public_strs_b = b_rows if np.ndim(strs_b) == 2 else np.asarray(strs_b, dtype=object)
     else:
-        strs_a = np.ascontiguousarray(strs_a, dtype=np.int64)
-        strs_b = np.ascontiguousarray(strs_b, dtype=np.int64)
+        from sci_solvers.complex_rdm import _as_single_word_strings
+
+        strs_a = np.ascontiguousarray(_as_single_word_strings(strs_a, norb), dtype=np.int64)
+        strs_b = np.ascontiguousarray(_as_single_word_strings(strs_b, norb), dtype=np.int64)
         dim = int(len(strs_a) * len(strs_b))
         adets = _to_int64_python(strs_a.tolist())
         bdets = _to_int64_python(strs_b.tolist())

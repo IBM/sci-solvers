@@ -321,11 +321,12 @@ def _wide_product_strings() -> tuple[np.ndarray, np.ndarray]:
 
 
 def test_selected_problem_limb_rows_match_single_word():
-    """One-limb rows are identical to the single-word string path.
+    """A one-limb matrix at ``norb <= 63`` is normalized to the single-word path.
 
-    ``build_selected_complex_ci_problem`` accepts the torch limb-row
-    representation (and uses it automatically above 63 orbitals); with one
-    limb it must reproduce the 1-D bitmask operator bit-for-bit.
+    The limb-row form is the ``norb > 63`` representation; below that the
+    builder must hand the rest of the stack (RDM row maps, link tables) the
+    same 1-D strings as the bitmask input, so both forms produce a bit-identical
+    operator and a working solver/RDM path.
     """
     norb, n_a, n_b = 5, 2, 2
     hcore, eri = _random_complex_hermitian_integrals(norb, seed=5)
@@ -336,10 +337,34 @@ def test_selected_problem_limb_rows_match_single_word():
     p_limb = build_selected_complex_ci_problem(
         sel_a[:, None], sel_b[:, None], hcore, eri, norb, (n_a, n_b)
     )
+    assert p_limb.strs_a.ndim == 1 and p_limb.strs_b.ndim == 1
     H_word = p_word.sparse().toarray()
     H_limb = p_limb.sparse().toarray()
     np.testing.assert_array_equal(H_limb, H_word)
     np.testing.assert_allclose(H_limb, H_limb.conj().T, atol=1e-12)
+
+    # A matrix that does not match the one-limb width is rejected rather than
+    # silently taking the wrong representation, and the RDM link builder
+    # refuses the multi-limb form below the width that needs it.
+    from sci_solvers.complex_rdm import _link_arrays_selected
+
+    with pytest.raises(ValueError, match="expected 1"):
+        build_selected_complex_ci_problem(
+            np.repeat(sel_a[:, None], 2, axis=1), sel_b, hcore, eri, norb, (n_a, n_b)
+        )
+    with pytest.raises(ValueError, match="norb > 63"):
+        _link_arrays_selected(norb, n_a, sel_a[:, None])
+
+    # End to end: the solver consumes the (M, 1) batches, builds the normalized
+    # problem, and its RDM path sees the 1-D strings.
+    w = np.linalg.eigvalsh(H_word)
+    solver = create_solver("arpack", symmetrize_spin=False)
+    results = solver.sci_solver_callable(
+        [(sel_a[:, None], sel_b[:, None])], hcore, eri, norb, (n_a, n_b)
+    )
+    assert np.isclose(results[0].energy, w[0], atol=1e-6)
+    np.testing.assert_allclose(results[0].rdm1, results[0].rdm1.conj().T, atol=1e-8)
+    assert np.isclose(np.real(results[0].rdm1.trace()), n_a + n_b, atol=1e-6)
 
 
 def test_product_mode_rdm1_beyond_63_orbitals_matches_limb_reference():
