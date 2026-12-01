@@ -320,11 +320,11 @@ def _link_arrays_selected_limbs(norb: int, nele: int, rows: np.ndarray):
     # Occupancy bits, one limb at a time (signed shifts still expose bit 63 via & 1).
     occ_mask = np.empty((nsel, norb), dtype=bool)
     for k in range(n_limbs):
-        lo = 64 * k
-        hi = min(norb, lo + 64)
-        if hi > lo:
-            occ_mask[:, lo:hi] = (
-                (rows[:, k][:, None] >> np.arange(hi - lo, dtype=np.int64)) & 1
+        limb_lo = 64 * k
+        limb_hi = min(norb, limb_lo + 64)
+        if limb_hi > limb_lo:
+            occ_mask[:, limb_lo:limb_hi] = (
+                (rows[:, k][:, None] >> np.arange(limb_hi - limb_lo, dtype=np.int64)) & 1
             ).astype(bool)
 
     order = np.argsort(~occ_mask, axis=1, kind="stable")  # occupied orbitals first
