@@ -45,14 +45,33 @@ in an output-owned Triton kernel, avoiding excitation-by-spectator intermediates
 It supports full, owned-row, structural and staged tile layouts. Both options
 are disabled by default and can be enabled independently or together.
 
-`fused_plan_construction=True` is another opt-in in `gdb_kwargs`, requiring an
-enabled transition cache. On cold cache misses, one Triton kernel reads the
+`fused_plan_construction=True` is another opt-in in `gdb_kwargs`. One Triton kernel reads the
 moving-spin strings and ERI and produces the exact same-spin doubles factors
 and spectator XOR masks. This replaces determinant interleaving and the
 per-orbital PyTorch operations used by the ordinary constructor. It supports
 real FP32/FP64, dense or compact ERIs with their actual strides, and strings
 spanning multiple 64-bit limbs. NVIDIA builds reuse the native `popc.b64`
-primitive.
+primitive. It can be used with or without CPU caching and combines with fused singles.
+
+With `transition_cache_bytes=0` or `None`, bounded batches stay on GPU: the
+builder produces factors and masks, a compact CSR row map groups the moves,
+and the apply kernel consumes each batch before releasing it. Sparse rows and
+rows spanning batches are supported without atomics. No CPU plans, content
+hashes or plan transfers are used. `transition_workspace_bytes` defaults to
+16 MiB and bounds factors, masks, row IDs, counts and offsets in this path;
+input move tables, library scratch space and total solver memory are separate.
+
+```python
+gdb_kwargs = {
+    "block_matvec": "on",
+    "transition_cache_bytes": 0,
+    "transition_workspace_bytes": 16 << 20,
+    "fused_singles": True,
+    "fused_plan_construction": True,
+}
+```
+
+With CPU caching enabled, the fused builder runs on admitted cold misses:
 
 ```python
 gdb_kwargs = {
@@ -70,7 +89,8 @@ cache admission/content checks, CPU payload size and warm plan application
 retain their existing behavior. Entries that cannot be admitted use the
 ordinary uncached path. This option targets cold construction time and its
 temporary GPU allocations; an already-cached plan skips construction entirely.
-It is disabled by default and its GPU performance remains unmeasured.
+It is disabled by default. End-to-end performance depends on basis structure,
+working-set coverage and transfer costs.
 
 The cache is scoped to one fixed-basis solve. Content hashes validate regenerated
 move tables and moving-spin strings. ERI replacement or in-place modification
@@ -89,7 +109,9 @@ entry reports resident/budget bytes, hits, misses, skipped admissions,
 invalidations, evictions, peak resident payload, observed working-set bytes and uploaded bytes. Local operators also expose these counters
 through their `_transition_cache.stats()` method. Cache bytes exclude Python
 metadata, total process RSS and construction temporaries; uploaded bytes count
-the active plans copied on cache hits.
+the active plans copied on cache hits. Uncached fused construction also reports
+its construction counters here, with zero CPU residency, lookups and uploaded
+bytes. Its construction peak includes the compact row metadata.
 Fused construction additionally reports `fused_construction_chunks`,
 `fused_construction_moves` and `gpu_peak_construction_bytes`. The last counter
 bounds the factor/mask output payload of one construction chunk, not total GPU

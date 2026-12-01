@@ -223,8 +223,8 @@ def test_host_launch_reuses_plan_for_new_vector(monkeypatch: pytest.MonkeyPatch)
         {"transition_workspace_bytes": 16},
         {"transition_cache_bytes": 16, "transition_workspace_bytes": 0},
         {"transition_cache_bytes": 16, "block_matvec": "off"},
-        {"fused_plan_construction": True},
-        {"transition_cache_bytes": 0, "fused_plan_construction": True},
+        {"fused_plan_construction": True, "block_matvec": "off"},
+        {"fused_plan_construction": True, "transition_workspace_bytes": 0},
         {"transition_cache_bytes": 16, "fused_plan_construction": "yes"},
     ],
 )
@@ -238,13 +238,42 @@ def test_cache_factory_keeps_default_off_and_rejects_other_backends() -> None:
     """The CPU cache is an explicit real-Triton opt-in, independent of GPU move-table memos."""
     assert _make_transition_cache(None, None, triton_matvec=False, dtype=torch.float64) is None
     assert _make_transition_cache(0, None, triton_matvec=False, dtype=torch.complex128) is None
-    with pytest.raises(ValueError, match="positive transition_cache_bytes"):
-        _make_transition_cache(
-            None, None, triton_matvec=True, dtype=torch.float64, fused_plan_construction=True
-        )
+    state = _make_transition_cache(
+        None, None, triton_matvec=True, dtype=torch.float64, fused_plan_construction=True
+    )
+    assert state is not None and state.budget_bytes == 0 and state.controller is None
+    assert not state.entries and state.fused_plan_construction
     for triton, dtype in ((False, torch.float64), (True, torch.complex128)):
         with pytest.raises(ValueError, match="real fp32/fp64"):
             _make_transition_cache(1024, None, triton_matvec=triton, dtype=dtype)
+        with pytest.raises(ValueError, match="real fp32/fp64"):
+            _make_transition_cache(
+                0, None, triton_matvec=triton, dtype=dtype, fused_plan_construction=True
+            )
+
+
+@pytest.mark.parametrize("cast_input", [False, True])
+@pytest.mark.parametrize("full,narrow", [(torch.float64, torch.float32), (torch.complex128, torch.complex64)])
+def test_narrow_gdb_matvec_casts_before_operator_and_preserves_shift(
+    cast_input: bool, full: torch.dtype, narrow: torch.dtype,
+) -> None:
+    """A strict full-precision operator accepts narrow vectors in both GDB layouts."""
+    from torch_sci_solver.torch_impl.qiskit_adapter import TorchSCISolver
+
+    solver = object.__new__(TorchSCISolver)
+    solver.dtype, solver.mode, solver.matvec_impl = full, "gdb", "triton"
+    matrix = torch.tensor([[2, -1], [-1, 3]], dtype=full)
+    vector = torch.tensor([0.125, -0.75], dtype=narrow)
+    original = vector.clone()
+
+    def operator(x: torch.Tensor) -> torch.Tensor:
+        assert x.dtype == full
+        return matrix @ x
+
+    actual = solver._narrow_matvec(operator, 1.25, narrow, cast_input=cast_input)(vector)
+    expected = (matrix @ vector.to(full) - 1.25 * vector.to(full)).to(narrow)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(vector, original, atol=0, rtol=0)
 
 
 def test_solver_rejects_cpu_cache_request_before_solving() -> None:

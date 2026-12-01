@@ -84,9 +84,9 @@ def test_plan_sign_matches_integer_popcount(
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("basis_name", ["full_product", "tier", "structural"])
-@pytest.mark.parametrize("fused_plan", [False, True])
+@pytest.mark.parametrize("cpu_bytes,fused_plan", [(1 << 20, False), (1 << 20, True), (0, True)])
 def test_changing_vectors_full_and_local(
-    dtype: torch.dtype, basis_name: str, fused_plan: bool
+    dtype: torch.dtype, basis_name: str, cpu_bytes: int, fused_plan: bool
 ) -> None:
     """Full, structural and owned-row plans reuse exact factors for fresh vectors."""
     device = _cuda()
@@ -107,12 +107,12 @@ def test_changing_vectors_full_and_local(
         integrals,
         bounds,
         triton_matvec=True,
-        transition_cache_bytes=1 << 20,
+        transition_cache_bytes=cpu_bytes,
         transition_workspace_bytes=128,
         fused_plan_construction=fused_plan,
         fused_singles=True,
     )
-    cache = _TransitionPlanCache(1 << 20, 128, fused_plan_construction=fused_plan)
+    cache = _TransitionPlanCache(cpu_bytes, 128, fused_plan_construction=fused_plan)
     tolerance = 2e-5 if dtype == torch.float32 else 1e-12
     for seed in (0, 1, 2):
         x = _randn(basis.n_pairs, dtype, device, seed)
@@ -130,7 +130,12 @@ def test_changing_vectors_full_and_local(
         )
         torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
         torch.testing.assert_close(local(x), expected, atol=tolerance, rtol=tolerance)
-    assert cache.hits > 0 and local._transition_cache.hits > 0
+    if cpu_bytes:
+        assert cache.hits > 0 and local._transition_cache.hits > 0
+    else:
+        for state in (cache, local._transition_cache):
+            assert state.hits == state.misses == state.uploaded_bytes == state.used_bytes == 0
+            assert not state.entries and state.controller is None
     assert cache.used_bytes <= cache.budget_bytes
     if fused_plan:
         assert cache.fused_construction_moves > 0
@@ -139,9 +144,9 @@ def test_changing_vectors_full_and_local(
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("fused_plan", [False, True])
+@pytest.mark.parametrize("cpu_bytes,fused_plan", [(1 << 20, False), (1 << 20, True), (0, True)])
 def test_changing_vectors_staged_tiles(
-    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch, fused_plan: bool
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch, cpu_bytes: int, fused_plan: bool
 ) -> None:
     """Simulated peer stages preserve source strides and rank-local cache ownership."""
     device = _cuda()
@@ -165,7 +170,7 @@ def test_changing_vectors_staged_tiles(
                 rank=rank,
                 world_size=4,
                 triton_matvec=True,
-                transition_cache_bytes=1 << 20,
+                transition_cache_bytes=cpu_bytes,
                 transition_workspace_bytes=128,
                 fused_plan_construction=fused_plan,
                 fused_singles=True,
@@ -189,7 +194,11 @@ def test_changing_vectors_staged_tiles(
             actual = operator(x[operator.bounds.pair_index])
             torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
     assert len({id(op._transition_cache) for op in operators}) == len(operators)
-    assert sum(op._transition_cache.hits for op in operators) > 0
+    if cpu_bytes:
+        assert sum(op._transition_cache.hits for op in operators) > 0
+    else:
+        assert all(not op._transition_cache.entries for op in operators)
+        assert sum(op._transition_cache.uploaded_bytes for op in operators) == 0
     if fused_plan:
         assert sum(op._transition_cache.fused_construction_moves for op in operators) > 0
 

@@ -216,6 +216,7 @@ if _HAVE_TRITON:
         ket_ptr,
         eij_ptr,
         masks_ptr,
+        destinations_ptr,
         T_ptr,
         Wb_ptr,
         M_b,
@@ -223,6 +224,7 @@ if _HAVE_TRITON:
         T_stride,
         ROW_START,
         ROWS,
+        INDIRECT_ROWS: tl.constexpr,
         IS_ALPHA: tl.constexpr,
         N_LIMBS: tl.constexpr,
         BLOCK: tl.constexpr,
@@ -230,10 +232,14 @@ if _HAVE_TRITON:
         """Accumulate exact real doubles using compiled spectator parity masks."""
         out = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         active = out < N
-        ia = ROW_START + out // M_b if IS_ALPHA else out // ROWS
-        ib = out % M_b if IS_ALPHA else ROW_START + out % ROWS
+        key = out // M_b if IS_ALPHA else out % ROWS
+        destination = (
+            tl.load(destinations_ptr + key, active, other=0)
+            if INDIRECT_ROWS else ROW_START + key
+        )
+        ia = destination if IS_ALPHA else out // ROWS
+        ib = out % M_b if IS_ALPHA else destination
         out = ia * M_b + ib
-        key = (ia if IS_ALPHA else ib) - ROW_START
         spectator = ib if IS_ALPHA else ia
         sign_ptr = bdets_ptr if IS_ALPHA else adets_ptr
         lo = tl.load(off_ptr + key, active, other=0)
@@ -572,7 +578,9 @@ def apply_same_spin_doubles(
         plan_cache: opt-in CPU cache of compiled real transition plans. Only
             the active plan is uploaded. Cold factor/mask construction is
             chunked and can use the fused Triton builder. Move enumeration
-            retains its original GPU workspace requirements.
+            retains its original GPU workspace requirements. A zero CPU budget
+            with fused construction builds and consumes temporary GPU batches
+            without CPU storage or plan transfers.
 
     Raises:
         RuntimeError: Triton is unavailable, the tensors are not on one CUDA
@@ -606,9 +614,13 @@ def apply_same_spin_doubles(
         return
     if plan_cache is not None and out.is_complex():
         raise ValueError("transition plan caching supports real fp32/fp64 tensors only")
+    transient = (
+        plan_cache is not None and plan_cache.fused_plan_construction
+        and plan_cache.controller is None and plan_cache.budget_bytes == 0
+    )
     plan_key = None
     if (
-        plan_cache is not None
+        plan_cache is not None and not transient
         and plan_cache.gpu_budget_bytes >= 16 + 8 + out.element_size() + 8 * n_limbs
     ):
         nbytes = 8 * (n_dest + 1) + bra.numel() * (8 + out.element_size() + 8 * n_limbs)
@@ -643,7 +655,7 @@ def apply_same_spin_doubles(
             plan_key = key
         else:
             plan_cache.skipped += 1
-    elif plan_cache is not None:
+    elif plan_cache is not None and not transient:
         plan_cache.skipped += 1
 
     if not bra_sorted:
@@ -654,6 +666,14 @@ def apply_same_spin_doubles(
         cr1 = cr1[order]
         an0 = an0[order]
         an1 = an1[order]
+
+    if transient:
+        _apply_transient_transition_plans(
+            plan_cache, bra, ket, an0, an1, cr0, cr1, adets, bdets,
+            T.contiguous(), out, integrals, int(M_b), n_outputs, int(T_stride),
+            is_alpha, n_limbs, BLOCK,
+        )
+        return
 
     counts = torch.bincount(bra, minlength=n_dest)
     offsets = torch.empty(int(counts.numel()) + 1, dtype=torch.int64, device=device)
@@ -776,6 +796,7 @@ def _launch_transition_plan(
     n_limbs: int,
     BLOCK: int,
     row_start: int = 0,
+    destinations: Tensor | None = None,
 ) -> None:
     """Launch one real plan with no persistent GPU cache or output retention."""
     offsets, ket, eij, masks = plan
@@ -788,6 +809,7 @@ def _launch_transition_plan(
         ket,
         eij,
         masks,
+        offsets if destinations is None else destinations,
         T,
         out,
         M_b,
@@ -795,10 +817,66 @@ def _launch_transition_plan(
         T_stride,
         row_start,
         rows,
+        INDIRECT_ROWS=destinations is not None,
         IS_ALPHA=is_alpha,
         N_LIMBS=n_limbs,
         BLOCK=int(BLOCK),
     )
+
+
+def _apply_transient_transition_plans(
+    state: _TransitionPlanCache,
+    bra: Tensor,
+    ket: Tensor,
+    an0: Tensor,
+    an1: Tensor,
+    cr0: Tensor,
+    cr1: Tensor,
+    adets: Tensor,
+    bdets: Tensor,
+    T: Tensor,
+    out: Tensor,
+    integrals: TorchIntegrals,
+    M_b: int,
+    N: int,
+    T_stride: int,
+    is_alpha: bool,
+    n_limbs: int,
+    BLOCK: int,
+) -> None:
+    """Build and consume bounded GPU batches, including sparse and split destination rows.
+
+    Sorted moves use a compact row map so empty destination rows require no
+    workspace or output lanes. Chunks accumulate in order on the caller's CUDA
+    stream, including when one destination spans chunks. No plan tensors are
+    copied to CPU. The cap covers factors, masks, row IDs, counts and offsets;
+    input move tables and library scratch allocations are separate.
+    """
+    per_move = out.element_size() + 8 * n_limbs + 24
+    capacity = (state.gpu_budget_bytes - 8) // per_move
+    if capacity < 1:
+        raise ValueError("GPU workspace cannot fit one fused move and its row metadata")
+    for start in range(0, bra.numel(), capacity):
+        stop = min(start + capacity, bra.numel())
+        destinations, counts = torch.unique_consecutive(bra[start:stop], return_counts=True)
+        offsets = torch.empty(counts.numel() + 1, dtype=torch.int64, device=out.device)
+        offsets[0] = 0
+        torch.cumsum(counts, 0, out=offsets[1:])
+        factors, masks = _build_fused_factor_masks(
+            bra[start:stop], an0[start:stop], an1[start:stop], cr0[start:stop],
+            cr1[start:stop], adets if is_alpha else bdets, integrals, is_alpha=is_alpha,
+        )
+        tensors = (destinations, counts, offsets, factors, masks)
+        state.peak_construction_bytes = max(
+            state.peak_construction_bytes, sum(t.numel() * t.element_size() for t in tensors)
+        )
+        state.fused_construction_chunks += 1
+        state.fused_construction_moves += stop - start
+        _launch_transition_plan(
+            (offsets, ket[start:stop], factors, masks), adets, bdets, T, out,
+            M_b, N, T_stride, is_alpha, n_limbs, BLOCK, destinations=destinations,
+        )
+        del tensors, destinations, counts, offsets, factors, masks
 
 
 def _apply_cpu_transition_plan(

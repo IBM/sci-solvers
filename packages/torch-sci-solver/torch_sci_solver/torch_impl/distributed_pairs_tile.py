@@ -1079,8 +1079,8 @@ class LocalPairTileOperator:
         transition_cache_bytes: opt-in CPU compiled-plan payload budget; None/0 disables it.
         transition_workspace_bytes: active GPU plan cap, default 16 MiB. Does not cap
             total matvec memory or cold enumeration/construction. Requires an enabled cache.
-        fused_plan_construction: use Triton for cold factor/mask construction within an
-            enabled transition cache; disabled by default.
+        fused_plan_construction: use Triton for factor/mask construction, retaining
+            plans on CPU only when caching is enabled; disabled by default.
         hii_local: ``(N_local,)`` diagonal of the owned pair set, in sorted pair
             order (the caller slices the global diagonal by
             ``bounds.pair_index``).
@@ -1213,7 +1213,7 @@ class LocalPairTileOperator:
         self._group = group
         self._triton_matvec = bool(triton_matvec)
         self._fused_singles = bool(fused_singles)
-        if transition_cache_bytes and (
+        if (transition_cache_bytes or fused_plan_construction) and (
             pair_helpers.blocks is None or integrals.I2_eri.device.type != "cuda"
         ):
             raise ValueError("transition caching requires CUDA and a GDB block decomposition")

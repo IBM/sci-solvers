@@ -2218,14 +2218,14 @@ def _validate_gdb_kwargs(gdb_kwargs: "Optional[dict[str, Any]]", *, mode: str) -
             out[key] = int(out[key])
             if out[key] < 0 or (key == "transition_workspace_bytes" and out[key] == 0):
                 raise ValueError(f"gdb_kwargs[{key!r}] has an invalid byte budget: {out[key]}")
-    if out["transition_workspace_bytes"] is not None and not out["transition_cache_bytes"]:
-        raise ValueError("transition_workspace_bytes requires a positive transition_cache_bytes")
+    if out["transition_workspace_bytes"] is not None and not (
+        out["transition_cache_bytes"] or out["fused_plan_construction"]
+    ):
+        raise ValueError("transition_workspace_bytes requires caching or fused construction")
     if not isinstance(out["fused_singles"], bool):
         raise ValueError("fused_singles must be a bool")
     if not isinstance(out["fused_plan_construction"], bool):
         raise ValueError("fused_plan_construction must be a bool")
-    if out["fused_plan_construction"] and not out["transition_cache_bytes"]:
-        raise ValueError("fused_plan_construction requires a positive transition_cache_bytes")
     mode_flag = out["block_matvec"]
     if isinstance(mode_flag, bool):
         out["block_matvec"] = "on" if mode_flag else "off"
@@ -2235,7 +2235,9 @@ def _validate_gdb_kwargs(gdb_kwargs: "Optional[dict[str, Any]]", *, mode: str) -
         )
     else:
         out["block_matvec"] = str(mode_flag).lower()
-    if (out["transition_cache_bytes"] or out["fused_singles"]) and out["block_matvec"] == "off":
+    if (
+        out["transition_cache_bytes"] or out["fused_singles"] or out["fused_plan_construction"]
+    ) and out["block_matvec"] == "off":
         raise ValueError("Experimental GDB kernels require the block matvec")
     table_bytes = out["block_table_bytes"]
     if table_bytes is not None and int(table_bytes) <= 0:
@@ -2648,7 +2650,7 @@ class TorchSCISolver:
 
                               ``transition_workspace_bytes`` — cap on one
                               active GPU plan (default 16 MiB when caching
-                              is enabled). Larger CPU plans upload and apply
+                              or fused construction is enabled). Larger CPU plans upload and apply
                               in bounded chunks. Cold factor construction is
                               also chunked. This does not bound total solver
                               memory or excitation enumeration workspace.
@@ -2663,8 +2665,9 @@ class TorchSCISolver:
 
                               ``fused_plan_construction`` — opt-in Triton kernel
                               that constructs doubles factors and spectator
-                              masks directly from moving-spin strings. Requires
-                              an enabled transition cache. GPU output chunks
+                              masks directly from moving-spin strings. Without
+                              CPU caching, bounded GPU batches are applied and
+                              released directly. GPU output chunks
                               obey ``transition_workspace_bytes``; CPU plan
                               storage and the application kernel are unchanged.
             seed_strategy:    which determinant to place at index 0 of the
@@ -3248,7 +3251,10 @@ class TorchSCISolver:
             else:
                 matvec_impl = "batched"
         self.matvec_impl = matvec_impl
-        if (self.gdb_kwargs["transition_cache_bytes"] or self.gdb_kwargs["fused_singles"]) and (
+        if (
+            self.gdb_kwargs["transition_cache_bytes"] or self.gdb_kwargs["fused_singles"]
+            or self.gdb_kwargs["fused_plan_construction"]
+        ) and (
             self.mode != "gdb"
             or self.matvec_impl != "triton"
             or self.dtype not in (torch.float32, torch.float64)
@@ -5115,6 +5121,7 @@ class TorchSCISolver:
                 )
             if (
                 self.gdb_kwargs["transition_cache_bytes"] or self.gdb_kwargs["fused_singles"]
+                or self.gdb_kwargs["fused_plan_construction"]
             ) and pair_helpers.blocks is None:
                 raise ValueError("transition caching requires a GDB block decomposition")
             if self.gdb_kwargs.get("move_cache_bytes") is not None and pair_helpers.blocks is None:
@@ -5938,9 +5945,9 @@ class TorchSCISolver:
             op: Full-precision matvec; it must allocate a fresh output tensor.
             e_shift: Shift subtracted in full precision.
             dav_dtype: Narrow subspace dtype.
-            cast_input: Cast ``v`` to the full dtype before the subtraction; the
-                owner-computes operator does not promote its input the way the
-                full-vector kernels do.
+            cast_input: Cast ``v`` to the full dtype before applying the
+                owner-computes operator. GDB Triton kernels also require this
+                cast for the full-vector block path.
 
         Returns:
             The ``matvec_dav`` closure handed to the Davidson driver.
@@ -5950,9 +5957,13 @@ class TorchSCISolver:
             # In place on the matvec's fresh output: ``y - e_shift * v`` would
             # hold two more full-precision N-vectors, the memory the narrow
             # subspace exists to save.
-            y = op(v)
+            full_v = (
+                v.to(self.dtype)
+                if cast_input or (self.mode == "gdb" and self.matvec_impl == "triton") else v
+            )
+            y = op(full_v)
             if e_shift:
-                y.sub_(v.to(self.dtype) if cast_input else v, alpha=e_shift)
+                y.sub_(full_v, alpha=e_shift)
             return y.to(dav_dtype)
 
         return matvec_dav
@@ -10133,6 +10144,7 @@ class TorchSCISolver:
             )
         if (
             self.gdb_kwargs["transition_cache_bytes"] or self.gdb_kwargs["fused_singles"]
+            or self.gdb_kwargs["fused_plan_construction"]
         ) and pair_helpers.blocks is None:
             raise ValueError("transition caching requires a GDB block decomposition")
         if self.gdb_kwargs.get("move_cache_bytes") is not None and pair_helpers.blocks is None:

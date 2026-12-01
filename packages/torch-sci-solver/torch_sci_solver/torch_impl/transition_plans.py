@@ -29,17 +29,17 @@ def _make_transition_cache(
     dtype: torch.dtype,
     fused_plan_construction: bool = False,
 ) -> _TransitionPlanCache | None:
-    """Reject unsupported opt-ins and leave ordinary matvecs without cache state."""
+    """Create CPU cache or transient GPU-plan state only for explicit kernel opt-ins."""
     cpu_bytes = 1 if budget_bytes == "auto" else (0 if budget_bytes is None else int(budget_bytes))
     if not isinstance(fused_plan_construction, bool):
         raise ValueError("fused_plan_construction must be a bool")
-    if fused_plan_construction and cpu_bytes == 0:
-        raise ValueError("fused_plan_construction requires a positive transition_cache_bytes")
     if cpu_bytes < 0:
         raise ValueError("transition_cache_bytes must be >= 0 or None")
-    if gpu_budget_bytes is not None and (cpu_bytes == 0 or int(gpu_budget_bytes) <= 0):
-        raise ValueError("transition_workspace_bytes requires a positive CPU cache and GPU budget")
-    if cpu_bytes == 0:
+    if gpu_budget_bytes is not None and (
+        (cpu_bytes == 0 and not fused_plan_construction) or int(gpu_budget_bytes) <= 0
+    ):
+        raise ValueError("transition_workspace_bytes requires caching or fused construction")
+    if cpu_bytes == 0 and not fused_plan_construction:
         return None
     if not triton_matvec or dtype not in (torch.float32, torch.float64):
         raise ValueError("transition caching requires the real fp32/fp64 Triton block matvec")
@@ -53,6 +53,8 @@ def _make_transition_cache(
 class _TransitionPlanCache:
     """Retain CPU CSR indices, exact factors and XOR parity masks under byte caps.
 
+    A zero CPU budget with fused construction enabled retains only execution
+    counters: plans are built and consumed on GPU without hashing or CPU copies.
     Entries belong to one fixed-basis operator. Content hashes validate moving
     strings and excitation tables; replacing or modifying the underlying ERI
     clears the cache. Input vectors, output vectors and GPU tensors are never
