@@ -99,6 +99,14 @@ def _create(det: int, p: int):
     return sign, det | (1 << p)
 
 
+def _spinorb_det(*orbs):
+    """Arbitrary-precision bitmask of the spin-orbitals in ``orbs``."""
+    det = 0
+    for orb in orbs:
+        det |= 1 << int(orb)
+    return det
+
+
 def _brute_force_dense(hcore, eri, nmo, dets):
     """Dense CI Hamiltonian over ``dets`` from the bare second-quantized operators.
 
@@ -1010,6 +1018,144 @@ def test_spinless_selected_rdm_supports_large_address_active_space():
     np.testing.assert_allclose(dm1, dm1b, atol=1e-10)
     e = np.einsum("pr,pr->", dm1b, hcore) + 0.5 * np.einsum("prqs,prqs->", dm2, eri)
     assert np.isfinite(e)
+
+
+# ---------------------------------------------------------------------------
+# selected-CI RDMs past the 63-bit signed-int64 determinant limit
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "norb,nele,dets",
+    [
+        (70, 3, [_spinorb_det(64, 0, 1), _spinorb_det(69, 1, 2), _spinorb_det(65, 66, 3)]),
+        (130, 3, [_spinorb_det(128, 64, 0), _spinorb_det(129, 65, 1), _spinorb_det(127, 66, 2)]),
+    ],
+)
+def test_link_arrays_selected_multilimb_matches_python_reference(norb, nele, dets):
+    """The limb link builder matches a Python-int reference above 63 orbitals.
+
+    Regression for the single-word link builder: ``np.int64(1) << vir`` is 0 for
+    a virtual orbital >= 64, so the "excited" destination collapsed onto the
+    source with one orbital annihilated (wrong particle number, and the same
+    string for every such operator). A determinant with bit 63 set also failed
+    the signed-int64 address cast outright.
+    """
+    from sci_solvers.complex_rdm import _link_arrays_selected
+
+    p, q, dst, src, sign = _link_arrays_selected(norb, nele, np.array(dets, dtype=object))
+
+    def row_ints(rows):
+        mask = (1 << 64) - 1
+        return [sum((int(w) & mask) << (64 * k) for k, w in enumerate(row)) for row in rows]
+
+    expected = []
+    for det in dets:
+        occ = [o for o in range(norb) if (det >> o) & 1]
+        vir = [o for o in range(norb) if not (det >> o) & 1]
+        for o in occ:
+            expected.append((det, o, o, det, 1.0))
+            for v in vir:
+                lo, hi = min(o, v), max(o, v)
+                parity = bin(det & ((1 << hi) - (1 << (lo + 1)))).count("1")
+                expected.append((det, v, o, det ^ (1 << o) | (1 << v), (-1.0) ** parity))
+
+    got = sorted(zip(row_ints(src), p.tolist(), q.tolist(), row_ints(dst), sign.tolist()))
+    assert got == sorted(expected)
+    # Every destination keeps the particle number (the collapse produced nele - 1).
+    assert all(int(d).bit_count() == nele for d in row_ints(dst))
+
+
+@pytest.mark.parametrize(
+    "nmo,n_particles,dets,chunk",
+    [
+        (64, 4, [_spinorb_det(0, 1, 2, 3), _spinorb_det(63, 1, 2, 3)], None),
+        (
+            70,
+            5,
+            [
+                _spinorb_det(64, 0, 1, 2, 3),
+                _spinorb_det(69, 1, 2, 3, 4),
+                _spinorb_det(65, 0, 1, 4, 5),
+            ],
+            None,
+        ),
+        (130, 4, [_spinorb_det(128, 64, 0, 1), _spinorb_det(129, 65, 2, 3)], 256),
+    ],
+)
+def test_spinless_selected_rdm1_beyond_63_modes(nmo, n_particles, dets, chunk):
+    """Selected-CI 1-RDM past the signed-int64 limit matches the ladder oracle.
+
+    At ``nmo >= 64`` a determinant with bit 63 set used to raise
+    ``OverflowError`` in the int64 address cast; the RDMs now carry determinants
+    as low-limb-first int64 rows.
+    """
+    rng = np.random.default_rng(nmo)
+    strs = np.array(dets, dtype=object)
+    C = rng.standard_normal(len(dets)) + 1j * rng.standard_normal(len(dets))
+    C = (C / np.linalg.norm(C)).astype(np.complex128)
+
+    dm1, (dma, dmb) = spinless_rdm1(C, nmo, n_particles, strs=strs, chunk=chunk)
+    np.testing.assert_allclose(dm1, _brute_force_rdm1(nmo, dets, C), atol=1e-12)
+    np.testing.assert_allclose(dmb, 0.0, atol=1e-12)
+    assert np.isclose(np.real(np.trace(dma)), float(n_particles), atol=1e-10)
+
+
+def test_spinless_selected_rdm_rejects_signed_int64_determinants():
+    """A signed int64 cannot carry bit 63; the error asks for Python ints."""
+    nmo, n_particles = 64, 4
+    # bit 63 set, as it appears in a signed-int64 array
+    det = np.int64(-(1 << 63) | 0b1111)
+    with pytest.raises(ValueError, match="Python ints"):
+        spinless_rdm1(np.ones(1, dtype=complex), nmo, n_particles, strs=np.array([det]))
+
+
+@pytest.mark.slow
+def test_spinless_selected_rdm12_beyond_64_modes_matches_oracle():
+    """Selected-CI 2-RDM at 70 spin-orbitals (limb 1 occupied) matches the oracle.
+
+    Direct and chunked reconstructions, on a selected list whose determinants set
+    bits 64, 65 and 69, against the independent ladder-operator oracle.
+    """
+    nmo, n_particles = 70, 5
+    dets = [
+        _spinorb_det(64, 0, 1, 2, 3),
+        _spinorb_det(69, 1, 2, 3, 4),
+        _spinorb_det(65, 0, 1, 4, 5),
+    ]
+    strs = np.array(dets, dtype=object)
+    rng = np.random.default_rng(70)
+    C = rng.standard_normal(len(dets)) + 1j * rng.standard_normal(len(dets))
+    C = (C / np.linalg.norm(C)).astype(np.complex128)
+
+    dm1, dm2 = spinless_rdm12(C, nmo, n_particles, strs=strs)
+    np.testing.assert_allclose(dm1, _brute_force_rdm1(nmo, dets, C), atol=1e-12)
+    dm2_oracle = _brute_force_rdm2(nmo, dets, C)
+    np.testing.assert_allclose(dm2, dm2_oracle, atol=1e-12)
+    del dm2_oracle
+
+    dm1_chunked, dm2_chunked = spinless_rdm12(C, nmo, n_particles, strs=strs, chunk=64)
+    np.testing.assert_allclose(dm1_chunked, dm1, atol=1e-12)
+    np.testing.assert_allclose(dm2_chunked, dm2, atol=1e-12)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("nmo", [66, 68])
+def test_spinless_selected_rdm2_no_weight_on_always_empty_modes(nmo):
+    """A selected-state 2-RDM has no weight on a mode empty in every determinant.
+
+    At ``nmo >= 66`` the destination masks built by the single-word link builder
+    collapsed for virtual orbitals >= 64, and the 2-RDM Gram term picked up
+    entries of order 1 on modes absent from every determinant -- silently.
+    """
+    norb = nmo // 2
+    dets = [_spinorb_det(0, 1, norb, norb + 1), _spinorb_det(0, 1, norb, norb + 2)]
+    C = np.array([1.0, 1.0], dtype=np.complex128) / np.sqrt(2.0)
+
+    _, dm2 = spinless_rdm12(C, nmo, 4, strs=np.array(dets, dtype=object))
+
+    touched = np.zeros(nmo, dtype=bool)
+    touched[sorted({0, 1, norb, norb + 1, norb + 2})] = True
+    has_empty_index = ~np.einsum("p,q,r,s->pqrs", touched, touched, touched, touched)
+    assert np.abs(dm2)[has_empty_index].max() < 1e-12
 
 
 @pytest.mark.parametrize("solver_type", ["arpack", "davidson"])
