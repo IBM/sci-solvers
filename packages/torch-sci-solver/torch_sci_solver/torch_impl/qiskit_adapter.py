@@ -6197,6 +6197,19 @@ class TorchSCISolver:
             return hb.diagonal_blocks(
                 diagonal, labels, n_blocks, trivial, index=index, context=context
             )
+        from torch_sci_solver.torch_impl.connectivity import is_connected
+
+        forest = None
+        if pair_basis.device.type == "cuda":
+            from torch_sci_solver.torch_impl.connectivity_triton import pair_components
+
+            forest = pair_components(pair_helpers, context=context)
+        if forest is None and is_connected(
+            (pair_basis.alpha_of_pair, pair_basis.beta_of_pair),
+            (pair_helpers.n_a, pair_helpers.n_b),
+            context=context, budget_bytes=pair_helpers.budget_bytes,
+        ):
+            return None
         n = int(pair_basis.n_pairs)
         share = None
         if context is not None and context.world_size > 1:
@@ -6204,15 +6217,16 @@ class TorchSCISolver:
                 n * context.rank // context.world_size,
                 n * (context.rank + 1) // context.world_size,
             )
-        streams = (
-            pair_helpers.asingles,
-            pair_helpers.adoubles,
-            pair_helpers.bsingles,
-            pair_helpers.bdoubles,
-            pair_helpers.ab_doubles,
-        )
-        edges = ((table["k_bra"], table["k_ket"]) for stream in streams for table in stream(share))
-        forest = hb.merge_rank_forests(hb.edge_forest(n, edges, device=diagonal.device), context)
+        if forest is None:
+            streams = (
+                pair_helpers.asingles,
+                pair_helpers.bsingles,
+                pair_helpers.adoubles,
+                pair_helpers.bdoubles,
+                pair_helpers.ab_doubles,
+            )
+            edges = ((table["k_bra"], table["k_ket"]) for stream in streams for table in stream(share))
+            forest = hb.merge_rank_forests(hb.edge_forest(n, edges, device=diagonal.device), context)
         if not bool(forest.any()):
             return None  # one component: the caller's pairs form one block
         labels, n_blocks, trivial = hb.graph_block_labels(forest.to(diagonal.device), swap=swap)
@@ -6242,13 +6256,29 @@ class TorchSCISolver:
         ``context`` are as in :meth:`_product_blocks`.
         """
         from torch_sci_solver.torch_impl import hamiltonian_blocks as hb
+        from torch_sci_solver.torch_impl.connectivity import is_connected
 
-        edges = (
-            (table["k_bra"], table["k_ket"])
-            for stream in (helpers.singles, helpers.doubles)
-            for table in stream()
-        )
-        forest = hb.edge_forest(n_dets, edges, device=diagonal.device)
+        forest = None
+        if helpers.basis.dets.is_cuda:
+            from torch_sci_solver.torch_impl.connectivity_triton import string_components
+
+            forest = string_components(
+                helpers.basis.dets, helpers.basis.n_spinorb, helpers.basis.n_particles,
+                budget_bytes=helpers.budget_bytes, context=context,
+            )
+        if forest is None and is_connected(
+            (helpers.basis.dets,), (helpers.basis.n_particles,),
+            context=context, budget_bytes=helpers.budget_bytes,
+        ):
+            return None
+
+        if forest is None:
+            edges = (
+                (table["k_bra"], table["k_ket"])
+                for stream in (helpers.singles, helpers.doubles)
+                for table in stream()
+            )
+            forest = hb.edge_forest(n_dets, edges, device=diagonal.device)
         if not bool(forest.any()):
             return None  # one component: one block
         labels, n_blocks, trivial = hb.graph_block_labels(forest, index=index)

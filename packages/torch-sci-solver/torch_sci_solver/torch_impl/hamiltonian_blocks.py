@@ -51,6 +51,12 @@ _DIFF_CHUNK_ELEMENTS = 1 << 22
 
 def _compress(parent: Tensor) -> Tensor:
     """Point every node of a union-find forest straight at its root."""
+    if parent.is_cuda:
+        from torch_sci_solver.torch_impl import connectivity_triton as native
+
+        if native.available(parent):
+            native.compress(parent)
+            return parent
     while True:
         grand = parent[parent]
         if torch.equal(grand, parent):
@@ -71,6 +77,11 @@ def union_edges(parent: Tensor, u: Tensor, v: Tensor) -> Tensor:
     """
     u = u.to(device=parent.device, dtype=torch.int64)
     v = v.to(device=parent.device, dtype=torch.int64)
+    if parent.is_cuda and u.is_contiguous() and v.is_contiguous():
+        from torch_sci_solver.torch_impl import connectivity_triton as native
+
+        if native.available(parent):
+            return native.union_edges(parent, u, v)
     while u.numel():
         root_u, root_v = parent[u], parent[v]
         cross = root_u != root_v
@@ -156,6 +167,11 @@ def merge_rank_forests(parent: Tensor, context: Any) -> Tensor:
     (an all-reduce MIN) and compresses. When a pass changes nothing, every
     per-rank component carries one label, so every global component does.
     """
+    if parent.is_cuda:
+        from torch_sci_solver.torch_impl import connectivity_triton as native
+
+        if native.available(parent):
+            return native.merge_forests(parent, context)
     if context is None or context.world_size <= 1:
         return parent
     reduce_min = all_reduce_fn(context, "min")
@@ -231,6 +247,11 @@ def graph_block_labels(
         ``(labels, n_blocks, trivial)`` as in :func:`product_block_labels`,
         with the labels on the forest's device.
     """
+    if forest.is_cuda:
+        from torch_sci_solver.torch_impl import connectivity_triton as native
+
+        if native.available(forest):
+            return native.graph_block_labels(forest, swap=swap, index=index)
     isolated = torch.bincount(forest, minlength=forest.numel())[forest] == 1
     roots = forest if swap is None else torch.minimum(forest, forest[swap.to(forest.device)])
     uniq, labels = torch.unique(roots, return_inverse=True)
