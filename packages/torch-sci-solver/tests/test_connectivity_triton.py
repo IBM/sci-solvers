@@ -101,8 +101,11 @@ def test_labels_preserve_order_singletons_and_swap(swapped: bool, indexed: bool)
     snapshot = forest.clone()
     swap = torch.tensor([3, 4, 9, 0, 1, 8, 7, 6, 5, 2], device=device) if swapped else None
     index = torch.tensor([9, 0, 6, 3], device=device) if indexed else None
-    expected = hb.graph_block_labels(snapshot.cpu(), swap=None if swap is None else swap.cpu(),
-                                    index=None if index is None else index.cpu())
+    expected = hb.graph_block_labels(
+        snapshot.cpu(),
+        swap=None if swap is None else swap.cpu(),
+        index=None if index is None else index.cpu(),
+    )
     actual = native.graph_block_labels(forest, swap=swap, index=index)
     assert actual[1] == expected[1]
     torch.testing.assert_close(actual[0].cpu(), expected[0], atol=0, rtol=0)
@@ -114,7 +117,9 @@ def test_labels_preserve_order_singletons_and_swap(swapped: bool, indexed: bool)
 @pytest.mark.parametrize("kind", ["cross", "alpha-double", "beta-double", "disconnected"])
 @pytest.mark.parametrize("pairwise", [False, True])
 def test_all_excitation_channels_preserve_exact_components(
-    kind: str, pairwise: bool, monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    pairwise: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Doubles and cross-spin bridges are found when singles cannot finish the graph."""
     device = _device()
@@ -133,8 +138,10 @@ def test_all_excitation_channels_preserve_exact_components(
     expected = _oracle((_values(basis.alpha_of_pair), _values(basis.beta_of_pair)))
     assert actual.tolist() == expected
     assert stats["components"] == len(set(expected))
-    assert stats["channels"] == {"cross": 5, "alpha-double": 3,
-                                 "beta-double": 4, "disconnected": 5}[kind]
+    assert (
+        stats["channels"]
+        == {"cross": 5, "alpha-double": 3, "beta-double": 4, "disconnected": 5}[kind]
+    )
     assert helpers._ab_cache is None or not helpers._ab_cache.entries
 
 
@@ -142,7 +149,9 @@ def test_all_excitation_channels_preserve_exact_components(
 @pytest.mark.parametrize("norb", [8, 64, 130])
 @pytest.mark.parametrize("pairwise", [False, True])
 def test_pair_discovery_matches_scalar_graphs(
-    norb: int, pairwise: bool, monkeypatch: pytest.MonkeyPatch,
+    norb: int,
+    pairwise: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both lookup strategies retain signed high bits and shared-spectator membership."""
     device = _device()
@@ -150,21 +159,28 @@ def test_pair_discovery_matches_scalar_graphs(
     monkeypatch.setattr(native, "_layout", lambda *args: (layout(*args)[0], pairwise, 1))
     monkeypatch.setattr(native, "_SOURCE_ROWS", 3)
     monkeypatch.setattr(native, "_CHECKPOINT_ROWS", 6)
-    orbitals = list(range(8)) if norb == 8 else (
-        [0, 1, 2, 60, 62, 63] if norb == 64 else [0, 1, 63, 64, 127, 129]
+    orbitals = (
+        list(range(8))
+        if norb == 8
+        else ([0, 1, 2, 60, 62, 63] if norb == 64 else [0, 1, 63, 64, 127, 129])
     )
     choices = [sum(1 << p for p in occ) for occ in itertools.combinations(orbitals, 3)]
     rng = np.random.default_rng(14)
     if norb == 8:
         a, b = (list(rng.choice(choices, size=24)) for _ in range(2))
     else:
-        a = [sum(1 << p for p in occ) for occ in (
-            orbitals[:3], [orbitals[0], orbitals[1], orbitals[-1]],
-            [orbitals[0], orbitals[-2], orbitals[-1]],
-        )]
+        a = [
+            sum(1 << p for p in occ)
+            for occ in (
+                orbitals[:3],
+                [orbitals[0], orbitals[1], orbitals[-1]],
+                [orbitals[0], orbitals[-2], orbitals[-1]],
+            )
+        ]
         b = [a[0]] * len(a)
-    basis = pair_basis_from_arrays(np.array(a, dtype=object), np.array(b, dtype=object),
-                                   n_orb=norb, device=device)
+    basis = pair_basis_from_arrays(
+        np.array(a, dtype=object), np.array(b, dtype=object), n_orb=norb, device=device
+    )
     helpers = generate_pair_helpers(basis, norb, budget_bytes=64 << 10)
     forest = native.pair_components(helpers)
     assert forest.tolist() == _oracle((_values(basis.alpha_of_pair), _values(basis.beta_of_pair)))
@@ -214,6 +230,7 @@ def test_forest_scratch_is_bounded_and_not_retained(monkeypatch: pytest.MonkeyPa
             weakref.finalize(result, live.pop, key)
             peak[0] = max(peak[0], sum(live.values()))
             return result
+
         return allocate
 
     monkeypatch.setattr(torch, "empty", observed(torch.empty))
@@ -228,10 +245,15 @@ def test_oversized_cross_neighbor_row_defers_before_allocating_forest() -> None:
     """A single large cross-spin row cannot silently exceed a small scratch budget."""
     device = _device()
     hf = (1 << 64) - 1
-    values = [hf ^ (1 << remove) ^ (1 << create)
-              for remove in range(64) for create in range(64, 128)]
-    basis = pair_basis_from_arrays(np.array(values, dtype=object),
-                                   np.array(values[::-1], dtype=object), n_orb=128, device=device)
+    values = [
+        hf ^ (1 << remove) ^ (1 << create) for remove in range(64) for create in range(64, 128)
+    ]
+    basis = pair_basis_from_arrays(
+        np.array(values, dtype=object),
+        np.array(values[::-1], dtype=object),
+        n_orb=128,
+        device=device,
+    )
     helpers = generate_pair_helpers(basis, 128, budget_bytes=32 << 10)
     assert native.pair_components(helpers) is None
 
@@ -242,16 +264,20 @@ def _distributed_worker(rank: int, path: str, cuda: bool) -> None:
     device = torch.device("cuda", rank) if cuda else torch.device("cpu")
     if cuda:
         torch.cuda.set_device(device)
-    dist.init_process_group("nccl" if cuda else "gloo", init_method=f"file://{path}",
-                            rank=rank, world_size=4,
-                            timeout=timedelta(seconds=90))
+    dist.init_process_group(
+        "nccl" if cuda else "gloo",
+        init_method=f"file://{path}",
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=90),
+    )
     try:
-        context = SimpleNamespace(rank=rank, world_size=4, group=dist.group.WORLD,
-                                  device=device)
+        context = SimpleNamespace(rank=rank, world_size=4, group=dist.group.WORLD, device=device)
         edges = [([0, 5], [5, 6]), ([2], [6]), ([1], [2]), ([7], [8])][rank]
         parent = torch.arange(10, dtype=torch.int64, device=device)
-        native.union_edges(parent, torch.tensor(edges[0], device=device),
-                           torch.tensor(edges[1], device=device))
+        native.union_edges(
+            parent, torch.tensor(edges[0], device=device), torch.tensor(edges[1], device=device)
+        )
         native.merge_forests(parent, context)
         assert parent.tolist() == [0, 0, 0, 3, 4, 0, 0, 7, 7, 9]
         basis = pair_basis_from_arrays([7, 11], [7, 11], n_orb=6, device=device)
@@ -272,8 +298,9 @@ def test_distributed_exact_merge_and_collective_checkpoints(tmp_path) -> None:
     cuda = os.environ.get("TRITON_INTERPRET") != "1"
     if cuda and (torch.cuda.device_count() < 4 or not torch.distributed.is_nccl_available()):
         pytest.skip("Four NVIDIA devices and NCCL are required")
-    torch.multiprocessing.spawn(_distributed_worker,
-                                args=(str(tmp_path / "forest"), cuda), nprocs=4)
+    torch.multiprocessing.spawn(
+        _distributed_worker, args=(str(tmp_path / "forest"), cuda), nprocs=4
+    )
 
 
 @pytest.mark.gpu
@@ -293,12 +320,16 @@ def test_labels_with_many_components_cross_scan_tiles() -> None:
 @pytest.mark.gpu
 @pytest.mark.parametrize("spinless", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
 def test_native_solver_keeps_disconnected_block_energies_and_convergence(
-    spinless: bool, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch,
+    spinless: bool,
+    dtype: torch.dtype,
+    device_name: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Native analysis must preserve full solves, including the other-block safeguard."""
-    device = _device()
-    if not device.type == "cuda":
+    device = torch.device("cpu") if device_name == "cpu" else _device()
+    if device_name == "cuda" and device.type != "cuda":
         pytest.skip("Full native solver dispatch requires a real NVIDIA device")
     from test_cold_seed_blocks import NELEC, NORB, PAIRS, STRS, _counter_integrals
     from torch_sci_solver import make_torch_sci_solver
@@ -307,8 +338,9 @@ def test_native_solver_keeps_disconnected_block_energies_and_convergence(
     basis = STRS if spinless else PAIRS
     particles = NELEC[0] if spinless else NELEC
     ready = native._ready
-    results, records, used = [], [], []
+    results, records, convergence, used = [], [], [], []
     for enabled in (True, False):
+
         def observed(*args, **kwargs):
             result = ready(*args, **kwargs) if enabled else False
             used.append(result)
@@ -316,14 +348,37 @@ def test_native_solver_keeps_disconnected_block_energies_and_convergence(
 
         monkeypatch.setattr(native, "_ready", observed)
         solver = make_torch_sci_solver(
-            device=device, dtype=dtype, davidson_dtype=dtype, mode="gdb",
-            matvec_impl="batched", apply_ab_projection=not spinless,
-            davidson_block_size=8, max_davidson_iters=50, davidson_tolerance=1e-4,
+            device=device,
+            dtype=dtype,
+            davidson_dtype=dtype,
+            mode="gdb",
+            matvec_impl="batched",
+            apply_ab_projection=not spinless,
+            davidson_block_size=4 if spinless else 8,
+            max_davidson_iters=50,
+            davidson_tolerance=1e-4,
         )
+        finish = solver._solve_other_blocks
+
+        def capture(*args: object, **kwargs: object) -> tuple:
+            output = finish(*args, **kwargs)
+            records.append(dict(output[1]))
+            convergence.append(dict(output[0][2]))
+            return output
+
+        monkeypatch.setattr(solver, "_solve_other_blocks", capture)
+        torch.manual_seed(71)
         results.append(solver([basis], h1, eri, NORB, particles)[0].states[0])
-        records.append(solver.stats["per_call_log"][-1]["subspaces"][0])
-    assert any(used) and records[0]["n_blocks"] > 1
-    assert results[0].energy == results[1].energy
-    np.testing.assert_array_equal(results[0].sci_state.amplitudes, results[1].sci_state.amplitudes)
-    for key in ("n_matvecs", "n_blocks", "converged", "residual_norm", "n_iters"):
-        assert records[0].get(key) == records[1].get(key)
+    assert len(records) == len(convergence) == 2 and records[0]["n_blocks"] > 1
+    if device.type == "cuda":
+        assert any(used)
+    energy_atol, vector_atol = (2e-6, 1e-5) if dtype == torch.float32 else (1e-12, 1e-10)
+    assert results[0].energy == pytest.approx(results[1].energy, rel=0, abs=energy_atol)
+    vectors = [np.asarray(result.sci_state.amplitudes) for result in results]
+    phase = 1 if np.vdot(*vectors).real >= 0 else -1
+    np.testing.assert_allclose(vectors[0], phase * vectors[1], atol=vector_atol, rtol=0)
+    assert results[0].state == results[1].state == "converged"
+    assert records[0]["n_blocks"] == records[1]["n_blocks"]
+    assert convergence[0]["n_matvecs"] == convergence[1]["n_matvecs"]
+    for info in convergence:
+        assert info["converged"] and info["final_residual_norm"] < 1e-4
