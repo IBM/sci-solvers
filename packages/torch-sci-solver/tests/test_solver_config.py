@@ -98,6 +98,52 @@ def test_config_is_json_friendly_and_normalized() -> None:
     assert resolved["unknown_call_kwargs"] == "ignore"
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
+def test_gdb_auto_backend_uses_device_and_dtype(
+    device: str,
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default construction and rank resolution select the real NVIDIA fast path."""
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    expected = "triton" if device == "cuda" and not dtype.is_complex else "batched"
+    solver = _base(mode="gdb", device=device, dtype=dtype)
+    assert solver.matvec_impl == expected
+    assert solver._matvec_impl_requested == "auto"
+    assert (
+        distributed_solver._worker_matvec_impl(
+            "auto",
+            mode="gdb",
+            dev=torch.device(device),
+            backend="nccl" if device == "cuda" else "gloo",
+            dtype=dtype,
+        )
+        == expected
+    )
+    assert (
+        _base(mode="gdb", device=device, dtype=dtype, matvec_impl="batched").matvec_impl
+        == "batched"
+    )
+
+
+def test_gdb_auto_requires_triton_only_for_real_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing Triton raises for the automatic real CUDA path and preserves portable routes."""
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    with pytest.raises(RuntimeError, match="Triton is not available"):
+        _base(mode="gdb", device="cuda")
+    with pytest.raises(RuntimeError, match="Triton is not available"):
+        distributed_solver._worker_matvec_impl(
+            "auto", mode="gdb", dev=torch.device("cuda"), backend="nccl"
+        )
+    assert _base(mode="gdb", device="cpu").matvec_impl == "batched"
+    assert _base(mode="gdb", device="cuda", dtype=torch.complex128).matvec_impl == "batched"
+    monkeypatch.setattr(torch.version, "hip", "6.0")
+    assert _base(mode="gdb", device="cuda").matvec_impl == "batched"
+
+
 def test_config_reports_distributed_and_new_knobs() -> None:
     """The resolved distributed config carries the new launch/hand-back keys."""
     solver = _base(

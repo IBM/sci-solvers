@@ -40,8 +40,11 @@ except ImportError:
 def moves_available(unique: Tensor, n_orb: int) -> bool:
     """Select optional NVIDIA kernels independently of the matvec's floating dtype."""
     return (
-        _HAVE_TRITON and unique.is_cuda and torch.version.hip is None
-        and unique.dtype == torch.int64 and 0 < n_orb <= 1024
+        _HAVE_TRITON
+        and unique.is_cuda
+        and torch.version.hip is None
+        and unique.dtype == torch.int64
+        and 0 < n_orb <= 1024
     )
 
 
@@ -72,8 +75,16 @@ if _HAVE_TRITON:
         return i, i + 1 + rank - before
 
     @triton.jit
-    def _positions_kernel(U, Src, Positions, START, NP: tl.constexpr, NORB: tl.constexpr,
-                          LIMBS: tl.constexpr, BLOCK: tl.constexpr):
+    def _positions_kernel(
+        U,
+        Src,
+        Positions,
+        START,
+        NP: tl.constexpr,
+        NORB: tl.constexpr,
+        LIMBS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         """Store ascending occupied and empty orbital positions in one small row table."""
         row = tl.program_id(0).to(tl.int64)
         uid = tl.load(Src + START + row).to(tl.int64)
@@ -87,8 +98,9 @@ if _HAVE_TRITON:
         tl.store(Positions + row * NORB + slot, orbital.to(tl.int32), orbital < NORB)
 
     @triton.jit
-    def _endpoints(Positions, row, ordinal, NP: tl.constexpr, NORB: tl.constexpr,
-                   ORDER: tl.constexpr, active):
+    def _endpoints(
+        Positions, row, ordinal, NP: tl.constexpr, NORB: tl.constexpr, ORDER: tl.constexpr, active
+    ):
         """Decode source-local excitation order into ascending orbital labels."""
         empty: tl.constexpr = NORB - NP
         creations: tl.constexpr = empty if ORDER == 1 else empty * (empty - 1) // 2
@@ -117,11 +129,29 @@ if _HAVE_TRITON:
         return tl.minimum(first, p0), tl.minimum(second, tl.minimum(tl.maximum(first, p0), p1))
 
     @triton.jit
-    def _move_tile_kernel(U, Src, Dst, Positions, Counts, Offsets, Keys, Targets,
-                          START, N_DST, TILES, WORK, FIRST_TILE, LOCAL_BASE,
-                          NP: tl.constexpr, NORB: tl.constexpr, LIMBS: tl.constexpr,
-                          ORDER: tl.constexpr, PAIRWISE: tl.constexpr,
-                          WRITE: tl.constexpr, BLOCK: tl.constexpr):
+    def _move_tile_kernel(
+        U,
+        Src,
+        Dst,
+        Positions,
+        Counts,
+        Offsets,
+        Keys,
+        Targets,
+        START,
+        N_DST,
+        TILES,
+        WORK,
+        FIRST_TILE,
+        LOCAL_BASE,
+        NP: tl.constexpr,
+        NORB: tl.constexpr,
+        LIMBS: tl.constexpr,
+        ORDER: tl.constexpr,
+        PAIRWISE: tl.constexpr,
+        WRITE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         """Count or compact one source/target tile; no candidate arrays reach global memory."""
         local_tile = tl.program_id(0).to(tl.int64)
         tile = FIRST_TILE + local_tile
@@ -145,8 +175,9 @@ if _HAVE_TRITON:
             for limb in tl.static_range(LIMBS):
                 source = tl.load(U + uid * LIMBS + limb).to(tl.int64)
                 target = tl.load(Dst + candidate * LIMBS + limb, active, other=0).to(tl.int64)
-                previous = tl.load(Dst + tl.maximum(candidate - 1, 0) * LIMBS + limb,
-                                   active, other=0).to(tl.int64)
+                previous = tl.load(
+                    Dst + tl.maximum(candidate - 1, 0) * LIMBS + limb, active, other=0
+                ).to(tl.int64)
                 distinct |= target != previous
                 an_word, cr_word = source & ~target, target & ~source
                 removed += _popc64(an_word)
@@ -211,17 +242,33 @@ if _HAVE_TRITON:
                 found &= value == (source ^ change)
             ordinal = candidate
         if WRITE:
-            destination = LOCAL_BASE + tl.load(Offsets + local_tile) + tl.cumsum(found.to(tl.int64)) - 1
+            destination = (
+                LOCAL_BASE + tl.load(Offsets + local_tile) + tl.cumsum(found.to(tl.int64)) - 1
+            )
             tl.store(Keys + destination, row * n_per + ordinal, found)
             tl.store(Targets + destination, target_position, found)
         else:
             tl.store(Counts + local_tile, tl.sum(found.to(tl.int64), 0))
 
     @triton.jit
-    def _decode_moves_kernel(Keys, Targets, Permutation, TargetOrder, Positions, Output,
-                             N, START, BASE, TOTAL,
-                             NP: tl.constexpr, NORB: tl.constexpr, ORDER: tl.constexpr,
-                             SPIN: tl.constexpr, PAIRWISE: tl.constexpr, BLOCK: tl.constexpr):
+    def _decode_moves_kernel(
+        Keys,
+        Targets,
+        Permutation,
+        TargetOrder,
+        Positions,
+        Output,
+        N,
+        START,
+        BASE,
+        TOTAL,
+        NP: tl.constexpr,
+        NORB: tl.constexpr,
+        ORDER: tl.constexpr,
+        SPIN: tl.constexpr,
+        PAIRWISE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         """Restore portable move order and emit only the six/four required int64 arrays."""
         move = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         active = move < N
@@ -245,15 +292,21 @@ if _HAVE_TRITON:
 
 
 def enumerate_moves(
-    source_uids: Tensor, target_uids: Tensor, unique: Tensor, *, n_orb: int,
-    n_particles: int, spin_offset: int, order: int,
+    source_uids: Tensor,
+    target_uids: Tensor,
+    unique: Tensor,
+    *,
+    n_orb: int,
+    n_particles: int,
+    spin_offset: int,
+    order: int,
 ) -> tuple[Tensor, ...] | None:
     """Return exact moves with bounded positions/count workspace and survivor-sized outputs.
 
     The 16 MiB cap covers position tables and tile counts/offsets; input/target
     tables, survivors and library sorting scratch are separate. Pairwise output
     is sorted by excitation ordinal so forward and inverse consumers retain
-    the portable enumerator's summation order. No CPU plans are retained.
+    the portable enumerator's summation order.
     """
     if not _HAVE_TRITON or (not unique.is_cuda and os.environ.get("TRITON_INTERPRET") != "1"):
         raise RuntimeError("Triton move discovery requires CUDA")
@@ -277,7 +330,13 @@ def enumerate_moves(
     def position_table(start: int, stop: int) -> Tensor:
         positions = torch.empty((stop - start, n_orb), dtype=torch.int32, device=unique.device)
         _positions_kernel[(stop - start,)](
-            unique, source_uids, positions, start, n_particles, n_orb, limbs,
+            unique,
+            source_uids,
+            positions,
+            start,
+            n_particles,
+            n_orb,
+            limbs,
             triton.next_power_of_2(n_orb),
         )
         return positions
@@ -285,9 +344,27 @@ def enumerate_moves(
     def count(start: int, positions: Tensor, first_tile: int, n_tiles: int) -> Tensor:
         counts = torch.empty(n_tiles, dtype=torch.int64, device=unique.device)
         _move_tile_kernel[(counts.numel(),)](
-            unique, source_uids, dst, positions, counts, counts, counts, counts,
-            start, n_dst, tiles, work, first_tile, 0,
-            n_particles, n_orb, limbs, order, pairwise, False, _BLOCK,
+            unique,
+            source_uids,
+            dst,
+            positions,
+            counts,
+            counts,
+            counts,
+            counts,
+            start,
+            n_dst,
+            tiles,
+            work,
+            first_tile,
+            0,
+            n_particles,
+            n_orb,
+            limbs,
+            order,
+            pairwise,
+            False,
+            _BLOCK,
         )
         return counts
 
@@ -333,16 +410,48 @@ def enumerate_moves(
             torch.cumsum(counts, 0, out=offsets)
             offsets.sub_(counts)
             _move_tile_kernel[(n_tiles,)](
-                unique, source_uids, dst, positions, counts, offsets, keys, targets,
-                start, n_dst, tiles, work, first, local_base,
-                n_particles, n_orb, limbs, order, pairwise, True, _BLOCK,
+                unique,
+                source_uids,
+                dst,
+                positions,
+                counts,
+                offsets,
+                keys,
+                targets,
+                start,
+                n_dst,
+                tiles,
+                work,
+                first,
+                local_base,
+                n_particles,
+                n_orb,
+                limbs,
+                order,
+                pairwise,
+                True,
+                _BLOCK,
             )
             local_base += window_size
             del counts, offsets
         permutation = keys.argsort() if pairwise else keys
         _decode_moves_kernel[(triton.cdiv(size, _BLOCK),)](
-            keys, targets, permutation, target_order, positions, output,
-            size, start, base, total, n_particles, n_orb, order, spin_offset, pairwise, _BLOCK,
+            keys,
+            targets,
+            permutation,
+            target_order,
+            positions,
+            output,
+            size,
+            start,
+            base,
+            total,
+            n_particles,
+            n_orb,
+            order,
+            spin_offset,
+            pairwise,
+            _BLOCK,
         )
         base += size
         del positions, keys, targets, permutation

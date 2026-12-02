@@ -17,8 +17,12 @@ from torch_sci_solver.torch_impl.integrals import CompactEri
 
 
 def _expected_masks(
-    cr0: torch.Tensor, cr1: torch.Tensor, an0: torch.Tensor, an1: torch.Tensor,
-    limbs: int, alpha: bool,
+    cr0: torch.Tensor,
+    cr1: torch.Tensor,
+    an0: torch.Tensor,
+    an1: torch.Tensor,
+    limbs: int,
+    alpha: bool,
 ) -> torch.Tensor:
     """Build parity intervals with unbounded Python integers, then split signed limbs."""
     result = []
@@ -26,8 +30,8 @@ def _expected_masks(
     for c0, c1, i0, i1 in zip(cr0.tolist(), cr1.tolist(), an0.tolist(), an1.tolist(), strict=True):
         i, j = sorted((i0 // 2, i1 // 2))
         a, b = sorted((c0 // 2, c1 // 2))
-        mask = ((1 << (max(i, a) + shift)) - (1 << (min(i, a) + shift)))
-        mask ^= ((1 << (max(j, b) + shift)) - (1 << (min(j, b) + shift)))
+        mask = (1 << (max(i, a) + shift)) - (1 << (min(i, a) + shift))
+        mask ^= (1 << (max(j, b) + shift)) - (1 << (min(j, b) + shift))
         words = [(mask >> (64 * k)) & ((1 << 64) - 1) for k in range(limbs)]
         result.append([w - (1 << 64) if w >= 1 << 63 else w for w in words])
     return torch.tensor(result, dtype=torch.int64, device=cr0.device)
@@ -154,7 +158,6 @@ def test_fused_factor_masks_match_reference(
     )
 
 
-
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("alpha", [True, False])
 @pytest.mark.parametrize("limbs", [1, 2, 3])
@@ -178,15 +181,29 @@ def test_factor_batches_split_sparse_rows(
         pytest.fail("The real path must always use fused factor construction")
 
     def build(
-        rows: torch.Tensor, _an0: torch.Tensor, _an1: torch.Tensor, cr0: torch.Tensor,
-        *_args: object, **_kwargs: object,
+        rows: torch.Tensor,
+        _an0: torch.Tensor,
+        _an1: torch.Tensor,
+        cr0: torch.Tensor,
+        *_args: object,
+        **_kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return cr0.to(dtype=dtype), torch.full((rows.numel(), limbs), -1, dtype=torch.int64)
 
     def launch(
-        plan: tuple, adets: torch.Tensor, bdets: torch.Tensor, vector: torch.Tensor,
-        output: torch.Tensor, width: int, _n: int, stride: int, is_alpha: bool,
-        _limbs: int, _block: int, *, destinations: torch.Tensor,
+        plan: tuple,
+        adets: torch.Tensor,
+        bdets: torch.Tensor,
+        vector: torch.Tensor,
+        output: torch.Tensor,
+        width: int,
+        _n: int,
+        stride: int,
+        is_alpha: bool,
+        _limbs: int,
+        _block: int,
+        *,
+        destinations: torch.Tensor,
     ) -> None:
         offsets, sources, elements, _masks = plan
         batch_bytes.append(sum(t.numel() * t.element_size() for t in (*plan, destinations)))
@@ -196,7 +213,11 @@ def test_factor_batches_split_sparse_rows(
                 sign = (-1) ** sum((w & ((1 << 64) - 1)).bit_count() for w in words)
                 for move in range(int(offsets[row]), int(offsets[row + 1])):
                     ia, ib = (destination, spec) if is_alpha else (spec, destination)
-                    src = int(sources[move]) * stride + ib if is_alpha else ia * stride + int(sources[move])
+                    src = (
+                        int(sources[move]) * stride + ib
+                        if is_alpha
+                        else ia * stride + int(sources[move])
+                    )
                     output[ia * width + ib] += elements[move] * sign * vector[src]
 
     monkeypatch.setattr(mpt, "_move_element_factor", unexpected)
@@ -214,9 +235,23 @@ def test_factor_batches_split_sparse_rows(
                 src = int(ket[move]) * 7 + ib if alpha else ia * 7 + int(ket[move])
                 expected[ia * 4 + ib] += factors[move] * sign * vector[src]
         mpt.apply_same_spin_doubles(
-            actual, vector, a, b, 64 * limbs, ints, bra=bra, ket=ket, cr0=factors,
-            cr1=factors, an0=factors, an1=factors, M_a=3, M_b=4, is_alpha=alpha,
-            T_stride=7, bra_sorted=False,
+            actual,
+            vector,
+            a,
+            b,
+            64 * limbs,
+            ints,
+            bra=bra,
+            ket=ket,
+            cr0=factors,
+            cr1=factors,
+            an0=factors,
+            an1=factors,
+            M_a=3,
+            M_b=4,
+            is_alpha=alpha,
+            T_stride=7,
+            bra_sorted=False,
         )
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert batch_bytes and max(batch_bytes) <= budget

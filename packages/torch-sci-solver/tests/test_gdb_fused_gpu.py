@@ -46,7 +46,8 @@ pytestmark = pytest.mark.gpu
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_singles_arithmetic_matches_selected_precision(
-    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compiled singles use FP32 arithmetic for FP32 inputs and FP64 for FP64 inputs."""
     from torch_sci_solver.torch_impl import mult_pair_singles_triton as singles
@@ -74,7 +75,13 @@ def test_singles_arithmetic_matches_selected_precision(
     vector = _randn(basis.n_pairs, dtype, device, 0)
     expected = mult_pair_torch(hii, vector, basis, helpers, norb, integrals)
     actual = mult_pair_torch(
-        hii, vector, basis, helpers, norb, integrals, triton_matvec=True,
+        hii,
+        vector,
+        basis,
+        helpers,
+        norb,
+        integrals,
+        triton_matvec=True,
     )
     tolerance = 2e-5 if dtype == torch.float32 else 1e-12
     torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
@@ -110,9 +117,7 @@ def test_plan_sign_matches_integer_popcount(
         torch.full((1, n_limbs), -1, dtype=torch.int64, device=device),
     )
     m_b = len(values) if is_alpha else 1
-    _launch_factor_batch(
-        plan, adets, bdets, x, out, m_b, len(values), m_b, is_alpha, n_limbs, 16
-    )
+    _launch_factor_batch(plan, adets, bdets, x, out, m_b, len(values), m_b, is_alpha, n_limbs, 16)
     expected_sign = torch.tensor(
         [(-1) ** value.bit_count() for value in values], dtype=dtype, device=device
     )
@@ -172,9 +177,7 @@ def test_changing_vectors_full_and_local(
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_changing_vectors_staged_tiles(
-    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_changing_vectors_staged_tiles(dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch) -> None:
     """Simulated peer stages preserve source strides with both fused kernels."""
     device = _cuda()
     basis, norb = _basis("full_product", device)
@@ -216,4 +219,3 @@ def test_changing_vectors_staged_tiles(
             )
             actual = operator(x[operator.bounds.pair_index])
             torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
-

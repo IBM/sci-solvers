@@ -216,9 +216,12 @@ The `mode=` argument decides what subspace a batch of CI strings defines:
 
 GDB has sharp edges: do **not** feed it `bitstring_matrix_to_ci_strs` output (it dedups
 each spin independently → wrong subspace, silently), it returns a flat `(N,)` amplitude
-array, and its Triton path tiles the block-mode same-spin doubles and the streamed
-singles and doubles tables (in block mode `matvec_impl="triton"` keeps the batched
-kernels for the singles and the diagonal).
+array. On NVIDIA CUDA, `matvec_impl="auto"` selects Triton for real FP32/FP64 GDB:
+block mode uses fused singles, fused doubles factor construction and bounded
+single/double move discovery. Exact connectivity checks also use Triton when the
+workspace fits. The default block policy starts at 1M pairs and retains its group
+and byte gates; smaller or unsuitable bases use the streamed path. Complex GDB
+keeps its batched default. The diagonal and αβ arithmetic retain their existing paths.
 Extract the α/β halves yourself and pass those length-N arrays; use
 `torch_sci_solver.diagonalize_fermionic_hamiltonian_pairs` for a GDB outer loop. See the
 repo README's *TPB vs GDB* section for the full contract.

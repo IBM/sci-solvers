@@ -1405,6 +1405,7 @@ def _worker_matvec_impl(
     dev: torch.device,
     backend: str,
     table_dtype: str = "auto",
+    dtype: torch.dtype = torch.float64,
 ) -> str:
     """Resolve one worker rank's matvec backend against the device it will use.
 
@@ -1417,12 +1418,13 @@ def _worker_matvec_impl(
     Args:
         requested: The caller's ``matvec_impl`` (``"auto"``, ``"batched"`` or
             ``"triton"``) before construction-time resolution.
-        mode: Solver mode; GDB keeps ``"auto"`` on the batched pair path.
+        mode: Solver mode; real FP32/FP64 GDB uses Triton on NVIDIA CUDA.
         dev: Device this rank will run on.
         backend: Process-group backend (``"gloo"`` or ``"nccl"``).
         table_dtype: The solver's ``table_dtype`` policy. Narrowed (int32)
             tables cannot be read by the Triton kernels, so they force the
             batched path.
+        dtype: Hamiltonian arithmetic dtype; complex GDB retains its batched default.
 
     Returns:
         The resolved backend for this rank.
@@ -1443,7 +1445,11 @@ def _worker_matvec_impl(
         return "batched"
     if requested != "auto":
         return requested
-    if mode == "gdb" or dev.type != "cuda":
+    if dev.type != "cuda":
+        return "batched"
+    if mode == "gdb" and (
+        dtype not in (torch.float32, torch.float64) or torch.version.hip is not None
+    ):
         return "batched"
     if not _triton_available():
         raise RuntimeError(
@@ -1472,6 +1478,7 @@ def _run_in_process(
         dev=dev,
         backend=cfg["backend"],
         table_dtype=getattr(solver, "table_dtype", "auto"),
+        dtype=getattr(solver, "dtype", torch.float64),
     )
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
@@ -1578,6 +1585,7 @@ def _build_rank_solver(rank: int, cfg: dict, factory_kwargs: dict) -> tuple[Any,
             dev=dev,
             backend=cfg["backend"],
             table_dtype=kwargs.get("table_dtype", "auto"),
+            dtype=kwargs.get("dtype", torch.float64),
         )
 
         from torch_sci_solver.torch_impl.qiskit_adapter import TorchSCISolver

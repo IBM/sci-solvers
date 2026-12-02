@@ -279,12 +279,13 @@ instead of the replicated fallback.
   stage buffer directly. Same-spin `eij` and the β-pass setup are cached once
   per subspace instead of recomputed on every matvec (this also speeds up the
   single-GPU Triton path).
-- GDB has a Triton kernel for the block-mode same-spin doubles slices
-  (`mult_pair_blocks_triton.py`): an explicit `matvec_impl="triton"` routes
-  those slices to it and keeps the batched kernels for the singles, the
-  diagonal and the αβ channel, so the two backends mix per channel. `"auto"`
-  stays on the fully batched pair path. The kernel reads the ERI through
-  ordinary indexing at launch time, so it accepts the compact store. The
+- GDB's `matvec_impl="auto"` selects Triton for real FP32/FP64 on NVIDIA CUDA
+  ranks. Block mode uses fused singles (`mult_pair_singles_triton.py`) and
+  doubles factor construction (`mult_pair_blocks_triton.py`), while the
+  diagonal and αβ channel retain their existing arithmetic. The doubles
+  constructor reads the ERI directly on GPU, including the compact store.
+  Single/double move discovery and exact connectivity also use bounded
+  Triton kernels when supported and their workspaces fit. The
   entry-parallel kernel (`mult_entries_triton.py`) has one lane per streamed
   entry and fuses the excitation element with the gather-scale-scatter. The
   streamed (non-block) GDB path routes both its singles and doubles tables to
@@ -296,8 +297,9 @@ instead of the replicated fallback.
   Complex dtypes are supported on
   the TPB, GDB-block and entry-parallel Triton kernels through the same
   interleaved-real path; `"auto"` on CUDA resolves to `"triton"` for TPB even
-  with complex integrals, and in GDB mode an explicit `"triton"` accepts
-  complex while `"auto"` stays batched. The TPB αβ kernel forms its ERI element
+  with complex integrals. Complex GDB keeps its batched default; an explicit
+  `"triton"` request uses the supported complex kernels. The TPB αβ kernel forms
+  its ERI element
   creation-index-first, which for a complex Hermitian ERI is the conjugate of
   the batched order (real ERIs are symmetric under the swap), so the complex
   branch negates the imaginary part of the difference; the entry-parallel

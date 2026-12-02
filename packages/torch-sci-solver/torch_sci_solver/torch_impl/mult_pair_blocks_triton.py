@@ -109,7 +109,7 @@ def same_spin_doubles_available(out: Tensor, T: Tensor, integrals: TorchIntegral
     Args:
         out: fragment-local output block the kernel would accumulate into.
         T: staged input buffer the kernel would read.
-        integrals: integral bundle holding the ERI the host-side factor reads.
+        integrals: integral bundle holding the ERI used by factor construction.
 
     Returns:
         ``True`` when Triton is importable, both tensors and the ERI live on
@@ -228,10 +228,7 @@ if _HAVE_TRITON:
         out = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         active = out < N
         key = out // M_b if IS_ALPHA else out % ROWS
-        destination = (
-            tl.load(destinations_ptr + key, active, other=0)
-            if INDIRECT_ROWS else key
-        )
+        destination = tl.load(destinations_ptr + key, active, other=0) if INDIRECT_ROWS else key
         ia = destination if IS_ALPHA else out // ROWS
         ib = out % M_b if IS_ALPHA else destination
         out = ia * M_b + ib
@@ -570,7 +567,6 @@ def apply_same_spin_doubles(
         bra_sorted: whether ``bra`` is already non-decreasing.
         BLOCK: outputs per Triton program.
 
-
     Raises:
         RuntimeError: Triton is unavailable, the tensors are not on one CUDA
             device, or the arithmetic dtype is not a shared
@@ -612,9 +608,23 @@ def apply_same_spin_doubles(
 
     if not out.is_complex():
         _apply_factor_batches(
-            bra, ket, an0, an1, cr0, cr1, adets, bdets,
-            T.contiguous(), out, integrals, int(M_b), n_outputs, int(T_stride),
-            is_alpha, n_limbs, BLOCK,
+            bra,
+            ket,
+            an0,
+            an1,
+            cr0,
+            cr1,
+            adets,
+            bdets,
+            T.contiguous(),
+            out,
+            integrals,
+            int(M_b),
+            n_outputs,
+            int(T_stride),
+            is_alpha,
+            n_limbs,
+            BLOCK,
         )
         return
 
@@ -718,7 +728,8 @@ def _apply_factor_batches(
 
     Sorted moves use a compact row map so empty destination rows require no
     workspace or output lanes. Chunks accumulate in order on the caller's CUDA
-    stream, including when one destination spans chunks. Factor batches remain on GPU. The cap covers factors, masks, row IDs, counts and offsets;
+    stream, including when one destination spans chunks. Factor batches remain
+    on GPU. The cap covers factors, masks, row IDs, counts and offsets;
     input move tables and library scratch allocations are separate.
     """
     per_move = out.element_size() + 8 * n_limbs + 24
@@ -732,11 +743,27 @@ def _apply_factor_batches(
         offsets[0] = 0
         torch.cumsum(counts, 0, out=offsets[1:])
         factors, masks = _build_fused_factor_masks(
-            bra[start:stop], an0[start:stop], an1[start:stop], cr0[start:stop],
-            cr1[start:stop], adets if is_alpha else bdets, integrals, is_alpha=is_alpha,
+            bra[start:stop],
+            an0[start:stop],
+            an1[start:stop],
+            cr0[start:stop],
+            cr1[start:stop],
+            adets if is_alpha else bdets,
+            integrals,
+            is_alpha=is_alpha,
         )
         _launch_factor_batch(
-            (offsets, ket[start:stop], factors, masks), adets, bdets, T, out,
-            M_b, N, T_stride, is_alpha, n_limbs, BLOCK, destinations=destinations,
+            (offsets, ket[start:stop], factors, masks),
+            adets,
+            bdets,
+            T,
+            out,
+            M_b,
+            N,
+            T_stride,
+            is_alpha,
+            n_limbs,
+            BLOCK,
+            destinations=destinations,
         )
         del destinations, counts, offsets, factors, masks

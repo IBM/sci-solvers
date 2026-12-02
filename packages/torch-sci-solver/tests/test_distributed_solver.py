@@ -249,20 +249,27 @@ def test_in_process_auto_reresolves_against_the_rank_device(
     assert solver.device == torch.device("cpu")
 
 
-def test_in_process_gdb_auto_stays_batched_on_a_cuda_rank(
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
+def test_in_process_gdb_auto_reresolves_against_rank_device_and_dtype(
+    dtype: torch.dtype,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GDB "auto" never selects Triton, even after device re-resolution."""
+    """A real GDB rank selects Triton; complex arithmetic retains its batched path."""
     from torch_sci_solver.torch_impl import distributed_solver
 
     monkeypatch.setattr(
         distributed_solver, "_rank_device", lambda _cfg, rank: torch.device("cuda", rank)
     )
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     solver = _RecordingSolver("auto", mode="gdb")
+    solver.dtype = dtype
     payload = (None, None, None, NORB, NELEC, None, {})
     distributed_solver._run_in_process(solver, _nccl_cfg(), payload, rank=0, world_size=2)
-    assert solver.seen == ["batched"]
+    expected = "batched" if dtype.is_complex else "triton"
+    assert solver.seen == [expected]
+    assert solver.matvec_impl == expected
 
 
 def test_in_process_keeps_an_explicit_backend(monkeypatch: pytest.MonkeyPatch) -> None:

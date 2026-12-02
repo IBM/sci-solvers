@@ -39,19 +39,19 @@ Two matvec backends are provided:
 
 - **`triton`** — fused GPU kernels: output-stationary, register-accumulating
   kernels tile every TPB channel except the diagonal, plus the block-mode GDB
-  same-spin doubles; an entry-parallel kernel tiles the streamed GDB and
-  spinless singles and doubles tables. In block-mode GDB the singles, αβ doubles
-  and diagonal stay batched. Real and complex dtypes are supported. Matches
+  same-spin doubles and real singles contractions; an entry-parallel kernel tiles
+  the streamed GDB and spinless singles and doubles tables. In block-mode GDB the
+  αβ doubles and diagonal stay batched. Real and complex dtypes are supported. Matches
   SBD's asymptotic scaling and runs several times faster in absolute wall time
   on a single GPU.
 - **`batched`** — a portable, fully vectorized backend that runs anywhere
   PyTorch runs. Used as the CPU path and as the correctness reference.
 
-The backend is chosen automatically (`matvec_impl="auto"`): Triton on a CUDA
-device, batched on CPU, and batched in GDB mode (pass `matvec_impl="triton"`
-there explicitly). On a CUDA device without a working Triton it raises a
-clear error rather than silently falling back (pass `matvec_impl="batched"`
-to override).
+The backend is chosen automatically (`matvec_impl="auto"`): Triton on CUDA for
+TPB and spinless bases, and for real FP32/FP64 GDB on NVIDIA GPUs. CPU and complex
+GDB default to batched. When automatic selection requires Triton, an unavailable
+installation raises a clear error; pass `matvec_impl="batched"` to use the
+portable backend explicitly.
 
 ## Install
 
@@ -147,9 +147,9 @@ reduced-precision choice (e.g. `dtype=torch.float32`). For a complex Hermitian
 Hamiltonian pass `dtype=torch.complex128` (or `complex64`). The Triton kernels support
 real and complex dtypes on the TPB, GDB and spinless paths: Triton has no complex
 scalar, so complex operands are passed as interleaved real pairs. `matvec_impl="auto"`
-selects Triton on a CUDA device for TPB and spinless bases and stays batched for GDB
-(pass `matvec_impl="triton"` there explicitly); an explicit `"triton"` on a non-CUDA
-device raises.
+selects Triton on CUDA for TPB and spinless bases, and for real FP32/FP64 GDB on
+NVIDIA GPUs. Complex GDB keeps its batched default; an explicit Triton request
+uses its supported doubles kernels. An explicit `"triton"` on a non-CUDA device raises.
 
 ## Console script
 
@@ -272,9 +272,11 @@ solver = make_torch_sci_solver(
 # of each measured bitstring yourself and pass those length-N arrays.
 # `solver(...)` returns list[EigenStates]; each `states[0].sci_state` is a flat
 # PairSCIState whose amplitudes are shape (N,), not (N_a, N_b).
-# `matvec_impl="triton"` tiles the same-spin doubles (block mode) or the
-# singles and doubles tables (streamed); in block mode the singles, αβ doubles
-# and diagonal stay batched. `"auto"` keeps GDB on the batched pair path.
+# On NVIDIA CUDA, the default `matvec_impl="auto"` selects Triton for real GDB.
+# Block mode uses fused singles and doubles factor construction, with bounded
+# Triton move discovery and exact connectivity checks. αβ doubles and the
+# diagonal retain their existing arithmetic. The default block policy starts
+# at 1M pairs and keeps the group/byte gates and streamed fallback.
 ```
 
 <a id="feature-complex-integrals"></a>

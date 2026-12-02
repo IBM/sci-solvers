@@ -2609,7 +2609,6 @@ class TorchSCISolver:
                               pair-index maps plus uid lists); the build is
                               gated out when the estimate exceeds it.
                               ``None`` leaves it uncapped.
-
             seed_strategy:    which determinant to place at index 0 of the
                               basis — i.e., which determinant Davidson seeds
                               its initial vector ``W = [1, 0, ..., 0]`` on.
@@ -2734,9 +2733,10 @@ class TorchSCISolver:
                               recorded in benchmark metadata. The TPB Triton
                               kernels support real and complex dtypes (complex
                               operands are passed as interleaved real pairs); the
-                              GDB pair-block Triton kernel is real-only, so a
-                              complex dtype there still requires
-                              ``"batched"``.
+                              real FP32/FP64 GDB calculations also select Triton
+                              on NVIDIA CUDA. Complex GDB defaults to batched;
+                              an explicit Triton request uses its supported
+                              doubles kernels and portable singles arithmetic.
             mode:             Basis-space mode, ``"tpb"`` (default) or ``"gdb"``.
 
                               ``"tpb"`` — *tensor product basis*, the historical
@@ -3158,13 +3158,16 @@ class TorchSCISolver:
             raise ValueError(f"matvec_impl must be one of {valid_impls}, got {matvec_impl!r}")
         matvec_impl_requested = matvec_impl
         if self.mode == "gdb":
-            # The GDB Triton kernels cover the doubles channels only: an
-            # explicit ``"triton"`` routes the block mode's same-spin doubles
-            # slices and the streamed mode's doubles tables to their kernels,
-            # keeping the batched kernels for the singles; ``"auto"`` stays on
-            # the fully batched pair path.
-            if matvec_impl in ("auto", "batched"):
-                matvec_impl = "batched"
+            if matvec_impl == "auto":
+                from torch_sci_solver.torch_impl.distributed_solver import _worker_matvec_impl
+
+                matvec_impl = _worker_matvec_impl(
+                    matvec_impl,
+                    mode=self.mode,
+                    dev=self.device,
+                    backend="nccl" if self.device.type == "cuda" else "gloo",
+                    dtype=self.dtype,
+                )
         elif matvec_impl == "auto":
             # CPU defaults to the portable batched path. A CUDA device defaults
             # to the fast tiled Triton kernels; if Triton is unavailable we raise
@@ -4081,6 +4084,7 @@ class TorchSCISolver:
             dev=dev,
             backend=cfg["backend"],
             table_dtype=self.table_dtype,
+            dtype=self.dtype,
         )
         return cfg, matvec
 
@@ -5882,7 +5886,8 @@ class TorchSCISolver:
             # subspace exists to save.
             full_v = (
                 v.to(self.dtype)
-                if cast_input or (self.mode == "gdb" and self.matvec_impl == "triton") else v
+                if cast_input or (self.mode == "gdb" and self.matvec_impl == "triton")
+                else v
             )
             y = op(full_v)
             if e_shift:
@@ -6207,7 +6212,8 @@ class TorchSCISolver:
         if forest is None and is_connected(
             (pair_basis.alpha_of_pair, pair_basis.beta_of_pair),
             (pair_helpers.n_a, pair_helpers.n_b),
-            context=context, budget_bytes=pair_helpers.budget_bytes,
+            context=context,
+            budget_bytes=pair_helpers.budget_bytes,
         ):
             return None
         n = int(pair_basis.n_pairs)
@@ -6225,8 +6231,12 @@ class TorchSCISolver:
                 pair_helpers.bdoubles,
                 pair_helpers.ab_doubles,
             )
-            edges = ((table["k_bra"], table["k_ket"]) for stream in streams for table in stream(share))
-            forest = hb.merge_rank_forests(hb.edge_forest(n, edges, device=diagonal.device), context)
+            edges = (
+                (table["k_bra"], table["k_ket"]) for stream in streams for table in stream(share)
+            )
+            forest = hb.merge_rank_forests(
+                hb.edge_forest(n, edges, device=diagonal.device), context
+            )
         if not bool(forest.any()):
             return None  # one component: the caller's pairs form one block
         labels, n_blocks, trivial = hb.graph_block_labels(forest.to(diagonal.device), swap=swap)
@@ -6263,12 +6273,17 @@ class TorchSCISolver:
             from torch_sci_solver.torch_impl.connectivity_triton import string_components
 
             forest = string_components(
-                helpers.basis.dets, helpers.basis.n_spinorb, helpers.basis.n_particles,
-                budget_bytes=helpers.budget_bytes, context=context,
+                helpers.basis.dets,
+                helpers.basis.n_spinorb,
+                helpers.basis.n_particles,
+                budget_bytes=helpers.budget_bytes,
+                context=context,
             )
         if forest is None and is_connected(
-            (helpers.basis.dets,), (helpers.basis.n_particles,),
-            context=context, budget_bytes=helpers.budget_bytes,
+            (helpers.basis.dets,),
+            (helpers.basis.n_particles,),
+            context=context,
+            budget_bytes=helpers.budget_bytes,
         ):
             return None
 
@@ -10540,8 +10555,6 @@ class TorchSCISolver:
             from torch_sci_solver.torch_impl.mult_pair_blocks import _MoveCache
 
             _pair_move_cache = _MoveCache(int(self.gdb_kwargs["move_cache_bytes"]), evict=True)
-
-
 
         def matvec(v):
             """Matvec."""
