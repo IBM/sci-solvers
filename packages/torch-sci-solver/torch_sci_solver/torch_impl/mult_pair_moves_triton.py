@@ -33,7 +33,7 @@ try:
     from torch_sci_solver.torch_impl.mult_triton import _mask_below64, _popc64
 
     _HAVE_TRITON = True
-except ImportError:
+except Exception:  # noqa: BLE001 - a broken optional install must retain the portable path
     _HAVE_TRITON = False
 
 

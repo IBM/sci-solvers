@@ -1351,12 +1351,12 @@ def mult_triton(
     if device.type != "cuda":
         raise RuntimeError(
             f"matvec_impl='triton' requires a CUDA device; got device={device}. "
-            "Use matvec_impl='batched' on CPU."
+            "Use matvec_impl='torch' on CPU."
         )
     if not _HAVE_TRITON:
         raise RuntimeError(
             "matvec_impl='triton' requires Triton (pip install triton). "
-            "Use matvec_impl='batched' otherwise."
+            "Use matvec_impl='torch' otherwise."
         )
     # The kernels load the CSR payloads through typed int64 pointers; a
     # narrowed (int32) table would be read at the wrong stride.
@@ -1384,7 +1384,7 @@ def mult_triton(
             if value is not None and value.dtype != torch.int64:
                 raise NotImplementedError(
                     "matvec_impl='triton' requires int64 table payloads; build the "
-                    "helpers with table_dtype=torch.int64 or use matvec_impl='batched'"
+                    "helpers with table_dtype=torch.int64 or use matvec_impl='torch'"
                 )
 
     cache = {} if cache is None else cache

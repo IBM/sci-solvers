@@ -202,6 +202,8 @@ class PairHelpers:
         n_orb: Number of spatial orbitals.
         device: Device the streamed chunks are produced on.
         budget_bytes: Peak-memory target for one enumeration chunk.
+        use_triton: Permit optional Triton move discovery; the solver disables
+            it for the batched Torch backend.
         last_nnz: Rows yielded by the most recent full pass of each table
             kind, keyed by method name. Populated as a side effect of
             streaming (a pass must complete before its entry is final), so
@@ -236,6 +238,7 @@ class PairHelpers:
     blocks: "PairBlocks | None" = field(default=None, repr=False)
     structural: "StructuralPairBasis | None" = field(default=None, repr=False)
     last_nnz: dict[str, int] = field(default_factory=dict)
+    use_triton: bool = True
     _ab_cache: "_AbCache | None" = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -420,6 +423,7 @@ def generate_pair_helpers(
     budget_bytes: "int | None" = None,
     block_matvec: str = "off",
     block_table_bytes: "int | None" = None,
+    use_triton: bool = True,
 ) -> PairHelpers:
     """Build the excitation-table accessor for a pair basis.
 
@@ -450,6 +454,8 @@ def generate_pair_helpers(
             out when the estimate exceeds it; ``None`` leaves it uncapped. The
             solver passes its ``gdb_kwargs["block_table_bytes"]``. Ignored for
             a structural basis, whose footprint is inherent.
+        use_triton: Permit optional GPU move discovery. False keeps all move
+            enumeration on the portable Torch path.
 
     Returns:
         A :class:`PairHelpers` bound to this basis.
@@ -471,7 +477,7 @@ def generate_pair_helpers(
                 "block_matvec='off' would select the streamed tables, which need "
                 "the explicit per-pair arrays a structural basis does not store"
             )
-        return _generate_structural_helpers(pair_basis, n_orb, device, budget_bytes)
+        return _generate_structural_helpers(pair_basis, n_orb, device, budget_bytes, use_triton)
 
     unique_alphas = pair_basis.unique_alphas.to(device)
     unique_betas = pair_basis.unique_betas.to(device)
@@ -536,6 +542,7 @@ def generate_pair_helpers(
         m_alpha=m_alpha,
         budget_bytes=int(budget_bytes),
         string_cache_bytes=int(budget_bytes) // 4,
+        use_triton=use_triton,
         blocks=build_pair_blocks(pair_basis, mode=block_matvec, byte_cap=block_table_bytes),
     )
 
@@ -545,6 +552,7 @@ def _generate_structural_helpers(
     n_orb: int,
     device: torch.device,
     budget_bytes: int,
+    use_triton: bool = True,
 ) -> PairHelpers:
     """Build helpers for a structural basis, without any length-N array.
 
@@ -553,6 +561,7 @@ def _generate_structural_helpers(
         n_orb: number of spatial orbitals.
         device: device for the unique arrays and the matvec workspace.
         budget_bytes: peak workspace for one enumeration chunk.
+        use_triton: Permit optional GPU move discovery.
 
     Returns:
         Helpers whose ``structural`` field is set and whose per-pair fields
@@ -579,6 +588,7 @@ def _generate_structural_helpers(
         m_alpha=int(unique_alphas.shape[0]),
         budget_bytes=int(budget_bytes),
         string_cache_bytes=int(budget_bytes) // 4,
+        use_triton=use_triton,
         blocks=blocks,
         structural=pair_basis,
     )

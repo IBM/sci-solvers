@@ -32,7 +32,9 @@ SPDX-License-Identifier: Apache-2.0
 
 import itertools
 import math
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -971,8 +973,9 @@ def test_needed_staging_empty_slabs(complex_values: bool, monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("layout", ["tier", "sparse"])
+@pytest.mark.parametrize("use_triton", [False, True])
 def test_needed_plan_is_reproducible_from_replicated_geometry(
-    layout: str, monkeypatch: pytest.MonkeyPatch
+    layout: str, use_triton: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Any rank derives the same plan for a destination from published state.
 
@@ -983,7 +986,14 @@ def test_needed_plan_is_reproducible_from_replicated_geometry(
     """
     basis, norb, partition = _layout(layout)
     integrals = _real_integrals(norb)
-    helpers = _helpers(basis, norb)
+    helpers = replace(_helpers(basis, norb), use_triton=use_triton)
+    real_reachable_spans = dpt._reachable_spans
+
+    def checked_reachable_spans(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs["use_triton"] is use_triton
+        return real_reachable_spans(*args, **kwargs)
+
+    monkeypatch.setattr(dpt, "_reachable_spans", checked_reachable_spans)
     x = _random_vector(basis.n_pairs, 29, complex_values=False)
     hii, _ = _reference(basis, norb, integrals, helpers, x)
     monkeypatch.setattr(dpt, "StagedPairExchange", _FullVectorExchange)

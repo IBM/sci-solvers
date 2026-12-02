@@ -321,12 +321,12 @@ def test_matvec_impl_triton_accepts_complex_dtype():
     assert solver.matvec_impl == "triton"
 
 
-def test_matvec_impl_auto_falls_back_to_batched_for_complex_dtype():
-    """matvec_impl='auto' + complex dtype resolves to 'batched', not 'triton'."""
+def test_matvec_impl_auto_falls_back_to_torch_for_complex_dtype():
+    """matvec_impl='auto' + complex dtype resolves to the portable Torch backend."""
     from torch_sci_solver.torch_impl.qiskit_adapter import TorchSCISolver
 
     solver = TorchSCISolver(device="cpu", dtype=torch.complex128, matvec_impl="auto")
-    assert solver.matvec_impl == "batched"
+    assert solver.matvec_impl == "torch"
 
 
 def test_solver_rejects_complex_integrals_with_real_dtype():

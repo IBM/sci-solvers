@@ -287,6 +287,7 @@ def _reachable_spans(
     single_chunk: int,
     double_chunk: int,
     slabs: Sequence[tuple[int, int]],
+    use_triton: bool = True,
 ) -> tuple[Optional[tuple[int, int]], ...]:
     """Hull, per source slab, of the ket positions one spin reaches.
 
@@ -310,6 +311,7 @@ def _reachable_spans(
         double_chunk: Source strings per double-excitation enumeration chunk.
         slabs: ``(start, stop)`` position ranges of the source slabs, as
             returned by :func:`_slab_positions`.
+        use_triton: Permit optional GPU move discovery.
 
     Returns:
         One hull per slab (``None`` where the slab holds no reachable ket).
@@ -330,6 +332,7 @@ def _reachable_spans(
                 n_orb=n_orb,
                 n_particles=n_particles,
                 spin_offset=spin_offset,
+                use_triton=use_triton,
             )
             if moves is None:
                 continue
@@ -667,6 +670,7 @@ def _needed_stage_plan(
             single_chunk=ss_single_a,
             double_chunk=ss_double_a,
             slabs=geometry.beta_rows[frag.group],
+            use_triton=pair_helpers.use_triton,
         )
         # αβ: one α and one β single into every source group.
         ab_rows = tuple(
@@ -681,6 +685,7 @@ def _needed_stage_plan(
                 single_chunk=ab_single_a,
                 double_chunk=ab_single_a,
                 slabs=geometry.beta_rows[group_id],
+                use_triton=pair_helpers.use_triton,
             )
             for group_id, group in enumerate(beta_groups)
         )
@@ -696,6 +701,7 @@ def _needed_stage_plan(
                 single_chunk=ab_single_b,
                 double_chunk=ab_single_b,
                 slabs=geometry.beta_cols[group_id],
+                use_triton=pair_helpers.use_triton,
             )
             for group_id, group in enumerate(beta_groups)
         )
@@ -748,6 +754,7 @@ def _needed_stage_plan(
             single_chunk=ss_single_b,
             double_chunk=ss_double_b,
             slabs=geometry.alpha_cols[frag.group],
+            use_triton=pair_helpers.use_triton,
         )
         for stage in range(1, world_size):
             peer = (rank + stage) % world_size

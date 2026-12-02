@@ -44,14 +44,18 @@ Two matvec backends are provided:
   αβ doubles and diagonal stay batched. Real and complex dtypes are supported. Matches
   SBD's asymptotic scaling and runs several times faster in absolute wall time
   on a single GPU.
-- **`batched`** — a portable, fully vectorized backend that runs anywhere
+- **`torch`** — a portable, fully vectorized backend that runs anywhere
   PyTorch runs. Used as the CPU path and as the correctness reference.
+  Disables all custom Triton kernels, including move enumeration and connectivity.
 
 The backend is chosen automatically (`matvec_impl="auto"`): Triton on CUDA for
 TPB and spinless bases, and for real FP32/FP64 GDB on NVIDIA GPUs. CPU and complex
-GDB default to batched. When automatic selection requires Triton, an unavailable
-installation raises a clear error; pass `matvec_impl="batched"` to use the
-portable backend explicitly.
+GDB default to Torch. If Triton is unavailable, automatic GDB selection falls
+back to PyTorch matvecs and logs a warning that diagonalization may be substantially
+slower. TPB and spinless automatic CUDA selection still require a working Triton.
+`matvec_impl` also controls CUDA move enumeration and connectivity: they can use
+Triton only when the resolved backend is `"triton"`.
+`"batched"` is identical to `"torch"` but deprecated.
 
 ## Install
 

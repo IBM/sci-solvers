@@ -204,7 +204,7 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
         device: "str | torch.device" = "cpu",
         dtype: torch.dtype = torch.float64,
         chunk_size: int = 2_000_000,
-        matvec_impl: str = "batched",
+        matvec_impl: str = "torch",
         compute_rdm2: bool = False,
         mode: str = "tpb",
         hermiticity_atol: float = 1e-7,
@@ -231,12 +231,14 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
             dtype: Torch float dtype for the matvec kernel.
             chunk_size: Matvec batch size for the torch kernel.
             matvec_impl: ``torch_sci_solver`` matvec backend for the real-valued
-                path: ``"batched"`` (default, portable), ``"triton"`` (fused
+                path: ``"torch"`` (default, portable), ``"triton"`` (fused
                 kernel; CUDA + real dtype only, errors otherwise) or ``"auto"``
-                (``"triton"`` on CUDA when available, else ``"batched"``). The
-                complex path always uses ``"batched"`` and rejects an explicit
+                (``"triton"`` on CUDA when available, else ``"torch"``). The
+                complex path always uses ``"torch"`` and rejects an explicit
                 ``"triton"``. Block matvecs under Triton apply columns one at a
                 time (no ``vmap``).
+                ``"batched"`` is a deprecated alias for ``"torch"`` and logs a
+                warning; prefer ``"auto"`` for available Triton acceleration.
             compute_rdm2: When ``True`` build the spin-summed 2-RDM per root and
                 recompute the energy from the RDMs (``<dm1, h> + 1/2 <dm2, eri>``).
             mode: CI-basis contract for the batches. ``"tpb"`` (default) treats each

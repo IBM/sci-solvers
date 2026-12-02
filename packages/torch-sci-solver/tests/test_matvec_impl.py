@@ -8,21 +8,23 @@ SPDX-License-Identifier: Apache-2.0
 
 
 import pytest
+import torch
 from torch_sci_solver import make_torch_sci_solver
 from torch_sci_solver.torch_impl.matvec_dispatch import MATVEC_IMPLS
 from torch_sci_solver.torch_impl.validate_matvec import _h4_system, compare_matvec_impls
 
 
-def test_default_impl_is_batched():
-    # Default is "auto"; on CPU it must resolve to the portable batched path
+def test_default_impl_is_torch():
+    # Default is "auto"; on CPU it must resolve to the portable Torch path
     # (never hard-error for lack of CUDA/Triton).
-    """Test default impl is batched."""
-    assert make_torch_sci_solver(device="cpu").matvec_impl == "batched"
+    """The default resolves to the portable Torch backend on CPU."""
+    assert make_torch_sci_solver(device="cpu").matvec_impl == "torch"
 
 
-def test_auto_resolves_to_batched_on_cpu():
-    """Test auto resolves to batched on cpu."""
-    assert make_torch_sci_solver(device="cpu", matvec_impl="auto").matvec_impl == "batched"
+def test_auto_resolves_to_torch_on_cpu(caplog: pytest.LogCaptureFixture) -> None:
+    """Automatic Torch selection does not warn about the legacy alias."""
+    assert make_torch_sci_solver(device="cpu", matvec_impl="auto").matvec_impl == "torch"
+    assert not caplog.records
 
 
 def test_auto_resolves_to_triton_on_cuda(monkeypatch):
@@ -42,9 +44,35 @@ def test_auto_raises_on_cuda_without_triton(monkeypatch):
         make_torch_sci_solver(device="cuda", matvec_impl="auto")
 
 
-def test_explicit_batched_accepted():
-    """Test explicit batched accepted."""
-    assert make_torch_sci_solver(device="cpu", matvec_impl="batched").matvec_impl == "batched"
+def test_explicit_batched_accepted(caplog: pytest.LogCaptureFixture) -> None:
+    """The legacy name warns once and preserves the requested name in metadata."""
+    solver = make_torch_sci_solver(device="cpu", matvec_impl="batched")
+    assert solver.matvec_impl == "torch"
+    assert solver.config["requested"]["matvec_impl"] == "batched"
+    assert solver.config["resolved"]["matvec_impl_requested"] == "batched"
+    assert solver.config["resolved"]["matvec_impl"] == "torch"
+    assert len(caplog.records) == 1 and caplog.records[0].levelname == "WARNING"
+    assert "will be removed" in caplog.text
+    assert "matvec_impl='torch' for identical behavior" in caplog.text
+    assert "recommend matvec_impl='auto'" in caplog.text
+    assert "Triton when available" in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["tpb", "gdb"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+def test_explicit_torch_accepted_without_warning(
+    mode: str,
+    device: str,
+    dtype: torch.dtype,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The explicit Torch backend needs no CUDA allocation or Triton installation."""
+    solver = make_torch_sci_solver(mode=mode, device=device, dtype=dtype, matvec_impl="torch")
+    assert solver.matvec_impl == "torch"
+    assert solver.config["requested"]["matvec_impl"] == "torch"
+    assert "torch" in solver.capabilities()["matvec_impls"]
+    assert not caplog.records
 
 
 def test_invalid_impl_rejected():
@@ -55,19 +83,27 @@ def test_invalid_impl_rejected():
 
 def test_known_impls():
     """Test known impls."""
-    assert "batched" in MATVEC_IMPLS and "triton" in MATVEC_IMPLS
+    assert set(MATVEC_IMPLS) == {"torch", "triton", "batched"}
 
 
 def test_validation_gate_reference_is_self_consistent():
     """Test validation gate reference is self consistent."""
     adets, bdets, n_orb, I0, I1, I2 = _h4_system()  # noqa: N806
-    diffs = compare_matvec_impls(adets, bdets, n_orb, I0, I1, I2, impls=("batched",), device="cpu")
-    assert diffs == {"batched": 0.0}
+    diffs = compare_matvec_impls(
+        adets,
+        bdets,
+        n_orb,
+        I0,
+        I1,
+        I2,
+        impls=("torch", "batched"),
+        device="cpu",
+    )
+    assert diffs == {"torch": 0.0, "batched": 0.0}
 
 
 def test_triton_requires_cuda():
     """Test triton requires cuda."""
-    import torch
     from torch_sci_solver.torch_impl.mult_triton import mult_triton
 
     with pytest.raises(RuntimeError):

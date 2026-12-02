@@ -79,7 +79,11 @@ from torch_sci_solver.torch_impl.integrals import (
     setup_integrals_from_pyscf_h1_eri_vec,
     to_torch_integrals,
 )
-from torch_sci_solver.torch_impl.matvec_dispatch import MATVEC_IMPLS, build_matvec
+from torch_sci_solver.torch_impl.matvec_dispatch import (
+    MATVEC_IMPLS,
+    _normalize_matvec_impl,
+    build_matvec,
+)
 from torch_sci_solver.torch_impl.mult import make_diag_terms_torch
 from torch_sci_solver.torch_impl.probe import (
     TorchSCIState,
@@ -1807,7 +1811,7 @@ def _run_task_in_worker(
             # that the wrapper's indexing arithmetic is not worth it.
             compact_eri=_resolve_compact_eri(
                 getattr(solver, "compact_eri", "auto"),
-                matvec_impl=getattr(solver, "matvec_impl", "batched"),
+                matvec_impl=getattr(solver, "matvec_impl", "torch"),
                 mode=getattr(solver, "mode", "tpb"),
                 n_spinorb=int(I1.n_spinorb),
             ),
@@ -2721,22 +2725,27 @@ class TorchSCISolver:
               - Other pyscf-only kwargs (``nroots``, ``max_space``, …) are
                 silently ignored.
 
-            matvec_impl:      Davidson matvec backend. ``"auto"`` (default)
-                              uses ``"batched"`` on CPU and the tiled Triton
-                              kernels on a CUDA device. On CUDA without a working
-                              Triton it raises (rather than silently running the
-                              slower batched path); install Triton or pass
-                              ``matvec_impl="batched"`` explicitly to override.
-                              Pass ``"triton"`` to require the Triton kernels or
-                              ``"batched"`` to force the portable path. The
-                              resolved value is stored on ``self.matvec_impl`` and
-                              recorded in benchmark metadata. The TPB Triton
-                              kernels support real and complex dtypes (complex
-                              operands are passed as interleaved real pairs); the
-                              real FP32/FP64 GDB calculations also select Triton
-                              on NVIDIA CUDA. Complex GDB defaults to batched;
-                              an explicit Triton request uses its supported
-                              doubles kernels and portable singles arithmetic.
+            matvec_impl:      Matvec and preparation backend. ``"auto"`` (default)
+                              uses ``"torch"`` on CPU and supported Triton
+                              kernels on NVIDIA CUDA. Real FP32/FP64 GDB selects
+                              Triton when available, otherwise batched with a
+                              terminal warning about substantially slower solves.
+                              Complex GDB defaults to batched. TPB and spinless
+                              automatic CUDA selection require working Triton;
+                              their kernels support real and complex operands.
+                              ``"torch"`` is the vectorized Torch implementation
+                              and disables all custom Triton kernels, including
+                              CUDA move discovery and connectivity. ``"triton"``
+                              explicitly selects supported CUDA kernels, retaining
+                              existing portable fallbacks for unsupported channels
+                              and layouts. Complex GDB uses its supported doubles
+                              kernels and portable singles arithmetic. The resolved
+                              value is stored on ``self.matvec_impl`` and recorded
+                              in benchmark metadata.
+                              ``"batched"`` is a deprecated alias for ``"torch"``
+                              and logs a future-removal warning. Use ``"torch"``
+                              for identical behavior; prefer ``"auto"`` for
+                              available Triton acceleration.
             mode:             Basis-space mode, ``"tpb"`` (default) or ``"gdb"``.
 
                               ``"tpb"`` — *tensor product basis*, the historical
@@ -3157,6 +3166,7 @@ class TorchSCISolver:
         if matvec_impl not in valid_impls:
             raise ValueError(f"matvec_impl must be one of {valid_impls}, got {matvec_impl!r}")
         matvec_impl_requested = matvec_impl
+        matvec_impl = _normalize_matvec_impl(matvec_impl)
         if self.mode == "gdb":
             if matvec_impl == "auto":
                 from torch_sci_solver.torch_impl.distributed_solver import _worker_matvec_impl
@@ -3187,12 +3197,12 @@ class TorchSCISolver:
                         "device, but Triton is not available (failed to import "
                         "triton). Install a working Triton (e.g. `pip install "
                         "triton`) to use the fast kernels, or pass "
-                        "matvec_impl='batched' explicitly to use the portable "
+                        "matvec_impl='torch' explicitly to use the portable "
                         "backend and avoid this error."
                     )
                 matvec_impl = "triton"
             else:
-                matvec_impl = "batched"
+                matvec_impl = "torch"
         self.matvec_impl = matvec_impl
         # The caller's request before resolution: an explicit "triton" that a
         # path cannot honour is an error, while an "auto" that resolved to
@@ -3202,7 +3212,7 @@ class TorchSCISolver:
         if self._table_dtype_torch == torch.int32 and self.matvec_impl == "triton":
             raise ValueError(
                 "table_dtype='int32' narrows the TPB excitation tables, but the Triton "
-                "kernels read int64 payloads. Pass matvec_impl='batched' or "
+                "kernels read int64 payloads. Pass matvec_impl='torch' or "
                 "table_dtype='int64'."
             )
         if self._table_dtype_torch == torch.int32 and self.mode == "gdb":
@@ -3273,7 +3283,7 @@ class TorchSCISolver:
             if matvec_impl_requested == "triton":
                 raise ValueError(
                     "matvec_impl='triton' needs a CUDA device; device='mps' runs the "
-                    "batched kernels. Pass matvec_impl='auto' or 'batched'."
+                    "batched kernels. Pass matvec_impl='auto' or 'torch'."
                 )
             self.davidson_tolerance = _clamp_davidson_tolerance_for_device(
                 self.davidson_tolerance, self.device
@@ -4923,6 +4933,7 @@ class TorchSCISolver:
                     ),
                     block_matvec=self.gdb_kwargs["block_matvec"],
                     block_table_bytes=self.gdb_kwargs["block_table_bytes"],
+                    use_triton=self.matvec_impl == "triton",
                 )
                 plan = self._preflight_tile_plan(
                     cfg=cfg,
@@ -5021,6 +5032,7 @@ class TorchSCISolver:
                 ),
                 block_matvec=self.gdb_kwargs["block_matvec"],
                 block_table_bytes=self.gdb_kwargs["block_table_bytes"],
+                use_triton=self.matvec_impl == "triton",
             )
             plan = self._preflight_tile_plan(
                 cfg=cfg,
@@ -5656,7 +5668,7 @@ class TorchSCISolver:
                 dtype=wide,
                 compact_eri=_resolve_compact_eri(
                     self.compact_eri,
-                    matvec_impl="batched",
+                    matvec_impl="torch",
                     mode=self.mode,
                     n_spinorb=int(I1.n_spinorb),
                 ),
@@ -6123,19 +6135,24 @@ class TorchSCISolver:
         """
         from torch_sci_solver.torch_impl import hamiltonian_blocks as hb
 
+        use_triton = self.matvec_impl == "triton"
         symmetric = adets_t.shape == bdets_t.shape and bool(torch.equal(adets_t, bdets_t))
 
         def forest(strings: torch.Tensor) -> torch.Tensor:
             """String forest, with its distance rows shared over the ranks."""
             values = strings.cpu().numpy()
             if context is None or context.world_size <= 1:
-                return hb.string_forest(values, norb)
+                return hb.string_forest(values, norb, use_triton=use_triton)
             m = int(values.shape[0])
             rows = (
                 m * context.rank // context.world_size,
                 m * (context.rank + 1) // context.world_size,
             )
-            return hb.merge_rank_forests(hb.string_forest(values, norb, rows=rows), context).cpu()
+            return hb.merge_rank_forests(
+                hb.string_forest(values, norb, rows=rows, use_triton=use_triton),
+                context,
+                use_triton=use_triton,
+            ).cpu()
 
         forest_a = forest(adets_t)
         forest_b = forest_a if symmetric else forest(bdets_t)
@@ -6179,11 +6196,20 @@ class TorchSCISolver:
         from torch_sci_solver.torch_impl import hamiltonian_blocks as hb
         from torch_sci_solver.torch_impl.pairs import StructuralPairBasis
 
+        use_triton = self.matvec_impl == "triton"
         if isinstance(pair_basis, StructuralPairBasis):
             alphas, betas = pair_basis.unique_alphas, pair_basis.unique_betas
             symmetric = alphas.shape == betas.shape and bool(torch.equal(alphas, betas))
-            forest_a = hb.string_forest(alphas.cpu().numpy(), norb)
-            forest_b = forest_a if symmetric else hb.string_forest(betas.cpu().numpy(), norb)
+            forest_a = hb.string_forest(alphas.cpu().numpy(), norb, use_triton=use_triton)
+            forest_b = (
+                forest_a
+                if symmetric
+                else hb.string_forest(
+                    betas.cpu().numpy(),
+                    norb,
+                    use_triton=use_triton,
+                )
+            )
             if not bool(forest_a.any()) and not bool(forest_b.any()):
                 return None
             owned = (
@@ -6205,7 +6231,7 @@ class TorchSCISolver:
         from torch_sci_solver.torch_impl.connectivity import is_connected
 
         forest = None
-        if pair_basis.device.type == "cuda":
+        if use_triton and pair_basis.device.type == "cuda":
             from torch_sci_solver.torch_impl.connectivity_triton import pair_components
 
             forest = pair_components(pair_helpers, context=context)
@@ -6214,6 +6240,7 @@ class TorchSCISolver:
             (pair_helpers.n_a, pair_helpers.n_b),
             context=context,
             budget_bytes=pair_helpers.budget_bytes,
+            use_triton=use_triton,
         ):
             return None
         n = int(pair_basis.n_pairs)
@@ -6235,11 +6262,17 @@ class TorchSCISolver:
                 (table["k_bra"], table["k_ket"]) for stream in streams for table in stream(share)
             )
             forest = hb.merge_rank_forests(
-                hb.edge_forest(n, edges, device=diagonal.device), context
+                hb.edge_forest(n, edges, device=diagonal.device, use_triton=use_triton),
+                context,
+                use_triton=use_triton,
             )
         if not bool(forest.any()):
             return None  # one component: the caller's pairs form one block
-        labels, n_blocks, trivial = hb.graph_block_labels(forest.to(diagonal.device), swap=swap)
+        labels, n_blocks, trivial = hb.graph_block_labels(
+            forest.to(diagonal.device),
+            swap=swap,
+            use_triton=use_triton,
+        )
         if positions is not None:
             placed = torch.full((n_positions,), n_blocks, dtype=torch.int64, device=labels.device)
             placed[positions.to(labels.device)] = labels
@@ -6268,8 +6301,9 @@ class TorchSCISolver:
         from torch_sci_solver.torch_impl import hamiltonian_blocks as hb
         from torch_sci_solver.torch_impl.connectivity import is_connected
 
+        use_triton = self.matvec_impl == "triton"
         forest = None
-        if helpers.basis.dets.is_cuda:
+        if use_triton and helpers.basis.dets.is_cuda:
             from torch_sci_solver.torch_impl.connectivity_triton import string_components
 
             forest = string_components(
@@ -6284,6 +6318,7 @@ class TorchSCISolver:
             (helpers.basis.n_particles,),
             context=context,
             budget_bytes=helpers.budget_bytes,
+            use_triton=use_triton,
         ):
             return None
 
@@ -6293,10 +6328,19 @@ class TorchSCISolver:
                 for stream in (helpers.singles, helpers.doubles)
                 for table in stream()
             )
-            forest = hb.edge_forest(n_dets, edges, device=diagonal.device)
+            forest = hb.edge_forest(
+                n_dets,
+                edges,
+                device=diagonal.device,
+                use_triton=use_triton,
+            )
         if not bool(forest.any()):
             return None  # one component: one block
-        labels, n_blocks, trivial = hb.graph_block_labels(forest, index=index)
+        labels, n_blocks, trivial = hb.graph_block_labels(
+            forest,
+            index=index,
+            use_triton=use_triton,
+        )
         return hb.diagonal_blocks(diagonal, labels, n_blocks, trivial, index=index, context=context)
 
     def _run_davidson(
@@ -9932,6 +9976,7 @@ class TorchSCISolver:
             ),
             block_matvec=self.gdb_kwargs["block_matvec"],
             block_table_bytes=self.gdb_kwargs["block_table_bytes"],
+            use_triton=self.matvec_impl == "triton",
         )
         # Owner-computes GDB: the flat pair list is partitioned
         # contiguously and each rank streams only its owned bra rows. Full RDMs
@@ -10083,6 +10128,7 @@ class TorchSCISolver:
                 ),
                 block_matvec="on",
                 block_table_bytes=self.gdb_kwargs["block_table_bytes"],
+                use_triton=self.matvec_impl == "triton",
             )
             if rebuilt.blocks is None:
                 if pair_helpers.blocks is None:
@@ -10950,6 +10996,7 @@ class TorchSCISolver:
                 ),
                 block_matvec=self.gdb_kwargs["block_matvec"],
                 block_table_bytes=self.gdb_kwargs["block_table_bytes"],
+                use_triton=False,
             )
             hii64 = make_diag_terms_pair_torch(
                 basis64, norb, integrals64, chunk_size=self.chunk_size

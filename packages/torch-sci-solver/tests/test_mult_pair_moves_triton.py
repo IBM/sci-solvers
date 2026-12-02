@@ -8,8 +8,12 @@ __copyright__ = """
 SPDX-License-Identifier: Apache-2.0
 """
 
+import builtins
 import itertools
 import os
+import runpy
+from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -31,6 +35,26 @@ def test_discovery_layout_counts_and_bounds(order: int) -> None:
 def test_optional_discovery_preserves_cpu_import() -> None:
     """A CPU tensor never dispatches to the optional GPU enumerators."""
     assert not moves.moves_available(torch.tensor([3, 5]), 4)
+
+
+@pytest.mark.parametrize(
+    "module", ["mult_pair_moves_triton", "connectivity_triton", "connectivity"]
+)
+def test_optional_kernels_handle_broken_triton_import(
+    module: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Broken optional imports leave discovery and connectivity on their portable paths."""
+    original_import = builtins.__import__
+
+    def broken_triton_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "triton":
+            raise OSError("Broken Triton installation")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", broken_triton_import)
+    namespace = runpy.run_path(str(Path(moves.__file__).with_name(f"{module}.py")))
+    assert not namespace["_HAVE_TRITON"]
 
 
 def _device() -> torch.device:

@@ -1297,13 +1297,13 @@ def test_pair_mode_matvec_impl_auto_resolves_to_batched_cpu():
     same-spin doubles slices only.
     """
     solver = TorchSCISolver(device="cpu", mode="gdb", matvec_impl="auto")
-    assert solver.matvec_impl == "batched"
+    assert solver.matvec_impl == "torch"
 
 
-def test_pair_mode_matvec_impl_batched_stays_batched():
-    """Explicit ``matvec_impl='batched'`` is a no-op passthrough in pair mode."""
+def test_pair_mode_matvec_impl_batched_resolves_to_torch():
+    """The legacy alias selects the same portable Torch backend in pair mode."""
     solver = TorchSCISolver(device="cpu", mode="gdb", matvec_impl="batched")
-    assert solver.matvec_impl == "batched"
+    assert solver.matvec_impl == "torch"
 
 
 def test_pair_mode_matvec_impl_triton_requires_a_triton_device():
@@ -1347,7 +1347,7 @@ def test_product_mode_matvec_impl_auto_still_resolves_normally():
     still resolve to ``'batched'`` after the pair-mode branching change.
     """
     solver = TorchSCISolver(device="cpu", mode="tpb", matvec_impl="auto")
-    assert solver.matvec_impl == "batched"
+    assert solver.matvec_impl == "torch"
 
 
 # ----------------------------------------------------------------------
@@ -1390,6 +1390,7 @@ def test_diag_torch_gdb_auto_resolves_to_batched(monkeypatch):
     real = sbdiag.mult_pair_torch
 
     def spy(*args, **kwargs):
+        assert args[3].use_triton is False
         seen.append(kwargs["triton_matvec"])
         return real(*args, **kwargs)
 
@@ -1411,6 +1412,7 @@ def test_diag_torch_gdb_forwards_triton_matvec(monkeypatch):
     real = sbdiag.mult_pair_torch
 
     def spy(*args, **kwargs):
+        assert args[3].use_triton == kwargs["triton_matvec"]
         seen.append(kwargs["triton_matvec"])
         return real(*args, **kwargs)
 
@@ -1425,7 +1427,12 @@ def test_diag_torch_gdb_forwards_triton_matvec(monkeypatch):
     assert e_triton == pytest.approx(e_batched, abs=1e-10)
 
 
-def test_diag_torch_gdb_forwards_block_matvec(monkeypatch):
+@pytest.mark.parametrize("matvec_impl", ["torch", "batched"])
+def test_diag_torch_gdb_forwards_block_matvec(
+    matvec_impl: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """``block_matvec`` reaches ``generate_pair_helpers`` in the pair driver."""
     from torch_sci_solver.torch_impl import sbdiag
 
@@ -1438,8 +1445,20 @@ def test_diag_torch_gdb_forwards_block_matvec(monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(sbdiag, "generate_pair_helpers", spy)
-    sbdiag.diag_torch(alphas, betas, norb, I0, I1, I2, mode="gdb", block_matvec="on")
+    sbdiag.diag_torch(
+        alphas,
+        betas,
+        norb,
+        I0,
+        I1,
+        I2,
+        mode="gdb",
+        block_matvec="on",
+        matvec_impl=matvec_impl,
+    )
     assert seen["block_matvec"] == "on"
+    assert seen["use_triton"] is False
+    assert len(caplog.records) == int(matvec_impl == "batched")
 
 
 def test_diag_torch_tpb_auto_never_reaches_build_matvec(monkeypatch):
@@ -1456,7 +1475,7 @@ def test_diag_torch_tpb_auto_never_reaches_build_matvec(monkeypatch):
 
     monkeypatch.setattr(sbdiag, "build_matvec", spy)
     sbdiag.diag_torch(sa, sb, norb, I0, I1, I2, matvec_impl="auto")
-    assert seen["impl"] == "batched"  # CPU resolution
+    assert seen["impl"] == "torch"  # CPU resolution
 
 
 def test_diag_torch_rejects_unknown_matvec_impl():

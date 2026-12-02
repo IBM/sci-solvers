@@ -270,7 +270,8 @@ instead of the replicated fallback.
   doubles and αβ doubles; the diagonal stays batched) whenever the solver's
   resolved `matvec_impl` is `"triton"` — which
   `"auto"` selects on CUDA when Triton imports. An explicit
-  `matvec_impl="batched"` stays batched; gloo/CPU ranks are always batched.
+  `matvec_impl="torch"` stays on Torch; gloo/CPU ranks always use Torch.
+  `"batched"` is identical to `"torch"` but deprecated.
   A launcher-initialized rank re-resolves `"auto"` against the device it
   actually runs on before the solve, so a solver constructed on the host CPU
   still selects Triton on its NCCL ranks; an explicit `matvec_impl="triton"`

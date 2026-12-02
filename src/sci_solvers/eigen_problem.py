@@ -70,34 +70,36 @@ def _is_complex_dtype(dtype) -> bool:
 def resolve_matvec_impl(matvec_impl: str, device, dtype) -> str:
     """Validate ``matvec_impl`` and resolve ``"auto"`` to a concrete backend.
 
-    ``"batched"`` is the portable Torch kernel; ``"triton"`` is the fused
+    ``"torch"`` is the portable Torch kernel; ``"triton"`` is the fused
     output-stationary kernel (real dtype, CUDA, Triton installed). ``"auto"``
     picks ``"triton"`` on CUDA when Triton is importable and a real dtype is
-    used, else ``"batched"`` -- mirroring ``TorchSCISolver``'s resolution, except
+    used, else ``"torch"`` -- mirroring ``TorchSCISolver``'s resolution, except
     that a CUDA device without Triton falls back silently instead of raising.
     An explicit ``"triton"`` that cannot be honoured is a hard error rather than
     a silent downgrade, so a mis-set benchmark config fails loudly.
+    ``"batched"`` is a deprecated alias for ``"torch"`` and logs a warning.
     """
-    from torch_sci_solver.torch_impl.matvec_dispatch import MATVEC_IMPLS
+    from torch_sci_solver.torch_impl.matvec_dispatch import MATVEC_IMPLS, _normalize_matvec_impl
 
     if matvec_impl not in ("auto",) + tuple(MATVEC_IMPLS):
         raise ValueError(
             f"matvec_impl must be one of {('auto',) + tuple(MATVEC_IMPLS)}, got {matvec_impl!r}"
         )
+    matvec_impl = _normalize_matvec_impl(matvec_impl)
     dev = torch.device(device) if isinstance(device, str) else device
     if matvec_impl == "auto":
         if dtype.is_complex or dev.type != "cuda":
-            return "batched"
+            return "torch"
         try:
             from torch_sci_solver.torch_impl.mult_triton import _HAVE_TRITON
         except Exception:
             _HAVE_TRITON = False
-        return "triton" if _HAVE_TRITON else "batched"
+        return "triton" if _HAVE_TRITON else "torch"
     if matvec_impl == "triton":
         if dtype.is_complex:
             raise NotImplementedError(
                 f"matvec_impl='triton' does not support complex dtype ({dtype}); "
-                "the Triton kernel is real-only. Use 'auto' or 'batched'."
+                "the Triton kernel is real-only. Use 'auto' or 'torch'."
             )
         if dev.type != "cuda":
             raise ValueError(f"matvec_impl='triton' requires a CUDA device; got device={dev}.")
@@ -129,7 +131,7 @@ class EigenProblem:
         device: "str | torch.device" = "cpu",
         dtype: torch.dtype = torch.float64,
         chunk_size: int = 2_000_000,
-        matvec_impl: str = "batched",
+        matvec_impl: str = "torch",
     ):
         """Build a projected-Hamiltonian problem for one subspace.
 
@@ -143,11 +145,12 @@ class EigenProblem:
             device: Torch device for the matvec kernel (``"cpu"`` or ``"cuda"``).
             dtype: Torch float dtype (float64 recommended for stability).
             chunk_size: Matvec batch size for the torch kernel.
-            matvec_impl: ``torch_sci_solver`` matvec backend — ``"batched"``
+            matvec_impl: ``torch_sci_solver`` matvec backend — ``"torch"``
                 (default, portable Torch kernel), ``"triton"`` (fused Triton
                 kernel; real dtype, CUDA only) or ``"auto"`` (``"triton"`` on
-                CUDA when available, else ``"batched"``). Validated and resolved
-                here by :func:`resolve_matvec_impl`.
+                CUDA when available, else ``"torch"``). ``"batched"`` is a
+                deprecated alias for ``"torch"`` and logs a warning. Validated
+                and resolved here by :func:`resolve_matvec_impl`.
         """
         self.strs_a = np.ascontiguousarray(strs_a, dtype=np.int64)
         self.strs_b = np.ascontiguousarray(strs_b, dtype=np.int64)

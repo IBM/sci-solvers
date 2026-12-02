@@ -659,10 +659,19 @@ def test_primme_a_norm_forwarding(small_problem, monkeypatch, kwargs, expected):
 # matvec_impl plumbing (batched / triton / auto)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("name", ["arpack", "lobpcg", "primme"])
-def test_matvec_impl_defaults_to_batched_and_auto_resolves_on_cpu(name):
-    """Default stays ``batched``; ``auto`` on CPU resolves to ``batched``."""
-    assert _solver(name, symmetrize_spin=True).matvec_impl == "batched"
-    assert _solver(name, symmetrize_spin=True, matvec_impl="auto").matvec_impl == "batched"
+def test_matvec_impl_defaults_to_torch_and_auto_resolves_on_cpu(name):
+    """Default stays ``torch``; ``auto`` on CPU resolves to ``torch``."""
+    assert _solver(name, symmetrize_spin=True).matvec_impl == "torch"
+    assert _solver(name, symmetrize_spin=True, matvec_impl="auto").matvec_impl == "torch"
+
+
+@pytest.mark.parametrize("name", ["arpack", "lobpcg", "primme"])
+def test_matvec_impl_batched_alias_warns(name: str, caplog: pytest.LogCaptureFixture) -> None:
+    """General-algebra solvers accept the same alias and log its deprecation once."""
+    solver = _solver(name, symmetrize_spin=True, matvec_impl="batched")
+    assert solver.matvec_impl == "torch"
+    assert len(caplog.records) == 1 and caplog.records[0].levelname == "WARNING"
+    assert "will be removed" in caplog.text
 
 
 @pytest.mark.parametrize("name", ["arpack", "lobpcg", "primme"])
@@ -703,7 +712,7 @@ def test_matvec_impl_forwarded_to_eigen_problem(small_problem, monkeypatch):
     monkeypatch.setattr(base, "EigenProblem", spy)
     solver = create_solver("arpack", symmetrize_spin=True, matvec_impl="batched")
     solver.sci_solver_callable_eigen_states([(sa, sb)], hcore, eri, norb, nelec)
-    assert seen["matvec_impl"] == "batched"
+    assert seen["matvec_impl"] == "torch"
 
 
 @pytest.mark.parametrize("name", ["arpack", "lobpcg", "primme"])

@@ -40,7 +40,7 @@ try:
     from torch_sci_solver.torch_impl.mult_triton import _mask_below64, _popc64
 
     _HAVE_TRITON = True
-except ImportError:
+except Exception:  # noqa: BLE001 - a broken optional install must retain the portable path
     _HAVE_TRITON = False
 
 
@@ -343,6 +343,7 @@ def is_connected(
     context: Any = None,
     budget_bytes: int = _BUDGET_BYTES,
     stats: dict | None = None,
+    use_triton: bool = True,
 ) -> bool:
     """Prove the fixed-particle-number excitation graph is one component.
 
@@ -357,6 +358,8 @@ def is_connected(
     that the existing component analysis must run. The masks, bounded frontier
     and index are transient. CUDA runs only with optional NVIDIA Triton; low
     memory and other GPU backends bypass the optimization collectively.
+    With ``use_triton=False``, CUDA defers to full Torch component analysis;
+    the CPU certificate remains available.
     """
     if len(strings) not in (1, 2) or len(strings) != len(n_particles):
         raise ValueError("Supply one spinless sector or two paired spin sectors")
@@ -375,7 +378,7 @@ def is_connected(
             stats["proved"] = True
         return True
     interpreter = os.environ.get("TRITON_INTERPRET") == "1"
-    gpu = _HAVE_TRITON and ((a.is_cuda and torch.version.hip is None) or interpreter)
+    gpu = use_triton and _HAVE_TRITON and ((a.is_cuda and torch.version.hip is None) or interpreter)
     budget = min(int(budget_bytes), _BUDGET_BYTES)
     state_bytes = 4 * n + 8 * ((n + _BLOCK - 1) // _BLOCK)
     if not gpu:
