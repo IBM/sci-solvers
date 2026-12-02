@@ -45,9 +45,12 @@ def _device() -> torch.device:
 
 def _fixture(norb: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Include signed high limbs, cross-limb moves and deliberately permuted uid lists."""
-    orbitals = list(range(8)) if norb == 8 else (
-        [0, 1, 2, 60, 61, 62, 63] if norb == 64 else
-        [0, 1, 62, 63, 64, 65, 126, 127, 128, 129]
+    orbitals = (
+        list(range(8))
+        if norb == 8
+        else (
+            [0, 1, 2, 60, 61, 62, 63] if norb == 64 else [0, 1, 62, 63, 64, 65, 126, 127, 128, 129]
+        )
     )
     values = [sum(1 << i for i in occ) for occ in itertools.combinations(orbitals, 3)]
     limbs = (norb + 63) // 64
@@ -65,8 +68,13 @@ def _fixture(norb: int, device: torch.device) -> tuple[torch.Tensor, torch.Tenso
 
 
 def _compare(
-    unique: torch.Tensor, source: torch.Tensor, target: torch.Tensor, norb: int,
-    order: int, spin: int, monkeypatch: pytest.MonkeyPatch,
+    unique: torch.Tensor,
+    source: torch.Tensor,
+    target: torch.Tensor,
+    norb: int,
+    order: int,
+    spin: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Use the unchanged PyTorch GPU path as an exact ordering/label oracle."""
     if os.environ.get("TRITON_INTERPRET") == "1" and moves._BLOCK == 256:
@@ -76,7 +84,13 @@ def _compare(
     reference = blocks._single_moves if order == 1 else blocks._double_moves
     expected = reference(source, target, unique, n_orb=norb, n_particles=3, spin_offset=spin)
     got = moves.enumerate_moves(
-        source, target, unique, n_orb=norb, n_particles=3, spin_offset=spin, order=order,
+        source,
+        target,
+        unique,
+        n_orb=norb,
+        n_particles=3,
+        spin_offset=spin,
+        order=order,
     )
     assert (got is None) == (expected is None)
     if got is not None:
@@ -92,7 +106,11 @@ def _compare(
 @pytest.mark.parametrize("spin", [0, 1])
 @pytest.mark.parametrize("pairwise", [False, True])
 def test_discovery_matches_portable_moves(
-    norb: int, order: int, spin: int, pairwise: bool, monkeypatch: pytest.MonkeyPatch,
+    norb: int,
+    order: int,
+    spin: int,
+    pairwise: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both strategies preserve all moves and their exact portable order across limb boundaries."""
     device = _device()
@@ -110,21 +128,44 @@ def test_discovery_matches_portable_moves(
 @pytest.mark.gpu
 @pytest.mark.parametrize("order", [1, 2])
 def test_discovery_handles_empty_and_duplicate_targets(
-    order: int, monkeypatch: pytest.MonkeyPatch,
+    order: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Empty/full sectors return no moves; duplicate target values use the first sorted match."""
     device = _device()
     unique, source, target = _fixture(8, device)
     target = torch.cat((target, target[:4]))
     _compare(unique, source, target, 8, order, 0, monkeypatch)
-    for src, dst, particles in ((source[:0], target, 3), (source, target[:0], 3),
-                                (source, target, 0), (source, target, 8)):
-        assert moves.enumerate_moves(
-            src, dst, unique, n_orb=8, n_particles=particles, spin_offset=0, order=order,
-        ) is None
-    assert moves.enumerate_moves(
-        source[:1], source[:1], unique, n_orb=8, n_particles=3, spin_offset=0, order=order,
-    ) is None
+    for src, dst, particles in (
+        (source[:0], target, 3),
+        (source, target[:0], 3),
+        (source, target, 0),
+        (source, target, 8),
+    ):
+        assert (
+            moves.enumerate_moves(
+                src,
+                dst,
+                unique,
+                n_orb=8,
+                n_particles=particles,
+                spin_offset=0,
+                order=order,
+            )
+            is None
+        )
+    assert (
+        moves.enumerate_moves(
+            source[:1],
+            source[:1],
+            unique,
+            n_orb=8,
+            n_particles=3,
+            spin_offset=0,
+            order=order,
+        )
+        is None
+    )
 
 
 @pytest.mark.gpu
@@ -140,7 +181,8 @@ def test_discovery_batches_preserve_order(order: int, monkeypatch: pytest.Monkey
 @pytest.mark.gpu
 @pytest.mark.parametrize("order", [1, 2])
 def test_discovery_splits_one_source_count_workspace(
-    order: int, monkeypatch: pytest.MonkeyPatch,
+    order: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A source with many candidate tiles still fits the cap and retains global move order."""
     device = _device()
@@ -167,6 +209,7 @@ def test_discovery_uses_native_popcount(monkeypatch: pytest.MonkeyPatch) -> None
                 compiled = kernel[grid](*args, **kwargs)
                 assembly.append(compiled.asm["ptx"])
                 return compiled
+
             return launch
 
     monkeypatch.setattr(moves, "_move_tile_kernel", Capture())

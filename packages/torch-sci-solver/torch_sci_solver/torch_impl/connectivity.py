@@ -57,8 +57,19 @@ def _mix(limb: int) -> int:
 if _HAVE_TRITON:
 
     @triton.jit
-    def _distance(A, B, left, right, valid, NA: tl.constexpr, NB: tl.constexpr,
-                  AS0: tl.constexpr, AS1: tl.constexpr, BS0: tl.constexpr, BS1: tl.constexpr):
+    def _distance(
+        A,
+        B,
+        left,
+        right,
+        valid,
+        NA: tl.constexpr,
+        NB: tl.constexpr,
+        AS0: tl.constexpr,
+        AS1: tl.constexpr,
+        BS0: tl.constexpr,
+        BS1: tl.constexpr,
+    ):
         distance = tl.full(left.shape, 0, tl.int32)
         for limb in tl.static_range(NA):
             x = tl.load(A + left * AS0 + limb * AS1, valid, other=0)
@@ -71,9 +82,19 @@ if _HAVE_TRITON:
         return distance
 
     @triton.jit
-    def _projection(A, B, rows, valid, MASK: tl.constexpr,
-                    NA: tl.constexpr, NB: tl.constexpr, AS0: tl.constexpr,
-                    AS1: tl.constexpr, BS0: tl.constexpr, BS1: tl.constexpr):
+    def _projection(
+        A,
+        B,
+        rows,
+        valid,
+        MASK: tl.constexpr,
+        NA: tl.constexpr,
+        NB: tl.constexpr,
+        AS0: tl.constexpr,
+        AS1: tl.constexpr,
+        BS0: tl.constexpr,
+        BS1: tl.constexpr,
+    ):
         key = tl.full(rows.shape, 0, tl.uint64)
         for limb in tl.static_range(NA):
             word = tl.load(A + rows * AS0 + limb * AS1, valid, other=0).to(tl.uint64)
@@ -86,10 +107,21 @@ if _HAVE_TRITON:
         return key.to(tl.int64)
 
     @triton.jit
-    def _reference_kernel(A, B, Match, N, PA: tl.constexpr, PB: tl.constexpr,
-                          NA: tl.constexpr, NB: tl.constexpr, AS0: tl.constexpr,
-                          AS1: tl.constexpr, BS0: tl.constexpr, BS1: tl.constexpr,
-                          BLOCK: tl.constexpr):
+    def _reference_kernel(
+        A,
+        B,
+        Match,
+        N,
+        PA: tl.constexpr,
+        PB: tl.constexpr,
+        NA: tl.constexpr,
+        NB: tl.constexpr,
+        AS0: tl.constexpr,
+        AS1: tl.constexpr,
+        BS0: tl.constexpr,
+        BS1: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         equal = row < N
         for limb in tl.static_range(NA):
@@ -103,12 +135,33 @@ if _HAVE_TRITON:
         tl.store(Match + row, equal, row < N)
 
     @triton.jit
-    def _probe_kernel(A, B, Reached, Frontier, Keys, Orders, New, Counts,
-                      START, STOP, F, LIMIT,
-                      NA: tl.constexpr, NB: tl.constexpr, AS0: tl.constexpr,
-                      AS1: tl.constexpr, BS0: tl.constexpr, BS1: tl.constexpr,
-                      INDEXED: tl.constexpr, M0: tl.constexpr, M1: tl.constexpr,
-                      M2: tl.constexpr, M3: tl.constexpr, M4: tl.constexpr, BLOCK: tl.constexpr):
+    def _probe_kernel(
+        A,
+        B,
+        Reached,
+        Frontier,
+        Keys,
+        Orders,
+        New,
+        Counts,
+        START,
+        STOP,
+        F,
+        LIMIT,
+        NA: tl.constexpr,
+        NB: tl.constexpr,
+        AS0: tl.constexpr,
+        AS1: tl.constexpr,
+        BS0: tl.constexpr,
+        BS1: tl.constexpr,
+        INDEXED: tl.constexpr,
+        M0: tl.constexpr,
+        M1: tl.constexpr,
+        M2: tl.constexpr,
+        M3: tl.constexpr,
+        M4: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         """Find one witnessed edge per row without emitting excitation metadata."""
         block = tl.program_id(0).to(tl.int64)
         row = START + block * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
@@ -158,8 +211,7 @@ if _HAVE_TRITON:
                 else:
                     index = pos
                 neighbor = tl.load(Frontier + index, searching, other=0)
-                distance = _distance(A, B, row, neighbor, searching,
-                                     NA, NB, AS0, AS1, BS0, BS1)
+                distance = _distance(A, B, row, neighbor, searching, NA, NB, AS0, AS1, BS0, BS1)
                 hit |= searching & (distance <= 4)
                 checked += searching.to(tl.int32)
                 pos += 1
@@ -180,8 +232,12 @@ def _cpu_projection(sectors: tuple[np.ndarray, ...], rows: np.ndarray, group: in
 
 
 def _cpu_probe(
-    sectors: tuple[np.ndarray, ...], reached: np.ndarray, frontier: np.ndarray,
-    start: int, stop: int, limit: int,
+    sectors: tuple[np.ndarray, ...],
+    reached: np.ndarray,
+    frontier: np.ndarray,
+    start: int,
+    stop: int,
+    limit: int,
 ) -> tuple[np.ndarray, int]:
     """Use bounded row arrays and early exits, never a row-by-frontier matrix."""
     indexed = (stop - start) * frontier.size >= _INDEX_MIN_PAIRS
@@ -223,7 +279,11 @@ def _cpu_probe(
                 for sector in sectors:
                     for limb in range(sector.shape[1]):
                         xor = sector[rows[active], limb] ^ sector[neighbors, limb]
-                        count = np.bitwise_count(xor) if hasattr(np, "bitwise_count") else _popcount_u64(xor)
+                        count = (
+                            np.bitwise_count(xor)
+                            if hasattr(np, "bitwise_count")
+                            else _popcount_u64(xor)
+                        )
                         distance += count.astype(np.int32)
                 hit[active] |= distance <= 4
                 checked[active] += 1
@@ -255,7 +315,9 @@ def _collective(tensor: Tensor, context: Any, operation: str) -> Tensor:
     if context is not None and context.world_size > 1:
         import torch.distributed as dist
 
-        op = {"min": dist.ReduceOp.MIN, "max": dist.ReduceOp.MAX, "sum": dist.ReduceOp.SUM}[operation]
+        op = {"min": dist.ReduceOp.MIN, "max": dist.ReduceOp.MAX, "sum": dist.ReduceOp.SUM}[
+            operation
+        ]
         dist.all_reduce(tensor, op=op, group=context.group)
     return tensor
 
@@ -265,8 +327,8 @@ def _frontier(mask: Tensor, cap: int) -> Tensor:
     parts = []
     count = 0
     for start in range(0, mask.numel(), _ROWS):
-        indices = torch.nonzero(mask[start:start + _ROWS], as_tuple=True)[0]
-        indices = indices[:cap - count] + start
+        indices = torch.nonzero(mask[start : start + _ROWS], as_tuple=True)[0]
+        indices = indices[: cap - count] + start
         parts.append(indices)
         count += indices.numel()
         if count == cap:
@@ -275,8 +337,12 @@ def _frontier(mask: Tensor, cap: int) -> Tensor:
 
 
 def is_connected(
-    strings: tuple[Tensor, ...], n_particles: tuple[int, ...], *,
-    context: Any = None, budget_bytes: int = _BUDGET_BYTES, stats: dict | None = None,
+    strings: tuple[Tensor, ...],
+    n_particles: tuple[int, ...],
+    *,
+    context: Any = None,
+    budget_bytes: int = _BUDGET_BYTES,
+    stats: dict | None = None,
 ) -> bool:
     """Prove the fixed-particle-number excitation graph is one component.
 
@@ -297,7 +363,10 @@ def is_connected(
     sectors = tuple(s[:, None] if s.ndim == 1 else s for s in strings)
     a = sectors[0]
     n = a.shape[0]
-    if any(s.ndim != 2 or s.shape[0] != n or s.dtype != torch.int64 or s.device != a.device for s in sectors):
+    if any(
+        s.ndim != 2 or s.shape[0] != n or s.dtype != torch.int64 or s.device != a.device
+        for s in sectors
+    ):
         raise ValueError("Sectors must be row-aligned int64 strings on one device")
     if stats is not None:
         stats.update(proved=False, rounds=0, comparisons=0, hf_present=False)
@@ -323,12 +392,25 @@ def is_connected(
         return False
     cap = max(1, index_bytes // 160)
     b = sectors[1] if len(sectors) == 2 else a
-    shape = (a.shape[1], b.shape[1] if len(sectors) == 2 else 0,
-             a.stride(0), a.stride(1), b.stride(0), b.stride(1))
+    shape = (
+        a.shape[1],
+        b.shape[1] if len(sectors) == 2 else 0,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+    )
     reached = torch.zeros(n, dtype=torch.bool, device=a.device)
     if gpu:
         _reference_kernel[(triton.cdiv(n, _BLOCK),)](
-            a, b, reached, n, n_particles[0], n_particles[-1], *shape, _BLOCK,
+            a,
+            b,
+            reached,
+            n,
+            n_particles[0],
+            n_particles[-1],
+            *shape,
+            _BLOCK,
         )
         hf_present = bool(reached.any())
         seed = int(reached.view(torch.uint8).argmax()) if hf_present else 0
@@ -340,7 +422,7 @@ def is_connected(
             for sector, particles in zip(arrays, n_particles):
                 for limb in range(sector.shape[1]):
                     bits = min(64, max(0, particles - 64 * limb))
-                    match &= sector[start:start + _ROWS, limb] == np.uint64((1 << bits) - 1)
+                    match &= sector[start : start + _ROWS, limb] == np.uint64((1 << bits) - 1)
             if match.any():
                 seed, hf_present = start + int(match.argmax()), True
                 break
@@ -360,16 +442,34 @@ def is_connected(
             indexed = unreached * frontier.numel() >= _INDEX_MIN_PAIRS
             keys, orders = _gpu_index(sectors, frontier) if indexed else (frontier, frontier)
             new = torch.zeros(n, dtype=torch.uint8, device=a.device)
-            counts = torch.zeros(triton.cdiv(stop - start, _BLOCK), dtype=torch.int64, device=a.device)
+            counts = torch.zeros(
+                triton.cdiv(stop - start, _BLOCK), dtype=torch.int64, device=a.device
+            )
             if stop > start:
                 _probe_kernel[(counts.numel(),)](
-                    a, b, reached, frontier, keys, orders, new, counts,
-                    start, stop, frontier.numel(), limit, *shape, indexed, *_MASKS, _BLOCK,
+                    a,
+                    b,
+                    reached,
+                    frontier,
+                    keys,
+                    orders,
+                    new,
+                    counts,
+                    start,
+                    stop,
+                    frontier.numel(),
+                    limit,
+                    *shape,
+                    indexed,
+                    *_MASKS,
+                    _BLOCK,
                 )
             work = counts.sum()
             del keys, orders, counts
         else:
-            found, comparisons = _cpu_probe(arrays, reached.numpy(), frontier.numpy(), start, stop, limit)
+            found, comparisons = _cpu_probe(
+                arrays, reached.numpy(), frontier.numpy(), start, stop, limit
+            )
             new = torch.from_numpy(found)
             work = torch.tensor(comparisons, dtype=torch.int64)
         _collective(new, context, "max")
@@ -377,8 +477,13 @@ def is_connected(
         remaining -= work
         reached |= new.bool()
         if stats is not None:
-            stats.update(rounds=round_index + 1, comparisons=_MAX_COMPARISONS - remaining,
-                         hf_present=hf_present, seed=seed, backend="triton" if gpu else "numpy")
+            stats.update(
+                rounds=round_index + 1,
+                comparisons=_MAX_COMPARISONS - remaining,
+                hf_present=hf_present,
+                seed=seed,
+                backend="triton" if gpu else "numpy",
+            )
         if bool(reached.all()):
             if stats is not None:
                 stats["proved"] = True

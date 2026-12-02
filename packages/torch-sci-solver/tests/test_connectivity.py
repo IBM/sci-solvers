@@ -20,10 +20,14 @@ from torch_sci_solver.torch_impl import connectivity as conn
 
 def _pack(values: list[int], limbs: int, device: str = "cpu") -> torch.Tensor:
     """Pack arbitrary-width integers without losing signed limb high bits."""
-    return torch.tensor([
-        [conn._signed((value >> (64 * limb)) & ((1 << 64) - 1)) for limb in range(limbs)]
-        for value in values
-    ], dtype=torch.int64, device=device)
+    return torch.tensor(
+        [
+            [conn._signed((value >> (64 * limb)) & ((1 << 64) - 1)) for limb in range(limbs)]
+            for value in values
+        ],
+        dtype=torch.int64,
+        device=device,
+    )
 
 
 def _oracle(sectors: tuple[list[int], ...]) -> bool:
@@ -54,7 +58,10 @@ def _device() -> str:
 @pytest.mark.parametrize("n_sectors", [1, 2])
 @pytest.mark.parametrize("wide", [False, True])
 def test_certificates_match_scalar_graphs(
-    indexed: bool, n_sectors: int, wide: bool, monkeypatch: pytest.MonkeyPatch,
+    indexed: bool,
+    n_sectors: int,
+    wide: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both search strategies match whole-row connectivity, including disconnected pools."""
     monkeypatch.setattr(conn, "_INDEX_MIN_PAIRS", 0 if indexed else 1 << 60)
@@ -70,7 +77,9 @@ def test_certificates_match_scalar_graphs(
 @pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize("colliding", [False, True])
 def test_chain_reaches_beyond_direct_hf_neighbors(
-    indexed: bool, colliding: bool, monkeypatch: pytest.MonkeyPatch,
+    indexed: bool,
+    colliding: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A witnessed chain reaches distant rows, preserving the HF seed under permutation."""
     monkeypatch.setattr(conn, "_INDEX_MIN_PAIRS", 0 if indexed else 1 << 60)
@@ -107,7 +116,9 @@ def test_spin_marginals_are_not_a_pair_certificate() -> None:
 
 
 @pytest.mark.parametrize("limit", ["memory", "work", "rounds", "frontier"])
-def test_incomplete_search_is_only_inconclusive(limit: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_incomplete_search_is_only_inconclusive(
+    limit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Resource caps cannot promote an incomplete traversal to a connected result."""
     rows = _pack([15, 60, 240, 960], 1)
     kwargs: dict = {}
@@ -146,7 +157,10 @@ def test_hf_reference_crosses_full_limbs(n_particles: int) -> None:
 @pytest.mark.parametrize("n_sectors", [1, 2])
 @pytest.mark.parametrize("limbs", [1, 3])
 def test_triton_probes_match_scalar_graphs(
-    indexed: bool, n_sectors: int, limbs: int, monkeypatch: pytest.MonkeyPatch,
+    indexed: bool,
+    n_sectors: int,
+    limbs: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Native discovery covers pair and spinless graphs across signed limb boundaries."""
     device = _device()
@@ -194,8 +208,9 @@ def _distributed_worker(rank: int, path: str) -> None:
         rows = _pack([960, 60, 15, 240], 1)
         assert conn.is_connected((rows,), (4,), context=context)
         assert not conn.is_connected((_pack([15, 240], 1),), (4,), context=context)
-        assert not conn.is_connected((rows,), (4,), context=context,
-                                     budget_bytes=1 if rank == 0 else 1 << 20)
+        assert not conn.is_connected(
+            (rows,), (4,), context=context, budget_bytes=1 if rank == 0 else 1 << 20
+        )
     finally:
         dist.destroy_process_group()
 
@@ -209,7 +224,9 @@ def test_distributed_frontier_and_memory_votes(tmp_path) -> None:
 @pytest.mark.parametrize("spinless", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
 def test_solver_results_and_convergence_are_unchanged(
-    spinless: bool, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch,
+    spinless: bool,
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Connected full solves retain energies, states, vectors and matvec counts exactly."""
     from torch_sci_solver import make_torch_sci_solver
@@ -219,11 +236,25 @@ def test_solver_results_and_convergence_are_unchanged(
     h1 = rng.standard_normal((norb, norb))
     h1 = 0.5 * (h1 + h1.T)
     eri = rng.standard_normal((norb,) * 4)
-    eri = sum(eri.transpose(p) for p in (
-        (0, 1, 2, 3), (1, 0, 2, 3), (0, 1, 3, 2), (1, 0, 3, 2),
-        (2, 3, 0, 1), (3, 2, 0, 1), (2, 3, 1, 0), (3, 2, 1, 0),
-    )) / 8
-    values = np.array([sum(1 << bit for bit in occ) for occ in itertools.combinations(range(norb), 2)])
+    eri = (
+        sum(
+            eri.transpose(p)
+            for p in (
+                (0, 1, 2, 3),
+                (1, 0, 2, 3),
+                (0, 1, 3, 2),
+                (1, 0, 3, 2),
+                (2, 3, 0, 1),
+                (3, 2, 0, 1),
+                (2, 3, 1, 0),
+                (3, 2, 1, 0),
+            )
+        )
+        / 8
+    )
+    values = np.array([
+        sum(1 << bit for bit in occ) for occ in itertools.combinations(range(norb), 2)
+    ])
     basis = values if spinless else (np.repeat(values, values.size), np.tile(values, values.size))
     energies, records, states, vectors, convergence = [], [], [], [], []
     original = conn.is_connected
@@ -235,11 +266,18 @@ def test_solver_results_and_convergence_are_unchanged(
         return result
 
     for enabled in (True, False):
-        monkeypatch.setattr(conn, "is_connected", observe if enabled else lambda *_args, **_kw: False)
+        monkeypatch.setattr(
+            conn, "is_connected", observe if enabled else lambda *_args, **_kw: False
+        )
         solver = make_torch_sci_solver(
-            device="cpu", dtype=dtype, davidson_dtype=dtype,
-            mode="tpb" if spinless else "gdb", apply_ab_projection=False,
-            davidson_block_size=8, max_davidson_iters=100, davidson_tolerance=1e-4,
+            device="cpu",
+            dtype=dtype,
+            davidson_dtype=dtype,
+            mode="tpb" if spinless else "gdb",
+            apply_ab_projection=False,
+            davidson_block_size=8,
+            max_davidson_iters=100,
+            davidson_tolerance=1e-4,
         )
         finish = solver._solve_other_blocks
 

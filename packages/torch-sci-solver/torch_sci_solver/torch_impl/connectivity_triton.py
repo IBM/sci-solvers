@@ -51,10 +51,14 @@ except ImportError:
 def available(strings: Tensor, n_orb: int = 1) -> bool:
     """Keep the portable path for unsupported devices, layouts and orbital widths."""
     return (
-        _HAVE_TRITON and strings.dtype == torch.int64 and strings.is_contiguous()
+        _HAVE_TRITON
+        and strings.dtype == torch.int64
+        and strings.is_contiguous()
         and 0 < n_orb <= 1024
-        and ((strings.is_cuda and torch.version.hip is None)
-             or os.environ.get("TRITON_INTERPRET") == "1")
+        and (
+            (strings.is_cuda and torch.version.hip is None)
+            or os.environ.get("TRITON_INTERPRET") == "1"
+        )
     )
 
 
@@ -138,8 +142,15 @@ if _HAVE_TRITON:
         tl.atomic_or(Children + root, 1, (row < N) & (root != row) & (current == 0), sem="relaxed")
 
     @triton.jit
-    def _root_flags_kernel(Parent, Swap, Mapping, N, SWAPPED: tl.constexpr,
-                           SWAP_STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+    def _root_flags_kernel(
+        Parent,
+        Swap,
+        Mapping,
+        N,
+        SWAPPED: tl.constexpr,
+        SWAP_STRIDE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         root = tl.load(Parent + row, row < N, other=0)
         if SWAPPED:
@@ -157,8 +168,16 @@ if _HAVE_TRITON:
         tl.store(Mapping + row, 2 * prefix + isolated.to(tl.int64), row < N)
 
     @triton.jit
-    def _labels_kernel(Parent, Swap, Mapping, Labels, N, SWAPPED: tl.constexpr,
-                       SWAP_STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+    def _labels_kernel(
+        Parent,
+        Swap,
+        Mapping,
+        Labels,
+        N,
+        SWAPPED: tl.constexpr,
+        SWAP_STRIDE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         root = tl.load(Parent + row, row < N, other=0)
         if SWAPPED:
@@ -175,12 +194,25 @@ if _HAVE_TRITON:
         label, isolated = encoded // 2, encoded & 1
         tl.store(Labels + row, label, row < N)
         current = tl.load(Trivial + label, row < N, other=0, volatile=True)
-        tl.atomic_min(Trivial + label, 0, (row < N) & (isolated == 0) & (current != 0), sem="relaxed")
+        tl.atomic_min(
+            Trivial + label, 0, (row < N) & (isolated == 0) & (current != 0), sem="relaxed"
+        )
 
     @triton.jit
-    def _lookup_move(U, Positions, row, source_uid, candidate, active, N,
-                     NP: tl.constexpr, NORB: tl.constexpr, LIMBS: tl.constexpr,
-                     ORDER: tl.constexpr, PAIRWISE: tl.constexpr):
+    def _lookup_move(
+        U,
+        Positions,
+        row,
+        source_uid,
+        candidate,
+        active,
+        N,
+        NP: tl.constexpr,
+        NORB: tl.constexpr,
+        LIMBS: tl.constexpr,
+        ORDER: tl.constexpr,
+        PAIRWISE: tl.constexpr,
+    ):
         if PAIRWISE:
             removed = tl.full(candidate.shape, 0, tl.int32)
             added = tl.full(candidate.shape, 0, tl.int32)
@@ -227,9 +259,24 @@ if _HAVE_TRITON:
             return lo, found
 
     @triton.jit
-    def _discover_kernel(U, Sources, Positions, Left, Right, Count, N, WORK, TILES, FIRST,
-                         NP: tl.constexpr, NORB: tl.constexpr, LIMBS: tl.constexpr,
-                         ORDER: tl.constexpr, PAIRWISE: tl.constexpr, BLOCK: tl.constexpr):
+    def _discover_kernel(
+        U,
+        Sources,
+        Positions,
+        Left,
+        Right,
+        Count,
+        N,
+        WORK,
+        TILES,
+        FIRST,
+        NP: tl.constexpr,
+        NORB: tl.constexpr,
+        LIMBS: tl.constexpr,
+        ORDER: tl.constexpr,
+        PAIRWISE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         tile = FIRST + tl.program_id(0).to(tl.int64)
         row = tile // TILES
         candidate = tile % TILES * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
@@ -237,8 +284,9 @@ if _HAVE_TRITON:
         active = candidate < WORK
         if PAIRWISE:
             active &= candidate > uid
-        target, found = _lookup_move(U, Positions, row, uid, candidate, active, N,
-                                     NP, NORB, LIMBS, ORDER, PAIRWISE)
+        target, found = _lookup_move(
+            U, Positions, row, uid, candidate, active, N, NP, NORB, LIMBS, ORDER, PAIRWISE
+        )
         found &= target > uid
         base = tl.atomic_add(Count, tl.sum(found.to(tl.int64), 0), sem="relaxed")
         out = base + tl.cumsum(found.to(tl.int64)) - 1
@@ -282,8 +330,20 @@ if _HAVE_TRITON:
         return lo
 
     @triton.jit
-    def _expand_same_kernel(Parent, U, V, Prefix, Offsets, PairIds, Spectators,
-                            MOVES, FIRST, STOP, STRIDE, BLOCK: tl.constexpr):
+    def _expand_same_kernel(
+        Parent,
+        U,
+        V,
+        Prefix,
+        Offsets,
+        PairIds,
+        Spectators,
+        MOVES,
+        FIRST,
+        STOP,
+        STRIDE,
+        BLOCK: tl.constexpr,
+    ):
         flat = FIRST + tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         active = flat < STOP
         move = _upper_bound(Prefix, flat, MOVES)
@@ -316,15 +376,29 @@ if _HAVE_TRITON:
         _join(Parent, bra, ket, found)
 
     @triton.jit
-    def _neighbors_kernel(U, Sources, Positions, Targets, Counts, N, WORK, TILES,
-                          CAPACITY, NP: tl.constexpr, NORB: tl.constexpr, LIMBS: tl.constexpr,
-                          PAIRWISE: tl.constexpr, BLOCK: tl.constexpr):
+    def _neighbors_kernel(
+        U,
+        Sources,
+        Positions,
+        Targets,
+        Counts,
+        N,
+        WORK,
+        TILES,
+        CAPACITY,
+        NP: tl.constexpr,
+        NORB: tl.constexpr,
+        LIMBS: tl.constexpr,
+        PAIRWISE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         tile = tl.program_id(0).to(tl.int64)
         row = tile // TILES
         candidate = tile % TILES * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         uid = tl.load(Sources + row)
-        target, found = _lookup_move(U, Positions, row, uid, candidate, candidate < WORK,
-                                     N, NP, NORB, LIMBS, 1, PAIRWISE)
+        target, found = _lookup_move(
+            U, Positions, row, uid, candidate, candidate < WORK, N, NP, NORB, LIMBS, 1, PAIRWISE
+        )
         base = tl.atomic_add(Counts + row, tl.sum(found.to(tl.int64), 0), sem="relaxed")
         slot = base + tl.cumsum(found.to(tl.int64)) - 1
         tl.store(Targets + row * CAPACITY + slot, target, found)
@@ -337,9 +411,24 @@ if _HAVE_TRITON:
         tl.store(Prefix + row, a * b, row < N)
 
     @triton.jit
-    def _cross_kernel(Parent, A, B, BCount, Prefix, PairKeys,
-                      ROWS, FIRST_PAIR, PAIR_STRIDE, A_CAP, B_CAP, M_B, N,
-                      FIRST, STOP, BLOCK: tl.constexpr):
+    def _cross_kernel(
+        Parent,
+        A,
+        B,
+        BCount,
+        Prefix,
+        PairKeys,
+        ROWS,
+        FIRST_PAIR,
+        PAIR_STRIDE,
+        A_CAP,
+        B_CAP,
+        M_B,
+        N,
+        FIRST,
+        STOP,
+        BLOCK: tl.constexpr,
+    ):
         flat = FIRST + tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         active = flat < STOP
         row = _upper_bound(Prefix, flat, ROWS)
@@ -367,7 +456,11 @@ if _HAVE_TRITON:
 
 def _fill(output: Tensor, start: int = 0, stride: int = 1) -> None:
     _fill_kernel[(triton.cdiv(output.numel(), _BLOCK),)](
-        output, output.numel(), start, stride, _BLOCK,
+        output,
+        output.numel(),
+        start,
+        stride,
+        _BLOCK,
     )
 
 
@@ -375,7 +468,9 @@ def compress(parent: Tensor) -> int:
     """Compress in place and count roots with only one scalar returned to the host."""
     if not parent.numel():
         return 0
-    counts = torch.empty(triton.cdiv(parent.numel(), _BLOCK), dtype=torch.int64, device=parent.device)
+    counts = torch.empty(
+        triton.cdiv(parent.numel(), _BLOCK), dtype=torch.int64, device=parent.device
+    )
     _compress_kernel[(counts.numel(),)](parent, counts, parent.numel(), _BLOCK)
     return int(counts.sum())
 
@@ -401,7 +496,9 @@ def merge_forests(parent: Tensor, context: Any) -> Tensor:
     reduce_min(labels)
     compress(labels)
     work = torch.empty_like(parent)
-    counts = torch.empty(triton.cdiv(parent.numel(), _BLOCK), dtype=torch.int64, device=parent.device)
+    counts = torch.empty(
+        triton.cdiv(parent.numel(), _BLOCK), dtype=torch.int64, device=parent.device
+    )
     while True:
         _fill(work, parent.numel(), 0)
         _component_min_kernel[(counts.numel(),)](parent, labels, work, parent.numel(), _BLOCK)
@@ -427,7 +524,10 @@ def _scan(values: Tensor) -> int:
 
 
 def graph_block_labels(
-    forest: Tensor, *, swap: Tensor | None = None, index: Tensor | None = None,
+    forest: Tensor,
+    *,
+    swap: Tensor | None = None,
+    index: Tensor | None = None,
 ) -> tuple[Tensor, int, Tensor]:
     """Build the same ordered component labels and singleton flags without sorting.
 
@@ -470,7 +570,9 @@ def _ready(strings: Tensor, n_orb: int, n: int, budget: int, context: Any) -> bo
     ready = available(strings, n_orb) and budget >= 32 << 10
     if strings.is_cuda and ready:
         free, _ = torch.cuda.mem_get_info(strings.device)
-        reusable = torch.cuda.memory_reserved(strings.device) - torch.cuda.memory_allocated(strings.device)
+        reusable = torch.cuda.memory_reserved(strings.device) - torch.cuda.memory_allocated(
+            strings.device
+        )
         ranks = 1 if context is None else context.world_size
         required = (3 if ranks > 1 else 1) * n * 8 + min(budget, _WORKSPACE_BYTES) + (128 << 20)
         ready = free + reusable >= required
@@ -494,8 +596,14 @@ def _workspace(budget: int, device: torch.device, context: Any) -> int:
 
 
 def _spin_channel(
-    parent: Tensor, unique: Tensor, n_orb: int, n_particles: int, order: int,
-    workspace: int, context: Any, partners: tuple[Tensor, Tensor, Tensor, int] | None = None,
+    parent: Tensor,
+    unique: Tensor,
+    n_orb: int,
+    n_particles: int,
+    order: int,
+    workspace: int,
+    context: Any,
+    partners: tuple[Tensor, Tensor, Tensor, int] | None = None,
 ) -> bool:
     """Discover one excitation channel and immediately merge its expanded endpoints."""
     n = unique.shape[0]
@@ -520,48 +628,94 @@ def _spin_channel(
             _fill(sources, first_source, size)
             positions = torch.empty((rows, n_orb), dtype=torch.int32, device=unique.device)
             if not pairwise:
-                _positions_kernel[(rows,)](unique, sources, positions, 0, n_particles, n_orb,
-                                          limbs, triton.next_power_of_2(n_orb))
-            endpoints = torch.empty((2, min(capacity, rows * tiles * _BLOCK)),
-                                    dtype=torch.int64, device=unique.device)
+                _positions_kernel[(rows,)](
+                    unique,
+                    sources,
+                    positions,
+                    0,
+                    n_particles,
+                    n_orb,
+                    limbs,
+                    triton.next_power_of_2(n_orb),
+                )
+            endpoints = torch.empty(
+                (2, min(capacity, rows * tiles * _BLOCK)), dtype=torch.int64, device=unique.device
+            )
             count = torch.empty((), dtype=torch.int64, device=unique.device)
             for first_tile in range(0, rows * tiles, max_tiles):
                 n_tiles = min(max_tiles, rows * tiles - first_tile)
                 _fill(count.reshape(1), 0, 0)
                 _discover_kernel[(n_tiles,)](
-                    unique, sources, positions, endpoints[0], endpoints[1], count,
-                    n, work, tiles, first_tile, n_particles, n_orb, limbs, order, pairwise, _BLOCK,
+                    unique,
+                    sources,
+                    positions,
+                    endpoints[0],
+                    endpoints[1],
+                    count,
+                    n,
+                    work,
+                    tiles,
+                    first_tile,
+                    n_particles,
+                    n_orb,
+                    limbs,
+                    order,
+                    pairwise,
+                    _BLOCK,
                 )
                 moves = int(count)
                 if not moves:
                     continue
                 if partners is None:
                     _union_kernel[(triton.cdiv(moves, _BLOCK),)](
-                        parent, endpoints[0], endpoints[1], moves, _BLOCK,
+                        parent,
+                        endpoints[0],
+                        endpoints[1],
+                        moves,
+                        _BLOCK,
                     )
                 else:
                     offsets, pair_ids, spectators, stride = partners
                     prefix = torch.empty(moves, dtype=torch.int64, device=unique.device)
                     _lengths_kernel[(triton.cdiv(moves, _BLOCK),)](
-                        endpoints[0], endpoints[1], offsets, prefix, moves, _BLOCK,
+                        endpoints[0],
+                        endpoints[1],
+                        offsets,
+                        prefix,
+                        moves,
+                        _BLOCK,
                     )
                     total = _scan(prefix)
                     for first in range(0, total, capacity):
                         stop = min(first + capacity, total)
                         _expand_same_kernel[(triton.cdiv(stop - first, _BLOCK),)](
-                            parent, endpoints[0], endpoints[1], prefix, offsets, pair_ids,
-                            spectators, moves, first, stop, stride, _BLOCK,
+                            parent,
+                            endpoints[0],
+                            endpoints[1],
+                            prefix,
+                            offsets,
+                            pair_ids,
+                            spectators,
+                            moves,
+                            first,
+                            stop,
+                            stride,
+                            _BLOCK,
                         )
                     del prefix
             del positions, sources, endpoints, count
-        checkpoint = step * rows_per // _CHECKPOINT_ROWS != (step + 1) * rows_per // _CHECKPOINT_ROWS
+        checkpoint = (
+            step * rows_per // _CHECKPOINT_ROWS != (step + 1) * rows_per // _CHECKPOINT_ROWS
+        )
         if checkpoint or step + 1 == rounds:
             if _checkpoint(parent, context):
                 return True
     return False
 
 
-def _neighbors(unique: Tensor, sources: Tensor, n_orb: int, particles: int) -> tuple[Tensor, Tensor]:
+def _neighbors(
+    unique: Tensor, sources: Tensor, n_orb: int, particles: int
+) -> tuple[Tensor, Tensor]:
     n = unique.shape[0]
     n_per = particles * (n_orb - particles)
     _, pairwise, _ = _layout(n_orb, particles, 1, n)
@@ -570,16 +724,29 @@ def _neighbors(unique: Tensor, sources: Tensor, n_orb: int, particles: int) -> t
     limbs = 1 if unique.ndim == 1 else unique.shape[1]
     positions = torch.empty((rows, n_orb), dtype=torch.int32, device=unique.device)
     if not pairwise:
-        _positions_kernel[(rows,)](unique, sources, positions, 0, particles, n_orb,
-                                  limbs, triton.next_power_of_2(n_orb))
+        _positions_kernel[(rows,)](
+            unique, sources, positions, 0, particles, n_orb, limbs, triton.next_power_of_2(n_orb)
+        )
     capacity = min(n, n_per)
     targets = torch.empty((rows, capacity), dtype=torch.int64, device=unique.device)
     counts = torch.empty(rows, dtype=torch.int64, device=unique.device)
     _fill(counts, 0, 0)
     tiles = triton.cdiv(work, _BLOCK)
     _neighbors_kernel[(rows * tiles,)](
-        unique, sources, positions, targets, counts, n, work, tiles, capacity,
-        particles, n_orb, limbs, pairwise, _BLOCK,
+        unique,
+        sources,
+        positions,
+        targets,
+        counts,
+        n,
+        work,
+        tiles,
+        capacity,
+        particles,
+        n_orb,
+        limbs,
+        pairwise,
+        _BLOCK,
     )
     return targets, counts
 
@@ -608,23 +775,43 @@ def _cross_channel(parent: Tensor, helpers: Any, workspace: int, context: Any) -
             a, a_count = _neighbors(helpers.unique_alphas, a_sources, helpers.n_orb, helpers.n_a)
             b, b_count = _neighbors(helpers.unique_betas, b_sources, helpers.n_orb, helpers.n_b)
             prefix = torch.empty(rows, dtype=torch.int64, device=parent.device)
-            _cross_counts_kernel[(triton.cdiv(rows, _BLOCK),)](a_count, b_count, prefix, rows, _BLOCK)
+            _cross_counts_kernel[(triton.cdiv(rows, _BLOCK),)](
+                a_count, b_count, prefix, rows, _BLOCK
+            )
             total = _scan(prefix)
             for start in range(0, total, capacity):
                 end = min(start + capacity, total)
                 _cross_kernel[(triton.cdiv(end - start, _BLOCK),)](
-                    parent, a, b, b_count, prefix, helpers.pair_keys,
-                    rows, first, size, cap_a, cap_b, helpers.m_beta, n, start, end, _BLOCK,
+                    parent,
+                    a,
+                    b,
+                    b_count,
+                    prefix,
+                    helpers.pair_keys,
+                    rows,
+                    first,
+                    size,
+                    cap_a,
+                    cap_b,
+                    helpers.m_beta,
+                    n,
+                    start,
+                    end,
+                    _BLOCK,
                 )
             del a_sources, b_sources, a, b, a_count, b_count, prefix
-        checkpoint = step * rows_per // _CHECKPOINT_ROWS != (step + 1) * rows_per // _CHECKPOINT_ROWS
+        checkpoint = (
+            step * rows_per // _CHECKPOINT_ROWS != (step + 1) * rows_per // _CHECKPOINT_ROWS
+        )
         if checkpoint or step + 1 == rounds:
             if _checkpoint(parent, context):
                 return True
     return False
 
 
-def pair_components(helpers: Any, *, context: Any = None, stats: dict | None = None) -> Tensor | None:
+def pair_components(
+    helpers: Any, *, context: Any = None, stats: dict | None = None
+) -> Tensor | None:
     """Return the exact selected-pair forest, or defer collectively to the portable path.
 
     The per-rank forest has the same int64 representation as the portable
@@ -642,8 +829,9 @@ def pair_components(helpers: Any, *, context: Any = None, stats: dict | None = N
     workspace = _workspace(helpers.budget_bytes, helpers.device, context)
     n_per_a = helpers.n_a * (helpers.n_orb - helpers.n_a)
     n_per_b = helpers.n_b * (helpers.n_orb - helpers.n_b)
-    cross_row_bytes = 8 * (min(helpers.m_alpha, n_per_a) + min(helpers.m_beta, n_per_b)
-                           + helpers.n_orb + 16)
+    cross_row_bytes = 8 * (
+        min(helpers.m_alpha, n_per_a) + min(helpers.m_beta, n_per_b) + helpers.n_orb + 16
+    )
     # Even a single neighbor row must fit; a minimum batch of one is not a byte cap.
     if n > 1 and n_per_a and n_per_b and cross_row_bytes > workspace:
         return None
@@ -663,8 +851,9 @@ def pair_components(helpers: Any, *, context: Any = None, stats: dict | None = N
                     helpers.m_beta if alpha else helpers.m_alpha,
                 )
                 channels += 1
-                if _spin_channel(parent, unique, helpers.n_orb, particles, order,
-                                 workspace, context, partners):
+                if _spin_channel(
+                    parent, unique, helpers.n_orb, particles, order, workspace, context, partners
+                ):
                     if stats is not None:
                         stats.update(proved=True, channels=channels, components=1, backend="triton")
                     return parent
@@ -672,13 +861,20 @@ def pair_components(helpers: Any, *, context: Any = None, stats: dict | None = N
         _cross_channel(parent, helpers, workspace, context)
     components = compress(parent)
     if stats is not None:
-        stats.update(proved=components <= 1, channels=channels, components=components, backend="triton")
+        stats.update(
+            proved=components <= 1, channels=channels, components=components, backend="triton"
+        )
     return parent
 
 
 def string_components(
-    strings: Tensor, n_orb: int, n_particles: int, *, budget_bytes: int = _WORKSPACE_BYTES,
-    context: Any = None, stats: dict | None = None,
+    strings: Tensor,
+    n_orb: int,
+    n_particles: int,
+    *,
+    budget_bytes: int = _WORKSPACE_BYTES,
+    context: Any = None,
+    stats: dict | None = None,
 ) -> Tensor | None:
     """Return an exact fixed-particle-number flat-string forest without spin assumptions."""
     n = strings.shape[0]
@@ -692,10 +888,11 @@ def string_components(
     if n > 1:
         for order in (1, 2):
             channels += 1
-            if _spin_channel(parent, strings, n_orb, n_particles, order,
-                             workspace, context):
+            if _spin_channel(parent, strings, n_orb, n_particles, order, workspace, context):
                 break
     components = compress(parent)
     if stats is not None:
-        stats.update(proved=components <= 1, channels=channels, components=components, backend="triton")
+        stats.update(
+            proved=components <= 1, channels=channels, components=components, backend="triton"
+        )
     return parent

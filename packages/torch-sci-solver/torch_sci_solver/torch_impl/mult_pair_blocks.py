@@ -2227,12 +2227,20 @@ def _single_moves(
         set.
     """
     if unique.is_cuda:
-        from torch_sci_solver.torch_impl.mult_pair_moves_triton import enumerate_moves, moves_available
+        from torch_sci_solver.torch_impl.mult_pair_moves_triton import (
+            enumerate_moves,
+            moves_available,
+        )
 
         if moves_available(unique, n_orb):
             return enumerate_moves(
-                source_uids, target_uids, unique, n_orb=n_orb, n_particles=n_particles,
-                spin_offset=spin_offset, order=1,
+                source_uids,
+                target_uids,
+                unique,
+                n_orb=n_orb,
+                n_particles=n_particles,
+                spin_offset=spin_offset,
+                order=1,
             )
     n_src = int(source_uids.numel())
     n_dst = int(target_uids.numel())
@@ -2319,12 +2327,20 @@ def _double_moves(
         target set.
     """
     if unique.is_cuda:
-        from torch_sci_solver.torch_impl.mult_pair_moves_triton import enumerate_moves, moves_available
+        from torch_sci_solver.torch_impl.mult_pair_moves_triton import (
+            enumerate_moves,
+            moves_available,
+        )
 
         if moves_available(unique, n_orb):
             return enumerate_moves(
-                source_uids, target_uids, unique, n_orb=n_orb, n_particles=n_particles,
-                spin_offset=spin_offset, order=2,
+                source_uids,
+                target_uids,
+                unique,
+                n_orb=n_orb,
+                n_particles=n_particles,
+                spin_offset=spin_offset,
+                order=2,
             )
     n_src = int(source_uids.numel())
     n_dst = int(target_uids.numel())
@@ -3092,7 +3108,11 @@ def _single_chunk(
 ) -> None:
     """Use fused contractions for real CUDA Triton blocks and portable arithmetic otherwise."""
     output = args[0]
-    if not triton_matvec or not output.is_cuda or output.dtype not in (torch.float32, torch.float64):
+    if (
+        not triton_matvec
+        or not output.is_cuda
+        or output.dtype not in (torch.float32, torch.float64)
+    ):
         return original(*args, **kwargs)
     from torch_sci_solver.torch_impl.mult_pair_singles_triton import apply_singles
 
