@@ -49,8 +49,14 @@ from torch_sci_solver.torch_impl.helpers import _as_string_limbs, _pairwise_diff
 _DIFF_CHUNK_ELEMENTS = 1 << 22
 
 
-def _compress(parent: Tensor) -> Tensor:
+def _compress(parent: Tensor, *, use_triton: bool = True) -> Tensor:
     """Point every node of a union-find forest straight at its root."""
+    if use_triton and parent.is_cuda:
+        from torch_sci_solver.torch_impl import connectivity_triton as native
+
+        if native.available(parent):
+            native.compress(parent)
+            return parent
     while True:
         grand = parent[parent]
         if torch.equal(grand, parent):
@@ -58,19 +64,25 @@ def _compress(parent: Tensor) -> Tensor:
         parent = grand
 
 
-def union_edges(parent: Tensor, u: Tensor, v: Tensor) -> Tensor:
+def union_edges(parent: Tensor, u: Tensor, v: Tensor, *, use_triton: bool = True) -> Tensor:
     """Merge the components that the edges ``(u[i], v[i])`` join.
 
     Args:
         parent: Compressed union-find forest: every node points at its root,
             the smallest node of its component.
         u, v: Edge end points.
+        use_triton: Permit optional GPU union-find kernels.
 
     Returns:
         The merged forest, compressed the same way.
     """
     u = u.to(device=parent.device, dtype=torch.int64)
     v = v.to(device=parent.device, dtype=torch.int64)
+    if use_triton and parent.is_cuda and u.is_contiguous() and v.is_contiguous():
+        from torch_sci_solver.torch_impl import connectivity_triton as native
+
+        if native.available(parent):
+            return native.union_edges(parent, u, v)
     while u.numel():
         root_u, root_v = parent[u], parent[v]
         cross = root_u != root_v
@@ -81,11 +93,17 @@ def union_edges(parent: Tensor, u: Tensor, v: Tensor) -> Tensor:
         parent = parent.scatter_reduce(
             0, torch.maximum(root_u, root_v), torch.minimum(root_u, root_v), reduce="amin"
         )
-        parent = _compress(parent)
+        parent = _compress(parent, use_triton=use_triton)
     return parent
 
 
-def edge_forest(n: int, edges: Iterable[tuple[Tensor, Tensor]], device: Any = "cpu") -> Tensor:
+def edge_forest(
+    n: int,
+    edges: Iterable[tuple[Tensor, Tensor]],
+    device: Any = "cpu",
+    *,
+    use_triton: bool = True,
+) -> Tensor:
     """Union-find forest of ``n`` nodes joined by streamed edge chunks.
 
     Args:
@@ -93,6 +111,7 @@ def edge_forest(n: int, edges: Iterable[tuple[Tensor, Tensor]], device: Any = "c
         edges: ``(u, v)`` end-point chunks, e.g. ``(k_bra, k_ket)`` of an
             excitation table.
         device: Device the forest lives on.
+        use_triton: Permit optional GPU union-find kernels.
 
     Returns:
         ``(n,)`` int64 forest; ``forest[i]`` is the smallest node of ``i``'s
@@ -101,13 +120,19 @@ def edge_forest(n: int, edges: Iterable[tuple[Tensor, Tensor]], device: Any = "c
     """
     parent = torch.arange(n, dtype=torch.int64, device=device)
     for u, v in edges:
-        parent = union_edges(parent, u, v)
+        parent = union_edges(parent, u, v, use_triton=use_triton)
         if not bool(parent.any()):
             break
     return parent
 
 
-def string_forest(strings: Any, n_orb: int, *, rows: Optional[tuple[int, int]] = None) -> Tensor:
+def string_forest(
+    strings: Any,
+    n_orb: int,
+    *,
+    rows: Optional[tuple[int, int]] = None,
+    use_triton: bool = True,
+) -> Tensor:
     """Union-find forest of CI strings at most a double excitation apart.
 
     Args:
@@ -118,6 +143,7 @@ def string_forest(strings: Any, n_orb: int, *, rows: Optional[tuple[int, int]] =
         rows: Only the edges leaving strings ``[start, stop)`` are merged, so
             that ranks can share the ``O(M^2)`` distance work; ``None`` merges
             all of them.
+        use_triton: Permit optional union-find kernels.
 
     Returns:
         ``(M,)`` int64 CPU forest (see :func:`edge_forest`).
@@ -132,19 +158,25 @@ def string_forest(strings: Any, n_orb: int, *, rows: Optional[tuple[int, int]] =
         # Equal-popcount strings differ in an even number of bits: 0, 2 (a
         # single) or 4 (a double).
         ia, ja = np.nonzero(diff <= 4)
-        parent = union_edges(parent, torch.from_numpy(ia + c0), torch.from_numpy(ja))
+        parent = union_edges(
+            parent,
+            torch.from_numpy(ia + c0),
+            torch.from_numpy(ja),
+            use_triton=use_triton,
+        )
         if not bool(parent.any()):
             break  # one component: the remaining rows cannot split it
     return parent
 
 
-def merge_rank_forests(parent: Tensor, context: Any) -> Tensor:
+def merge_rank_forests(parent: Tensor, context: Any, *, use_triton: bool = True) -> Tensor:
     """Join forests built from disjoint shares of the edges into the global one.
 
     Args:
         parent: This rank's forest, built from its share of the edges.
         context: Distributed context whose ranks hold the shares (``None`` or
             a single rank returns ``parent``).
+        use_triton: Permit optional GPU merge and compression kernels.
 
     Returns:
         The global forest, identical on every rank, on the context's device.
@@ -156,16 +188,21 @@ def merge_rank_forests(parent: Tensor, context: Any) -> Tensor:
     (an all-reduce MIN) and compresses. When a pass changes nothing, every
     per-rank component carries one label, so every global component does.
     """
+    if use_triton and parent.is_cuda:
+        from torch_sci_solver.torch_impl import connectivity_triton as native
+
+        if native.available(parent):
+            return native.merge_forests(parent, context)
     if context is None or context.world_size <= 1:
         return parent
     reduce_min = all_reduce_fn(context, "min")
     parent = parent.to(context.device)
-    labels = _compress(reduce_min(parent.clone()))
+    labels = _compress(reduce_min(parent.clone()), use_triton=use_triton)
     while True:
         lowest = torch.full_like(labels, labels.numel()).scatter_reduce(
             0, parent, labels, reduce="amin"
         )
-        merged = _compress(reduce_min(lowest[parent].contiguous()))
+        merged = _compress(reduce_min(lowest[parent].contiguous()), use_triton=use_triton)
         if torch.equal(merged, labels):
             return labels
         labels = merged
@@ -218,6 +255,7 @@ def graph_block_labels(
     *,
     swap: Optional[Tensor] = None,
     index: Optional[Tensor] = None,
+    use_triton: bool = True,
 ) -> tuple[Tensor, int, Tensor]:
     """Block of each node of an explicit basis (pair list or spinless determinants).
 
@@ -226,11 +264,17 @@ def graph_block_labels(
         swap: Optional ``(n,)`` αβ-swap permutation; a component and its
             mirror then form one block, as the αβ-swap projector couples them.
         index: Node indices to label; ``None`` labels every node.
+        use_triton: Permit optional GPU component-label kernels.
 
     Returns:
         ``(labels, n_blocks, trivial)`` as in :func:`product_block_labels`,
         with the labels on the forest's device.
     """
+    if use_triton and forest.is_cuda:
+        from torch_sci_solver.torch_impl import connectivity_triton as native
+
+        if native.available(forest):
+            return native.graph_block_labels(forest, swap=swap, index=index)
     isolated = torch.bincount(forest, minlength=forest.numel())[forest] == 1
     roots = forest if swap is None else torch.minimum(forest, forest[swap.to(forest.device)])
     uniq, labels = torch.unique(roots, return_inverse=True)

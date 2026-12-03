@@ -254,7 +254,7 @@ def build_pair_blocks(
     pair_basis: "PairBasis | StructuralPairBasis",
     *,
     mode: str = "auto",
-    min_pairs: int = 1 << 20,
+    min_pairs: int = 1_000_000,
     max_groups: int = 64,
     min_group_pairs: int = 4096,
     small_group_fraction: float = 0.01,

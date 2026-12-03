@@ -1077,6 +1077,7 @@ def add_ab_fragment(
                 n_orb=n_orb,
                 n_particles=n_b,
                 spin_offset=1,
+                use_triton=pair_helpers.use_triton,
             )
             if beta_once is None:
                 continue
@@ -1090,6 +1091,7 @@ def add_ab_fragment(
                 n_orb=n_orb,
                 n_particles=n_a,
                 spin_offset=0,
+                use_triton=pair_helpers.use_triton,
             )
             if moves_a is None:
                 continue
@@ -1112,6 +1114,7 @@ def add_ab_fragment(
                         n_orb=n_orb,
                         n_particles=n_b,
                         spin_offset=1,
+                        use_triton=pair_helpers.use_triton,
                     )
                 if b_moves is None:
                     continue
@@ -1296,6 +1299,7 @@ def add_ab_slab(
                 n_orb=n_orb,
                 n_particles=n_b,
                 spin_offset=1,
+                use_triton=pair_helpers.use_triton,
             )
             if beta_once is not None:
                 beta_once = _slab_moves(beta_once, col_off, col_stop)
@@ -1314,6 +1318,7 @@ def add_ab_slab(
                 n_orb=n_orb,
                 n_particles=n_a,
                 spin_offset=0,
+                use_triton=pair_helpers.use_triton,
             )
             if moves_a is None:
                 continue
@@ -1342,6 +1347,7 @@ def add_ab_slab(
                         n_orb=n_orb,
                         n_particles=n_b,
                         spin_offset=1,
+                        use_triton=pair_helpers.use_triton,
                     )
                     if b_moves is None:
                         continue
@@ -1503,6 +1509,7 @@ def add_same_spin_fragment(
                     n_orb=n_orb,
                     n_particles=n_a,
                     spin_offset=0,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves is None:
                     continue
@@ -1512,7 +1519,8 @@ def add_same_spin_fragment(
                 n_moves = int(bra.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_alpha_single_chunk_fast(
+                    _single_chunk(
+                        _apply_alpha_single_chunk_fast,
                         out,
                         T,
                         adets,
@@ -1526,6 +1534,7 @@ def add_same_spin_fragment(
                         M_a=frag.n_rows,
                         M_b=frag.n_cols,
                         chunk_size=chunk,
+                        triton_matvec=triton_matvec,
                     )
 
         if double_a > 0:
@@ -1538,6 +1547,7 @@ def add_same_spin_fragment(
                     n_orb=n_orb,
                     n_particles=n_a,
                     spin_offset=0,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves_d is None:
                     continue
@@ -1579,6 +1589,7 @@ def add_same_spin_fragment(
                     n_orb=n_orb,
                     n_particles=n_b,
                     spin_offset=1,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves is None:
                     continue
@@ -1588,7 +1599,8 @@ def add_same_spin_fragment(
                 n_moves = int(r_dst.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_beta_single_chunk_fast(
+                    _single_chunk(
+                        _apply_beta_single_chunk_fast,
                         out,
                         T,
                         adets,
@@ -1603,6 +1615,7 @@ def add_same_spin_fragment(
                         M_b=frag.n_cols,
                         chunk_size=chunk,
                         T_stride=n_cols,
+                        triton_matvec=triton_matvec,
                     )
 
         if double_b > 0:
@@ -1615,6 +1628,7 @@ def add_same_spin_fragment(
                     n_orb=n_orb,
                     n_particles=n_b,
                     spin_offset=1,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves_d is None:
                     continue
@@ -1789,6 +1803,7 @@ def add_same_spin_slab(
                     n_orb=n_orb,
                     n_particles=n_a,
                     spin_offset=0,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves is None:
                     continue
@@ -1801,7 +1816,8 @@ def add_same_spin_slab(
                 n_moves = int(bra.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_alpha_single_chunk_fast(
+                    _single_chunk(
+                        _apply_alpha_single_chunk_fast,
                         out,
                         T,
                         adets,
@@ -1815,6 +1831,7 @@ def add_same_spin_slab(
                         M_a=frag.n_rows,
                         M_b=frag.n_cols,
                         chunk_size=chunk,
+                        triton_matvec=triton_matvec,
                     )
 
         if double_a > 0:
@@ -1830,6 +1847,7 @@ def add_same_spin_slab(
                     n_orb=n_orb,
                     n_particles=n_a,
                     spin_offset=0,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves_d is None:
                     continue
@@ -1881,6 +1899,7 @@ def add_same_spin_slab(
                     n_orb=n_orb,
                     n_particles=n_b,
                     spin_offset=1,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves is None:
                     continue
@@ -1893,7 +1912,8 @@ def add_same_spin_slab(
                 n_moves = int(r_dst.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_beta_single_chunk_fast(
+                    _single_chunk(
+                        _apply_beta_single_chunk_fast,
                         out,
                         T,
                         adets,
@@ -1908,6 +1928,7 @@ def add_same_spin_slab(
                         M_b=frag.n_cols,
                         chunk_size=chunk,
                         T_stride=n_src_cols,
+                        triton_matvec=triton_matvec,
                     )
 
         if double_b > 0:
@@ -1923,6 +1944,7 @@ def add_same_spin_slab(
                     n_orb=n_orb,
                     n_particles=n_b,
                     spin_offset=1,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves_d is None:
                     continue
@@ -1996,6 +2018,7 @@ def _move_degrees(
     n_particles: int,
     spin_offset: int,
     chunk: int,
+    use_triton: bool = True,
 ) -> Tensor:
     """Surviving single moves from each source string into the target uid set.
 
@@ -2008,6 +2031,7 @@ def _move_degrees(
         spin_offset: ``0`` for α, ``1`` for β.
         chunk: maximum source strings enumerated per call, which bounds the
             candidate grid.
+        use_triton: Permit optional GPU move discovery.
 
     Returns:
         ``(n_src,)`` int64 counts; for each source string, how many of its
@@ -2026,6 +2050,7 @@ def _move_degrees(
             n_orb=n_orb,
             n_particles=n_particles,
             spin_offset=spin_offset,
+            use_triton=use_triton,
         )
         if moves is None:
             continue
@@ -2096,6 +2121,7 @@ def _ab_entry_weights(pair_helpers: PairHelpers) -> Tensor:
                 n_particles=n_a,
                 spin_offset=0,
                 chunk=chunk,
+                use_triton=pair_helpers.use_triton,
             ).to(torch.float64)
             for ket in groups
         ]
@@ -2108,6 +2134,7 @@ def _ab_entry_weights(pair_helpers: PairHelpers) -> Tensor:
                 n_particles=n_b,
                 spin_offset=1,
                 chunk=chunk,
+                use_triton=pair_helpers.use_triton,
             ).to(torch.float64)
             for ket in groups
         ]
@@ -2190,6 +2217,7 @@ def _single_moves(
     n_orb: int,
     n_particles: int,
     spin_offset: int,
+    use_triton: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor] | None:
     """Enumerate single excitations between two sorted uid sets of one spin.
 
@@ -2210,6 +2238,7 @@ def _single_moves(
         n_particles: electrons of this spin in every string.
         spin_offset: ``0`` for α, ``1`` for β; spin-orbital index =
             ``2 * spatial + spin_offset``.
+        use_triton: Permit optional GPU move discovery; False uses Torch.
 
     Returns:
         ``(r_src, r_dst, cr, an)`` — positions in ``source_uids`` and
@@ -2218,6 +2247,22 @@ def _single_moves(
         ``None`` when the two sets are empty, or no move lands in the target
         set.
     """
+    if use_triton and unique.is_cuda:
+        from torch_sci_solver.torch_impl.mult_pair_moves_triton import (
+            enumerate_moves,
+            moves_available,
+        )
+
+        if moves_available(unique, n_orb):
+            return enumerate_moves(
+                source_uids,
+                target_uids,
+                unique,
+                n_orb=n_orb,
+                n_particles=n_particles,
+                spin_offset=spin_offset,
+                order=1,
+            )
     n_src = int(source_uids.numel())
     n_dst = int(target_uids.numel())
     n_empty = int(n_orb) - int(n_particles)
@@ -2273,6 +2318,7 @@ def _double_moves(
     n_orb: int,
     n_particles: int,
     spin_offset: int,
+    use_triton: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor] | None:
     """Enumerate double excitations between two sorted uid sets of one spin.
 
@@ -2292,6 +2338,7 @@ def _double_moves(
         n_particles: electrons of this spin in every string.
         spin_offset: ``0`` for α, ``1`` for β; spin-orbital index =
             ``2 * spatial + spin_offset``.
+        use_triton: Permit optional GPU move discovery; False uses Torch.
 
     Returns:
         ``(r_src, r_dst, cr0, cr1, an0, an1)`` — positions in ``source_uids``
@@ -2302,6 +2349,22 @@ def _double_moves(
         fewer than two electrons or empty orbitals, or no move lands in the
         target set.
     """
+    if use_triton and unique.is_cuda:
+        from torch_sci_solver.torch_impl.mult_pair_moves_triton import (
+            enumerate_moves,
+            moves_available,
+        )
+
+        if moves_available(unique, n_orb):
+            return enumerate_moves(
+                source_uids,
+                target_uids,
+                unique,
+                n_orb=n_orb,
+                n_particles=n_particles,
+                spin_offset=spin_offset,
+                order=2,
+            )
     n_src = int(source_uids.numel())
     n_dst = int(target_uids.numel())
     n_empty = int(n_orb) - int(n_particles)
@@ -2510,6 +2573,7 @@ def _ab_block_pass(
                         n_orb=n_orb,
                         n_particles=n_b,
                         spin_offset=1,
+                        use_triton=pair_helpers.use_triton,
                     )
                     if beta_once is None:
                         continue
@@ -2527,6 +2591,7 @@ def _ab_block_pass(
                         n_orb=n_orb,
                         n_particles=n_b,
                         spin_offset=1,
+                        use_triton=pair_helpers.use_triton,
                     )
                     if beta_once is None:
                         continue
@@ -2555,6 +2620,7 @@ def _ab_block_pass(
                         n_orb=n_orb,
                         n_particles=n_a,
                         spin_offset=0,
+                        use_triton=pair_helpers.use_triton,
                     )
                     if moves_a is None:
                         continue
@@ -2573,6 +2639,7 @@ def _ab_block_pass(
                         n_orb=n_orb,
                         n_particles=n_a,
                         spin_offset=0,
+                        use_triton=pair_helpers.use_triton,
                     )
                     if moves_a is None:
                         continue
@@ -2610,6 +2677,7 @@ def _ab_block_pass(
                             n_orb=n_orb,
                             n_particles=n_b,
                             spin_offset=1,
+                            use_triton=pair_helpers.use_triton,
                         )
                     else:
                         b_end = min(b_start + enum_b, n_beta_src)
@@ -2623,6 +2691,7 @@ def _ab_block_pass(
                             n_orb=n_orb,
                             n_particles=n_b,
                             spin_offset=1,
+                            use_triton=pair_helpers.use_triton,
                         )
                     if b_moves is None:
                         continue
@@ -2818,6 +2887,7 @@ def _same_spin_block_pass(
                     n_orb=n_orb,
                     n_particles=n_a,
                     spin_offset=0,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves is None:
                     continue
@@ -2831,7 +2901,8 @@ def _same_spin_block_pass(
                 n_moves = int(bra.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_alpha_single_chunk_fast(
+                    _single_chunk(
+                        _apply_alpha_single_chunk_fast,
                         out,
                         t_group,
                         adets,
@@ -2846,6 +2917,7 @@ def _same_spin_block_pass(
                         M_b=n_cols,
                         chunk_size=chunk,
                         T_full=t_group if local else None,
+                        triton_matvec=triton_matvec,
                     )
 
         if double_a > 0:
@@ -2863,6 +2935,7 @@ def _same_spin_block_pass(
                     n_orb=n_orb,
                     n_particles=n_a,
                     spin_offset=0,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves_d is None:
                     continue
@@ -2967,6 +3040,7 @@ def _same_spin_block_pass(
                     n_orb=n_orb,
                     n_particles=n_b,
                     spin_offset=1,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves is None:
                     continue
@@ -2980,7 +3054,8 @@ def _same_spin_block_pass(
                 n_moves = int(r_dst.numel())
                 for m0 in range(0, n_moves, survivor_single):
                     m1 = min(m0 + survivor_single, n_moves)
-                    _apply_beta_single_chunk_fast(
+                    _single_chunk(
+                        _apply_beta_single_chunk_fast,
                         out,
                         t_slab,
                         adets,
@@ -2994,6 +3069,7 @@ def _same_spin_block_pass(
                         M_a=n_rows,
                         M_b=n_cols,
                         chunk_size=chunk,
+                        triton_matvec=triton_matvec,
                     )
 
         if double_b > 0:
@@ -3014,6 +3090,7 @@ def _same_spin_block_pass(
                     n_orb=n_orb,
                     n_particles=n_b,
                     spin_offset=1,
+                    use_triton=pair_helpers.use_triton,
                 )
                 if moves_d is None:
                     continue
@@ -3057,3 +3134,19 @@ def _same_spin_block_pass(
             )
         else:
             Wb.index_add_(0, pair_idx, out)
+
+
+def _single_chunk(
+    original: Callable, *args: Any, triton_matvec: bool = False, **kwargs: Any
+) -> None:
+    """Use fused contractions for real CUDA Triton blocks and portable arithmetic otherwise."""
+    output = args[0]
+    if (
+        not triton_matvec
+        or not output.is_cuda
+        or output.dtype not in (torch.float32, torch.float64)
+    ):
+        return original(*args, **kwargs)
+    from torch_sci_solver.torch_impl.mult_pair_singles_triton import apply_singles
+
+    apply_singles(original, original is _apply_alpha_single_chunk_fast, *args, **kwargs)

@@ -40,7 +40,7 @@ def compare_matvec_impls(
     I1,
     I2,
     *,
-    impls=("batched", "triton"),
+    impls=("torch", "triton"),
     n_vectors=4,
     seed=0,
     device="cuda",

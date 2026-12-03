@@ -25,6 +25,7 @@ SPDX-License-Identifier: Apache-2.0
 import dataclasses
 import hashlib
 import json
+import logging
 import multiprocessing
 import os
 import shutil
@@ -1393,7 +1394,7 @@ def _reject_triton_on_gloo(requested: str, backend: str) -> None:
     if backend == "gloo" and requested == "triton":
         raise ValueError(
             "matvec_impl='triton' requires CUDA, but the gloo distributed backend "
-            "runs its ranks on CPU. Pass matvec_impl='batched' (or 'auto') for a "
+            "runs its ranks on CPU. Pass matvec_impl='torch' (or 'auto') for a "
             "CPU/gloo run."
         )
 
@@ -1405,6 +1406,7 @@ def _worker_matvec_impl(
     dev: torch.device,
     backend: str,
     table_dtype: str = "auto",
+    dtype: torch.dtype = torch.float64,
 ) -> str:
     """Resolve one worker rank's matvec backend against the device it will use.
 
@@ -1413,16 +1415,19 @@ def _worker_matvec_impl(
     rank actually runs on CUDA and must re-resolve to the Triton kernels
     before the solve. An explicit request is returned unchanged; one the
     backend cannot honour raises here instead of being silently rewritten.
+    The deprecated ``"batched"`` alias normalizes to ``"torch"``.
 
     Args:
-        requested: The caller's ``matvec_impl`` (``"auto"``, ``"batched"`` or
-            ``"triton"``) before construction-time resolution.
-        mode: Solver mode; GDB keeps ``"auto"`` on the batched pair path.
+        requested: The caller's ``matvec_impl`` (``"auto"``, ``"torch"``,
+            ``"triton"`` or deprecated ``"batched"``) before resolution.
+        mode: Solver mode; real FP32/FP64 GDB prefers Triton on NVIDIA CUDA,
+            falling back to Torch with a warning if it is unavailable.
         dev: Device this rank will run on.
         backend: Process-group backend (``"gloo"`` or ``"nccl"``).
         table_dtype: The solver's ``table_dtype`` policy. Narrowed (int32)
             tables cannot be read by the Triton kernels, so they force the
             batched path.
+        dtype: Hamiltonian arithmetic dtype; complex GDB retains its batched default.
 
     Returns:
         The resolved backend for this rank.
@@ -1430,26 +1435,42 @@ def _worker_matvec_impl(
     Raises:
         ValueError: an explicit ``"triton"`` request on the CPU-only gloo
             backend, or one combined with ``table_dtype="int32"``.
-        RuntimeError: ``"auto"`` selected Triton on a CUDA rank but the
-            kernels do not import.
+        RuntimeError: non-GDB ``"auto"`` selected Triton on a CUDA rank but
+            the kernels do not import.
     """
     _reject_triton_on_gloo(requested, backend)
+    # The public entry point already logs the deprecated name; workers only normalize it.
+    if requested == "batched":
+        requested = "torch"
     if table_dtype == "int32":
         if requested == "triton":
             raise ValueError(
                 "matvec_impl='triton' reads int64 table payloads; pass "
-                "table_dtype='int64' or matvec_impl='batched'."
+                "table_dtype='int64' or matvec_impl='torch'."
             )
-        return "batched"
+        return "torch"
     if requested != "auto":
         return requested
-    if mode == "gdb" or dev.type != "cuda":
-        return "batched"
+    if dev.type != "cuda":
+        return "torch"
+    if mode == "gdb" and (
+        dtype not in (torch.float32, torch.float64) or torch.version.hip is not None
+    ):
+        return "torch"
     if not _triton_available():
+        if mode == "gdb":
+            logging.getLogger(__name__).warning(
+                "WARNING: Triton is unavailable for GDB matvec_impl='auto' on %s. "
+                "Falling back to PyTorch matvec kernels; diagonalization "
+                "may be substantially slower. Install a working Triton to enable "
+                "accelerated matvecs.",
+                dev,
+            )
+            return "torch"
         raise RuntimeError(
             "matvec_impl='auto' selects the Triton backend on a CUDA rank, but "
             "Triton is not available (failed to import triton). Install a working "
-            "Triton, or pass matvec_impl='batched' explicitly."
+            "Triton, or pass matvec_impl='torch' explicitly."
         )
     return "triton"
 
@@ -1472,6 +1493,7 @@ def _run_in_process(
         dev=dev,
         backend=cfg["backend"],
         table_dtype=getattr(solver, "table_dtype", "auto"),
+        dtype=getattr(solver, "dtype", torch.float64),
     )
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
@@ -1578,6 +1600,7 @@ def _build_rank_solver(rank: int, cfg: dict, factory_kwargs: dict) -> tuple[Any,
             dev=dev,
             backend=cfg["backend"],
             table_dtype=kwargs.get("table_dtype", "auto"),
+            dtype=kwargs.get("dtype", torch.float64),
         )
 
         from torch_sci_solver.torch_impl.qiskit_adapter import TorchSCISolver

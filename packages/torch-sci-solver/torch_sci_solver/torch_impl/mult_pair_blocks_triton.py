@@ -9,14 +9,12 @@ register --- the structure of the product-mode output-stationary kernels of
 :mod:`~torch_sci_solver.torch_impl.mult_triton`, applied to an explicit move
 table instead of a CSR excitation table.
 
-Only the same-spin **doubles** channels are tiled. Their matrix element
-factorises into an integral times same-spin sign factor per move ---
-computable on the host with ordinary :class:`TorchIntegrals` indexing, exactly
-as the batched product kernel computes it --- times a spectator-string parity
-evaluated in the kernel; the ERI is therefore never read inside the kernel.
-The cross-spin (:math:`\\alpha\\beta`) element couples the two moves through
-the integral indices and has no per-move factor, so it stays batched, as do
-the singles channels.
+The real doubles constructor computes integral/sign factors and spectator
+parity masks directly from moving-spin strings, without interleaving
+determinants or expanding a compact ERI. Bounded GPU batches are applied to
+compact destination rows and released. The cross-spin (:math:`\\alpha\\beta`)
+element couples the two moves through the integral indices and stays batched.
+The singles contraction lives in :mod:`~torch_sci_solver.torch_impl.mult_pair_singles_triton`.
 
 Complex dtypes (``complex64``/``complex128``) run through the same kernel.
 Triton has no complex scalar type, so the kernel's complex operands are
@@ -82,11 +80,15 @@ from torch_sci_solver.torch_impl.determinants import det_from_alpha_beta_batch, 
 from torch_sci_solver.torch_impl.integrals import TorchIntegrals
 from torch_sci_solver.torch_impl.mult_triton import _kernel_complex_args
 
+_FACTOR_WORKSPACE_BYTES = 16 << 20
+
 try:  # Triton is optional and CUDA-only; the package must import without it.
     import triton
     import triton.language as tl
 
     from torch_sci_solver.torch_impl.mult_triton import (
+        _mask_below64,
+        _popc64,
         _string_n_limbs,
         _string_range_popcount,
     )
@@ -107,7 +109,7 @@ def same_spin_doubles_available(out: Tensor, T: Tensor, integrals: TorchIntegral
     Args:
         out: fragment-local output block the kernel would accumulate into.
         T: staged input buffer the kernel would read.
-        integrals: integral bundle holding the ERI the host-side factor reads.
+        integrals: integral bundle holding the ERI used by factor construction.
 
     Returns:
         ``True`` when Triton is importable, both tensors and the ERI live on
@@ -127,6 +129,131 @@ def same_spin_doubles_available(out: Tensor, T: Tensor, integrals: TorchIntegral
 
 
 if _HAVE_TRITON:
+
+    @triton.jit
+    def _same_spin_factor_masks_kernel(
+        strings_ptr,
+        bra_ptr,
+        an0_ptr,
+        an1_ptr,
+        cr0_ptr,
+        cr1_ptr,
+        eri_ptr,
+        factors_ptr,
+        masks_ptr,
+        N,
+        S0: tl.constexpr,
+        S1: tl.constexpr,
+        S2: tl.constexpr,
+        S3: tl.constexpr,
+        IS_ALPHA: tl.constexpr,
+        COMPACT: tl.constexpr,
+        N_LIMBS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Construct real Slater--Condon factors and spectator XOR masks per move.
+
+        With sorted spatial endpoints i < j, a < b, moving-spin parity is
+        popcount(s & (range(i,a) XOR range(j,b))) plus both lower-endpoint
+        occupations and the disjoint-interval correction. This evaluates the
+        determinant-order sign without constructing an interleaved determinant.
+        See J. C. Slater, Phys. Rev. 34, 1293 (1929), doi:10.1103/PhysRev.34.1293.
+        """
+        move = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        active = move < N
+        row = tl.load(bra_ptr + move, active, other=0).to(tl.int64)
+        an0 = tl.load(an0_ptr + move, active, other=0).to(tl.int64)
+        an1 = tl.load(an1_ptr + move, active, other=0).to(tl.int64)
+        cr0 = tl.load(cr0_ptr + move, active, other=0).to(tl.int64)
+        cr1 = tl.load(cr1_ptr + move, active, other=0).to(tl.int64)
+        i, j = tl.minimum(an0, an1), tl.maximum(an0, an1)
+        a, b = tl.minimum(cr0, cr1), tl.maximum(cr0, cr1)
+        lo1, hi1 = tl.minimum(i, a) // 2, tl.maximum(i, a) // 2
+        lo2, hi2 = tl.minimum(j, b) // 2, tl.maximum(j, b) // 2
+        shift = 0 if IS_ALPHA else 1
+        parity = tl.full((BLOCK,), 0, tl.int64)
+        for limb in tl.static_range(N_LIMBS):
+            mask = (
+                _mask_below64(lo1 - 64 * limb)
+                ^ _mask_below64(hi1 - 64 * limb)
+                ^ _mask_below64(lo2 - 64 * limb)
+                ^ _mask_below64(hi2 - 64 * limb)
+            )
+            word = tl.load(strings_ptr + row * N_LIMBS + limb, active, other=0).to(tl.uint64)
+            parity += _popc64(word & mask.to(tl.uint64)).to(tl.int64)
+            spectator_mask = (
+                _mask_below64(lo1 + shift - 64 * limb)
+                ^ _mask_below64(hi1 + shift - 64 * limb)
+                ^ _mask_below64(lo2 + shift - 64 * limb)
+                ^ _mask_below64(hi2 + shift - 64 * limb)
+            )
+            tl.store(masks_ptr + move * N_LIMBS + limb, spectator_mask, active)
+        word1 = tl.load(strings_ptr + row * N_LIMBS + lo1 // 64, active, other=0).to(tl.uint64)
+        word2 = tl.load(strings_ptr + row * N_LIMBS + lo2 // 64, active, other=0).to(tl.uint64)
+        parity += ((word1 >> (lo1 & 63)) & 1).to(tl.int64)
+        parity += ((word2 >> (lo2 & 63)) & 1).to(tl.int64)
+        parity += ((a > j) | (b < i)).to(tl.int64)
+        if COMPACT:
+            direct_on = active & (((a ^ i) & 1) == 0) & (((b ^ j) & 1) == 0)
+            exchange_on = active & (((a ^ j) & 1) == 0) & (((b ^ i) & 1) == 0)
+            a, b, i, j = a // 2, b // 2, i // 2, j // 2
+        else:
+            direct_on, exchange_on = active, active
+        direct = tl.load(eri_ptr + a * S0 + i * S1 + b * S2 + j * S3, direct_on, other=0.0)
+        exchange = tl.load(eri_ptr + a * S0 + j * S1 + b * S2 + i * S3, exchange_on, other=0.0)
+        sign = (1 - 2 * (parity & 1)).to(direct.dtype)
+        tl.store(factors_ptr + move, sign * (direct - exchange), active)
+
+    @triton.jit
+    def _same_spin_plan_kernel(
+        adets_ptr,
+        bdets_ptr,
+        off_ptr,
+        ket_ptr,
+        eij_ptr,
+        masks_ptr,
+        destinations_ptr,
+        T_ptr,
+        Wb_ptr,
+        M_b,
+        N,
+        T_stride,
+        ROWS,
+        INDIRECT_ROWS: tl.constexpr,
+        IS_ALPHA: tl.constexpr,
+        N_LIMBS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Accumulate exact real doubles using compiled spectator parity masks."""
+        out = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        active = out < N
+        key = out // M_b if IS_ALPHA else out % ROWS
+        destination = tl.load(destinations_ptr + key, active, other=0) if INDIRECT_ROWS else key
+        ia = destination if IS_ALPHA else out // ROWS
+        ib = out % M_b if IS_ALPHA else destination
+        out = ia * M_b + ib
+        spectator = ib if IS_ALPHA else ia
+        sign_ptr = bdets_ptr if IS_ALPHA else adets_ptr
+        lo = tl.load(off_ptr + key, active, other=0)
+        hi = tl.load(off_ptr + key + 1, active, other=0)
+        count = tl.where(active, hi - lo, 0)
+        acc = tl.load(Wb_ptr + out, active, other=0.0)
+        for j in range(tl.max(count)):
+            on = active & (j < count)
+            move = tl.where(on, lo + j, 0)
+            parity = tl.full((BLOCK,), 0, tl.int64)
+            for limb in tl.static_range(N_LIMBS):
+                word = tl.load(sign_ptr + spectator * N_LIMBS + limb, active, other=0)
+                mask = tl.load(masks_ptr + move * N_LIMBS + limb, on, other=0)
+                # SWAR preserves unsigned input types; keep the sign arithmetic signed.
+                parity += _popc64(word.to(tl.uint64) & mask.to(tl.uint64)).to(tl.int64)
+            ket = tl.load(ket_ptr + move, on, other=0).to(tl.int64)
+            address = ket * T_stride + ib if IS_ALPHA else ia * T_stride + ket
+            value = tl.load(T_ptr + address, on, other=0.0)
+            element = tl.load(eij_ptr + move, on, other=0.0)
+            sign = (1 - 2 * (parity & 1)).to(acc.dtype)
+            acc += element * sign * value
+        tl.store(Wb_ptr + out, acc, active)
 
     @triton.jit
     def _same_spin_doubles_kernel(
@@ -338,6 +465,53 @@ def _move_element_factor(
     return two_excite_batch(bra_det, None, an0, an1, cr0, cr1, integrals.I2_eri)
 
 
+def _build_fused_factor_masks(
+    bra: Tensor,
+    an0: Tensor,
+    an1: Tensor,
+    cr0: Tensor,
+    cr1: Tensor,
+    strings: Tensor,
+    integrals: TorchIntegrals,
+    *,
+    is_alpha: bool,
+) -> tuple[Tensor, Tensor]:
+    """Allocate only the factor/mask outputs of one bounded construction chunk.
+
+    Read compact spatial or dense spin-orbital ERIs directly with their actual
+    strides. No determinant interleaving, ERI expansion or per-orbital tensors
+    are materialised. The caller bounds chunk length and releases these outputs
+    before constructing the next chunk.
+    """
+    if not _HAVE_TRITON:
+        raise RuntimeError("Fused GDB plan construction requires Triton")
+    if integrals.I2_eri.dtype not in (torch.float32, torch.float64):
+        raise ValueError("Fused GDB plan construction requires real fp32/fp64 integrals")
+    eri = getattr(integrals.I2_eri, "_spatial", integrals.I2_eri)
+    n_limbs = 1 if strings.ndim == 1 else strings.shape[1]
+    factors = torch.empty(bra.numel(), dtype=eri.dtype, device=eri.device)
+    masks = torch.empty((bra.numel(), n_limbs), dtype=torch.int64, device=eri.device)
+    if bra.numel():
+        _same_spin_factor_masks_kernel[(triton.cdiv(bra.numel(), _BLOCK),)](
+            strings,
+            bra,
+            an0,
+            an1,
+            cr0,
+            cr1,
+            eri,
+            factors,
+            masks,
+            bra.numel(),
+            *eri.stride(),
+            IS_ALPHA=is_alpha,
+            COMPACT=bool(integrals.eri_compact),
+            N_LIMBS=n_limbs,
+            BLOCK=_BLOCK,
+        )
+    return factors, masks
+
+
 def apply_same_spin_doubles(
     out: Tensor,
     T: Tensor,
@@ -419,7 +593,10 @@ def apply_same_spin_doubles(
     adets = adets.contiguous()
     bdets = bdets.contiguous()
     n_limbs = _string_n_limbs(adets, bdets)
-
+    n_dest = int(M_a) if is_alpha else int(M_b)
+    n_outputs = int(M_a) * int(M_b)
+    if n_outputs == 0:
+        return
     if not bra_sorted:
         order = torch.argsort(bra, stable=True)
         bra = bra[order]
@@ -429,12 +606,34 @@ def apply_same_spin_doubles(
         an0 = an0[order]
         an1 = an1[order]
 
-    n_dest = int(M_a) if is_alpha else int(M_b)
+    if not out.is_complex():
+        _apply_factor_batches(
+            bra,
+            ket,
+            an0,
+            an1,
+            cr0,
+            cr1,
+            adets,
+            bdets,
+            T.contiguous(),
+            out,
+            integrals,
+            int(M_b),
+            n_outputs,
+            int(T_stride),
+            is_alpha,
+            n_limbs,
+            BLOCK,
+        )
+        return
+
     counts = torch.bincount(bra, minlength=n_dest)
     offsets = torch.empty(int(counts.numel()) + 1, dtype=torch.int64, device=device)
     offsets[0] = 0
     torch.cumsum(counts, 0, out=offsets[1:])
 
+    T = T.contiguous()
     eij = _move_element_factor(
         bra,
         an0,
@@ -446,11 +645,6 @@ def apply_same_spin_doubles(
         integrals,
         is_alpha=is_alpha,
     ).contiguous()
-    T = T.contiguous()
-
-    n_outputs = int(M_a) * int(M_b)
-    if n_outputs == 0:
-        return
     _launch_same_spin_doubles(
         adets,
         bdets,
@@ -470,3 +664,106 @@ def apply_same_spin_doubles(
         n_limbs=n_limbs,
         BLOCK=BLOCK,
     )
+
+
+def _launch_factor_batch(
+    plan: tuple[Tensor, Tensor, Tensor, Tensor],
+    adets: Tensor,
+    bdets: Tensor,
+    T: Tensor,
+    out: Tensor,
+    M_b: int,
+    N: int,
+    T_stride: int,
+    is_alpha: bool,
+    n_limbs: int,
+    BLOCK: int,
+    destinations: Tensor | None = None,
+) -> None:
+    """Apply one bounded real factor batch to its destination rows."""
+    offsets, ket, eij, masks = plan
+    rows = offsets.numel() - 1
+    outputs = rows * M_b if is_alpha else (N // M_b) * rows
+    _same_spin_plan_kernel[(triton.cdiv(outputs, int(BLOCK)),)](
+        adets,
+        bdets,
+        offsets,
+        ket,
+        eij,
+        masks,
+        offsets if destinations is None else destinations,
+        T,
+        out,
+        M_b,
+        outputs,
+        T_stride,
+        rows,
+        INDIRECT_ROWS=destinations is not None,
+        IS_ALPHA=is_alpha,
+        N_LIMBS=n_limbs,
+        BLOCK=int(BLOCK),
+    )
+
+
+def _apply_factor_batches(
+    bra: Tensor,
+    ket: Tensor,
+    an0: Tensor,
+    an1: Tensor,
+    cr0: Tensor,
+    cr1: Tensor,
+    adets: Tensor,
+    bdets: Tensor,
+    T: Tensor,
+    out: Tensor,
+    integrals: TorchIntegrals,
+    M_b: int,
+    N: int,
+    T_stride: int,
+    is_alpha: bool,
+    n_limbs: int,
+    BLOCK: int,
+) -> None:
+    """Build and consume bounded GPU batches, including sparse and split destination rows.
+
+    Sorted moves use a compact row map so empty destination rows require no
+    workspace or output lanes. Chunks accumulate in order on the caller's CUDA
+    stream, including when one destination spans chunks. Factor batches remain
+    on GPU. The cap covers factors, masks, row IDs, counts and offsets;
+    input move tables and library scratch allocations are separate.
+    """
+    per_move = out.element_size() + 8 * n_limbs + 24
+    capacity = (_FACTOR_WORKSPACE_BYTES - 8) // per_move
+    if capacity < 1:
+        raise ValueError("GPU workspace cannot fit one fused move and its row metadata")
+    for start in range(0, bra.numel(), capacity):
+        stop = min(start + capacity, bra.numel())
+        destinations, counts = torch.unique_consecutive(bra[start:stop], return_counts=True)
+        offsets = torch.empty(counts.numel() + 1, dtype=torch.int64, device=out.device)
+        offsets[0] = 0
+        torch.cumsum(counts, 0, out=offsets[1:])
+        factors, masks = _build_fused_factor_masks(
+            bra[start:stop],
+            an0[start:stop],
+            an1[start:stop],
+            cr0[start:stop],
+            cr1[start:stop],
+            adets if is_alpha else bdets,
+            integrals,
+            is_alpha=is_alpha,
+        )
+        _launch_factor_batch(
+            (offsets, ket[start:stop], factors, masks),
+            adets,
+            bdets,
+            T,
+            out,
+            M_b,
+            N,
+            T_stride,
+            is_alpha,
+            n_limbs,
+            BLOCK,
+            destinations=destinations,
+        )
+        del destinations, counts, offsets, factors, masks

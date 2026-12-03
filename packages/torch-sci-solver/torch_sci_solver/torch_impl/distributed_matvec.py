@@ -77,6 +77,7 @@ from torch_sci_solver.torch_impl.distributed_davidson import (
 )
 from torch_sci_solver.torch_impl.helpers import TorchHelper
 from torch_sci_solver.torch_impl.integrals import TorchIntegrals
+from torch_sci_solver.torch_impl.matvec_dispatch import MATVEC_IMPLS, _normalize_matvec_impl
 from torch_sci_solver.torch_impl.mult import (
     DEFAULT_CHUNK_SIZE,
     _apply_alpha_double_chunk_fast,
@@ -92,8 +93,8 @@ from torch_sci_solver.torch_impl.mult import (
 
 # Kernel selectors accepted by the operator. The solver resolves its own
 # "auto" before constructing an operator, so only the concrete kernels appear
-# here (an explicit "batched" must never reach Triton).
-_MATVEC_IMPLS = ("batched", "triton")
+# here (an explicit "torch" or its deprecated "batched" alias must never reach Triton).
+_MATVEC_IMPLS = MATVEC_IMPLS
 
 # Triton tile size, matching ``mult_triton.mult_triton``'s BLOCK.
 _TRITON_BLOCK = 128
@@ -649,8 +650,9 @@ class LocalTPBOperator:
             column slab and exchanges vector slabs with the row and column
             peer groups.
         rank, world_size, group: process-group identity and communicator.
-        matvec_impl: ``"batched"`` or ``"triton"`` (already resolved by the
-            caller; an explicit ``"batched"`` never invokes Triton).
+        matvec_impl: ``"torch"`` or ``"triton"`` (already resolved by the
+            caller; ``"torch"`` never invokes Triton). ``"batched"`` is a
+            deprecated alias for ``"torch"`` and logs a future-removal warning.
         chunk_size: per-kernel workspace bound.
     """
 
@@ -667,7 +669,7 @@ class LocalTPBOperator:
         rank: Optional[int] = None,
         world_size: Optional[int] = None,
         group: Optional[Any] = None,
-        matvec_impl: str = "batched",
+        matvec_impl: str = "torch",
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         exchange_bytes: Optional[int] = None,
     ) -> None:
@@ -677,6 +679,7 @@ class LocalTPBOperator:
                 f"unknown matvec_impl {matvec_impl!r}; expected one of {_MATVEC_IMPLS} "
                 "(resolve 'auto' before constructing LocalTPBOperator)"
             )
+        matvec_impl = _normalize_matvec_impl(matvec_impl)
 
         self._n_orb = int(n_orb)
         self._integrals = integrals
@@ -842,12 +845,12 @@ class LocalTPBOperator:
         if adets_t.device.type != "cuda":
             raise RuntimeError(
                 f"matvec_impl='triton' requires a CUDA device; got device={adets_t.device}. "
-                "Use matvec_impl='batched' on CPU."
+                "Use matvec_impl='torch' on CPU."
             )
         if not mt._HAVE_TRITON:
             raise RuntimeError(
                 "matvec_impl='triton' requires Triton (pip install triton). "
-                "Use matvec_impl='batched' otherwise."
+                "Use matvec_impl='torch' otherwise."
             )
         self._mt = mt
         self._I2_flat = self._integrals.I2_eri.reshape(-1).contiguous()

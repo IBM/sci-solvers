@@ -87,7 +87,7 @@ def test_config_is_json_friendly_and_normalized() -> None:
 
     resolved = config["resolved"]
     assert resolved["mode"] == "gdb"
-    assert resolved["matvec_impl"] == "batched"
+    assert resolved["matvec_impl"] == "torch"
     assert resolved["matvec_impl_requested"] == "auto"
     assert resolved["dtype"] == "torch.float64"
     assert resolved["davidson_dtype"] == "torch.float64"
@@ -96,6 +96,93 @@ def test_config_is_json_friendly_and_normalized() -> None:
     assert resolved["distributed"] is None
     assert resolved["gdb_kwargs"]["block_matvec"] == "on"
     assert resolved["unknown_call_kwargs"] == "ignore"
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
+def test_gdb_auto_backend_uses_device_and_dtype(
+    device: str,
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default construction and rank resolution select the real NVIDIA fast path."""
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    expected = "triton" if device == "cuda" and not dtype.is_complex else "torch"
+    solver = _base(mode="gdb", device=device, dtype=dtype)
+    assert solver.matvec_impl == expected
+    assert solver._matvec_impl_requested == "auto"
+    assert (
+        distributed_solver._worker_matvec_impl(
+            "auto",
+            mode="gdb",
+            dev=torch.device(device),
+            backend="nccl" if device == "cuda" else "gloo",
+            dtype=dtype,
+        )
+        == expected
+    )
+    assert (
+        _base(mode="gdb", device=device, dtype=dtype, matvec_impl="batched").matvec_impl == "torch"
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_gdb_auto_falls_back_with_warning_when_triton_is_unavailable(
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Automatic GDB construction and rank resolution retain CUDA Torch with a loud warning."""
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    solver = _base(mode="gdb", device="cuda", dtype=dtype)
+    assert solver.matvec_impl == "torch"
+    assert solver._matvec_impl_requested == "auto"
+    assert solver.config["resolved"]["matvec_impl"] == "torch"
+    assert (
+        distributed_solver._worker_matvec_impl(
+            "auto",
+            mode="gdb",
+            dev=torch.device("cuda"),
+            backend="nccl",
+            dtype=dtype,
+        )
+        == "torch"
+    )
+    assert len(caplog.records) == 2
+    assert all(record.levelname == "WARNING" for record in caplog.records)
+    assert "Falling back to PyTorch" in caplog.text
+    assert "substantially slower" in caplog.text
+
+
+def test_gdb_portable_defaults_do_not_warn_about_missing_triton(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CPU, complex, explicit Torch and HIP defaults need no missing-Triton warning."""
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert _base(mode="gdb", device="cpu").matvec_impl == "torch"
+    assert _base(mode="gdb", device="cuda", dtype=torch.complex128).matvec_impl == "torch"
+    assert _base(mode="gdb", device="cuda", matvec_impl="torch").matvec_impl == "torch"
+    monkeypatch.setattr(torch.version, "hip", "6.0")
+    assert _base(mode="gdb", device="cuda").matvec_impl == "torch"
+    assert not caplog.records
+
+
+def test_gdb_auto_fallback_does_not_change_tpb_triton_requirement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The GDB compatibility fallback leaves the existing automatic TPB policy intact."""
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: False)
+    with pytest.raises(RuntimeError, match="Triton is not available"):
+        distributed_solver._worker_matvec_impl(
+            "auto",
+            mode="tpb",
+            dev=torch.device("cuda"),
+            backend="nccl",
+        )
 
 
 def test_config_reports_distributed_and_new_knobs() -> None:
@@ -191,7 +278,7 @@ def test_preflight_tpb_matches_real_call_plan() -> None:
     solver([(strings, strings)], h1, eri, NORB, NELEC, tol=1e-6)
     logged = solver.stats["per_call_log"][-1]["subspaces"][0]
     assert plan["subspaces"][0]["dimension"] == logged["N"]
-    assert plan["matvec_impl"] == solver.matvec_impl == "batched"
+    assert plan["matvec_impl"] == solver.matvec_impl == "torch"
     assert plan["subspaces"][0]["start"] == "cold"
 
 
@@ -211,7 +298,7 @@ def test_preflight_gdb_and_structural_dimensions() -> None:
     )
     dist_plan = dist_gdb.preflight([(strings, strings)], NELEC, norb=NORB)
     assert dist_plan["subspaces"][0]["path"] == "local"
-    assert dist_plan["matvec_impl"] == "batched"
+    assert dist_plan["matvec_impl"] == "torch"
 
     blocks = [[(strings[:3].tolist(), strings[:2].tolist())]]
     structural = _base(
@@ -465,7 +552,7 @@ def test_int32_tables_force_batched_on_a_cuda_rank() -> None:
             backend="nccl",
             table_dtype="int32",
         )
-        == "batched"
+        == "torch"
     )
     with pytest.raises(ValueError, match="table_dtype"):
         distributed_solver._worker_matvec_impl(

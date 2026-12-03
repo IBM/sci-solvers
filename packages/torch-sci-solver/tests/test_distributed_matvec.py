@@ -153,18 +153,32 @@ class _FullVectorExchange:
 # ============================================================================
 
 
-def test_operator_single_process_full_helpers() -> None:
+@pytest.mark.parametrize("matvec_impl", ["torch", "batched"])
+def test_operator_single_process_full_helpers(
+    matvec_impl: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """world_size=1: full helpers reproduce ``mult_torch`` on the whole basis."""
     hii, adets_t, bdets_t, integrals, helpers, x = _setup()
     M_a, M_b = len(adets_t), len(bdets_t)
     partition = partition_rows_explicit(M_a, M_b, [0, M_a], 1)
 
     op = dmat.LocalTPBOperator(
-        hii, adets_t, bdets_t, NORB, integrals, helpers, partition, rank=0, world_size=1
+        hii,
+        adets_t,
+        bdets_t,
+        NORB,
+        integrals,
+        helpers,
+        partition,
+        rank=0,
+        world_size=1,
+        matvec_impl=matvec_impl,
     )
     got = op(x)
     expected = mult_torch(hii, x, adets_t, bdets_t, NORB, integrals, helpers)
     assert torch.allclose(got, expected, atol=1e-12, rtol=0.0)
+    assert len(caplog.records) == int(matvec_impl == "batched")
 
 
 def test_operator_single_process_local_helpers() -> None:

@@ -26,7 +26,11 @@ from torch_sci_solver.sbd_ref.integrals import OneInt, TwoInt
 from torch_sci_solver.torch_impl.davidson import basis_init_vector_torch, davidson_torch
 from torch_sci_solver.torch_impl.helpers import generate_all_torch_helpers
 from torch_sci_solver.torch_impl.integrals import to_torch_integrals
-from torch_sci_solver.torch_impl.matvec_dispatch import MATVEC_IMPLS, build_matvec
+from torch_sci_solver.torch_impl.matvec_dispatch import (
+    MATVEC_IMPLS,
+    _normalize_matvec_impl,
+    build_matvec,
+)
 from torch_sci_solver.torch_impl.mult import make_diag_terms_torch
 from torch_sci_solver.torch_impl.mult_pairs import (
     make_diag_terms_pair_torch,
@@ -48,23 +52,25 @@ def _to_int64_python(values):
 def _resolve_matvec_impl(matvec_impl: str, device: torch.device, mode: str) -> str:
     """Validate ``matvec_impl`` and resolve ``"auto"`` for one basis mode.
 
-    The pair (GDB) driver stays on the portable batched path for ``"auto"``,
-    mirroring the solver's mode policy; the product (TPB) driver picks the fused
+    The pair (GDB) driver stays on the portable Torch path for ``"auto"``;
+    the product (TPB) driver picks the fused
     Triton kernel on a CUDA device when Triton imports, else batched. A concrete
-    name is returned unchanged so ``build_matvec`` never sees ``"auto"``.
+    name is returned so ``build_matvec`` never sees ``"auto"``. The legacy
+    ``"batched"`` alias logs a deprecation warning and normalizes to ``"torch"``.
     """
     valid_impls = ("auto",) + tuple(MATVEC_IMPLS)
     if matvec_impl not in valid_impls:
         raise ValueError(f"matvec_impl must be one of {valid_impls}, got {matvec_impl!r}")
+    matvec_impl = _normalize_matvec_impl(matvec_impl)
     if matvec_impl != "auto":
         return matvec_impl
     if mode == "gdb" or device.type != "cuda":
-        return "batched"
+        return "torch"
     try:
         from torch_sci_solver.torch_impl.mult_triton import _HAVE_TRITON
     except Exception:  # pragma: no cover - defensive import guard
         _HAVE_TRITON = False
-    return "triton" if _HAVE_TRITON else "batched"
+    return "triton" if _HAVE_TRITON else "torch"
 
 
 def diag_torch(
@@ -84,7 +90,7 @@ def diag_torch(
     device: torch.device | str = "cpu",
     dtype: torch.dtype = torch.float64,
     chunk_size: int = 2_000_000,
-    matvec_impl: str = "batched",
+    matvec_impl: str = "torch",
     verbose: bool = False,
     mode: Literal["tpb", "gdb"] = "tpb",
     pair_budget_bytes: int | None = None,
@@ -118,14 +124,15 @@ def diag_torch(
                        ``(Tensor(n_roots,), Tensor(n_roots, N), info)``.
         device:        torch device for tensors.
         dtype:         float dtype.
-        matvec_impl:   ``"batched"`` (default, portable), ``"triton"`` (fused
+        matvec_impl:   ``"torch"`` (default, portable), ``"triton"`` (fused
                        GPU kernels; every TPB channel except the diagonal is
                        tiled, as are the GDB doubles channels/tables — the
                        block-mode GDB singles and the diagonal stay batched)
                        or ``"auto"``. ``"auto"`` resolves here — to
-                       ``"batched"`` on CPU and always in GDB mode, and to
+                       ``"torch"`` on CPU and always in GDB mode, and to
                        ``"triton"`` on a CUDA device when Triton imports — so
-                       the product kernel never receives ``"auto"``.
+                       the product kernel never receives ``"auto"``. ``"batched"``
+                       is a deprecated alias for ``"torch"`` and logs a warning.
         verbose:       per-iteration prints.
         mode:          See :class:`~torch_sci_solver.torch_impl.qiskit_adapter.TorchSCISolver`.
                        ``"gdb"`` routes to :func:`_diag_torch_pair`, which
@@ -256,7 +263,7 @@ def _diag_torch_pair(
     n_roots: int = 1,
     de_tol: float | None = None,
     pair_budget_bytes: int | None = None,
-    matvec_impl: str = "batched",
+    matvec_impl: str = "torch",
     block_matvec: str = "off",
 ) -> Tuple[float | Tensor, Tensor, dict]:
     """Pair-mode driver — parallel to ``diag_torch``'s product path.
@@ -302,7 +309,7 @@ def _diag_torch_pair(
             diagonal batched. The streamed entry kernel falls back to its
             batched scatter off CUDA or on an unsupported layout; the block
             same-spin kernel requires Triton on a CUDA device. ``"batched"``
-            is the portable path.
+            is a deprecated alias for the portable ``"torch"`` path.
         block_matvec: ``"off"`` (default) streams the pair tables; ``"auto"``
             builds the Cartesian block decomposition when its usefulness gates
             pass; ``"on"`` forces it.
@@ -332,6 +339,7 @@ def _diag_torch_pair(
         device=device,
         budget_bytes=pair_budget_bytes,
         block_matvec=block_matvec,
+        use_triton=matvec_impl == "triton",
     )
     if verbose:
         # Excitation tables are streamed, not stored, so counting them costs a

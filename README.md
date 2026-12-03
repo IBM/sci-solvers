@@ -107,10 +107,11 @@ See [Example usage](#example-usage) for how to select GDB. Three things to know:
 * **`gdb_kwargs={"budget_bytes": ...}`** caps the scratch memory used while GDB re-derives
   which determinants interact (TPB gets that from index arithmetic and needs no such
   knob). `None` auto-sizes: a slice of free VRAM on CUDA, a small fixed value on CPU.
-  Raise it on a large GPU; lower it if memory is tight. GDB's Triton path tiles the
-  block-mode same-spin doubles and the streamed singles and doubles tables; in block
-  mode `matvec_impl="triton"` mixes backends per channel (singles and the diagonal
-  stay batched).
+  Raise it on a large GPU; lower it if memory is tight. On NVIDIA CUDA,
+  `matvec_impl="auto"` selects Triton for real FP32/FP64 GDB. Eligible blocks use
+  fused singles and doubles factor construction, with bounded Triton move discovery
+  and exact connectivity checks. The diagonal and αβ arithmetic keep their existing
+  paths; complex GDB keeps its batched default.
 
 
 

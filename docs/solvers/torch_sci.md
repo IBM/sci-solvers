@@ -216,9 +216,18 @@ The `mode=` argument decides what subspace a batch of CI strings defines:
 
 GDB has sharp edges: do **not** feed it `bitstring_matrix_to_ci_strs` output (it dedups
 each spin independently → wrong subspace, silently), it returns a flat `(N,)` amplitude
-array, and its Triton path tiles the block-mode same-spin doubles and the streamed
-singles and doubles tables (in block mode `matvec_impl="triton"` keeps the batched
-kernels for the singles and the diagonal).
+array. On NVIDIA CUDA, `matvec_impl="auto"` selects Triton for real FP32/FP64 GDB:
+block mode uses fused singles, fused doubles factor construction and bounded
+single/double move discovery. Exact connectivity checks also use Triton when the
+workspace fits. The default block policy starts at 1M pairs and retains its group
+and byte gates; smaller or unsuitable bases use the streamed path. Complex GDB
+keeps its batched default. The diagonal and αβ arithmetic retain their existing paths.
+If Triton is unavailable, automatic GDB selection falls back to PyTorch matvecs
+with a terminal warning about slower execution. `matvec_impl="torch"` selects
+the vectorized Torch implementation throughout the solver, disabling custom Triton
+move discovery and connectivity as well as matvec arithmetic. `"triton"` enables
+the supported CUDA kernels; `"auto"` resolves to one of these two backends.
+`"batched"` is identical to `"torch"` but deprecated.
 Extract the α/β halves yourself and pass those length-N arrays; use
 `torch_sci_solver.diagonalize_fermionic_hamiltonian_pairs` for a GDB outer loop. See the
 repo README's *TPB vs GDB* section for the full contract.
@@ -273,7 +282,7 @@ All cases carry the `gpu` and `slow` markers. CUDA uses float64 and complex128;
 MPS uses float32 for real cases and skips the complex128 comparisons.
 All solvers within a comparison use the same GPU matvec precision and requested
 tolerance. ARPACK/LOBPCG retain their SciPy CPU eigensolvers, including transfers
-to/from GPU matvecs. The portable `batched` Torch kernels are used throughout.
+to/from GPU matvecs. The portable `torch` kernels are used throughout.
 For CUDA, select a card with `CUDA_VISIBLE_DEVICES` before running the suite.
 
 Tables report one cold solve per solver after GPU initialization, with synchronization

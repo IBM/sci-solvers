@@ -8,8 +8,21 @@ __copyright__ = """
 SPDX-License-Identifier: Apache-2.0
 """
 
+import logging
 
-MATVEC_IMPLS = ("batched", "triton")
+MATVEC_IMPLS = ("torch", "triton", "batched")
+
+
+def _normalize_matvec_impl(impl: str) -> str:
+    """Normalize the legacy Torch backend name and log its deprecation."""
+    if impl == "batched":
+        logging.getLogger(__name__).warning(
+            "matvec_impl='batched' is deprecated and will be removed in a future release. "
+            "Use matvec_impl='torch' for identical behavior. We recommend matvec_impl='auto' "
+            "to use Triton when available and supported."
+        )
+        return "torch"
+    return impl
 
 
 def build_matvec(
@@ -27,6 +40,7 @@ def build_matvec(
     form by :class:`~torch_sci_solver.torch_impl.ab_factorized.FactorizedAlphaBeta`
     and the backend runs the remaining passes, with the same result.
     """
+    impl = _normalize_matvec_impl(impl)
     helpers = tuple(helpers)
     if ab_factors is not None:
         from torch_sci_solver.torch_impl.ab_factorized import FactorizedAlphaBeta
@@ -63,7 +77,7 @@ def build_matvec(
             return out
 
         return _factorized_matvec
-    if impl == "batched":
+    if impl == "torch":
         from torch_sci_solver.torch_impl.mult import build_beta_pass_cache, mult_torch
 
         beta_cache = build_beta_pass_cache(adets_t, bdets_t, n_orb, integrals, helpers)

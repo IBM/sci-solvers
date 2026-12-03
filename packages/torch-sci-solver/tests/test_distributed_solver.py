@@ -196,7 +196,7 @@ def test_solver_accepts_distributed_and_keeps_default_off() -> None:
 class _RecordingSolver:
     """Stand-in solver that records the backend of one in-process rank run."""
 
-    def __init__(self, requested: str, resolved: str = "batched", mode: str = "tpb") -> None:
+    def __init__(self, requested: str, resolved: str = "torch", mode: str = "tpb") -> None:
         """Expose the attributes ``_run_in_process`` saves and rewrites."""
         self._matvec_impl_requested = requested
         self.matvec_impl = resolved
@@ -249,35 +249,68 @@ def test_in_process_auto_reresolves_against_the_rank_device(
     assert solver.device == torch.device("cpu")
 
 
-def test_in_process_gdb_auto_stays_batched_on_a_cuda_rank(
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
+def test_in_process_gdb_auto_reresolves_against_rank_device_and_dtype(
+    dtype: torch.dtype,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GDB "auto" never selects Triton, even after device re-resolution."""
+    """A real GDB rank selects Triton; complex arithmetic retains its batched path."""
     from torch_sci_solver.torch_impl import distributed_solver
 
     monkeypatch.setattr(
         distributed_solver, "_rank_device", lambda _cfg, rank: torch.device("cuda", rank)
     )
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
+    solver = _RecordingSolver("auto", mode="gdb")
+    solver.dtype = dtype
+    payload = (None, None, None, NORB, NELEC, None, {})
+    distributed_solver._run_in_process(solver, _nccl_cfg(), payload, rank=0, world_size=2)
+    expected = "torch" if dtype.is_complex else "triton"
+    assert solver.seen == [expected]
+    assert solver.matvec_impl == expected
+
+
+def test_in_process_gdb_auto_falls_back_when_triton_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An NCCL GDB rank preserves the automatic Torch fallback and reports its backend."""
+    from torch_sci_solver.torch_impl import distributed_solver
+
+    monkeypatch.setattr(
+        distributed_solver, "_rank_device", lambda _cfg, rank: torch.device("cuda", rank)
+    )
+    monkeypatch.setattr(distributed_solver, "_triton_available", lambda: False)
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     solver = _RecordingSolver("auto", mode="gdb")
     payload = (None, None, None, NORB, NELEC, None, {})
     distributed_solver._run_in_process(solver, _nccl_cfg(), payload, rank=0, world_size=2)
-    assert solver.seen == ["batched"]
+    assert solver.seen == ["torch"]
+    assert solver.matvec_impl == "torch"
+    assert solver.device == torch.device("cpu")
+    assert "substantially slower" in caplog.text
 
 
-def test_in_process_keeps_an_explicit_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An explicit request is untouched by the rank-device re-resolution."""
+@pytest.mark.parametrize("requested", ["torch", "batched"])
+def test_in_process_keeps_an_explicit_backend(
+    requested: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit Torch requests and the legacy alias stay Torch on CUDA ranks."""
     from torch_sci_solver.torch_impl import distributed_solver
 
     monkeypatch.setattr(
         distributed_solver, "_rank_device", lambda _cfg, rank: torch.device("cuda", rank)
     )
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
-    solver = _RecordingSolver("batched")
+    solver = _RecordingSolver(requested)
     payload = (None, None, None, NORB, NELEC, None, {})
     distributed_solver._run_in_process(solver, _nccl_cfg(), payload, rank=0, world_size=2)
-    assert solver.seen == ["batched"]
-    assert solver.matvec_impl == "batched"
+    assert solver.seen == ["torch"]
+    assert solver.matvec_impl == "torch"
 
 
 def test_explicit_triton_is_rejected_on_gloo() -> None:
@@ -324,11 +357,11 @@ def test_gloo_resolution_leaves_the_construction_time_backend_in_place() -> None
     solver = make_torch_sci_solver(
         **_solver_kwargs(matvec_impl="auto", distributed={"world_size": 2, "backend": "gloo"})
     )
-    assert solver.matvec_impl == "batched"
+    assert solver.matvec_impl == "torch"
     assert solver._matvec_impl_requested == "auto"
     cpu = torch.device("cpu")
-    assert _worker_matvec_impl("auto", mode="tpb", dev=cpu, backend="gloo") == "batched"
-    assert _worker_matvec_impl("batched", mode="tpb", dev=cpu, backend="gloo") == "batched"
+    assert _worker_matvec_impl("auto", mode="tpb", dev=cpu, backend="gloo") == "torch"
+    assert _worker_matvec_impl("batched", mode="tpb", dev=cpu, backend="gloo") == "torch"
     with pytest.raises(ValueError, match="requires CUDA"):
         _worker_matvec_impl("triton", mode="tpb", dev=cpu, backend="gloo")
 

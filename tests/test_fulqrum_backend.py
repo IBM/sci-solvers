@@ -384,7 +384,7 @@ def test_fulqrum_backend_falls_back_to_cpu_with_a_warning(device: str, mode: str
             matvec_impl="auto",
         )
     assert solver.device == "cpu"
-    assert solver.matvec_impl == "batched"
+    assert solver.matvec_impl == "torch"
 
 
 @requires_fulqrum

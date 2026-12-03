@@ -162,6 +162,17 @@ def test_auto_gate_and_mode_validation() -> None:
         build_pair_blocks(basis, mode="sometimes")
 
 
+def test_auto_includes_exactly_one_million_pairs() -> None:
+    """A 1M product selects blocks by default, while the decomposition byte cap still applies."""
+    strings = _strings(14, 7, 3)[:1000]
+    basis = pair_basis_from_arrays(np.repeat(strings, 1000), np.tile(strings, 1000))
+    assert basis.n_pairs == 1_000_000
+    blocks = build_pair_blocks(basis)
+    assert blocks is not None and blocks.n_pairs == basis.n_pairs
+    assert len(blocks.by_alpha.groups) == len(blocks.by_beta.groups) == 1
+    assert build_pair_blocks(basis, byte_cap=1) is None
+
+
 def test_decomposition_maps_are_linear_in_n() -> None:
     """The two pair_idx maps together hold exactly one index per pair."""
     basis = _tier_blocks(6, 3, max_level=2)
