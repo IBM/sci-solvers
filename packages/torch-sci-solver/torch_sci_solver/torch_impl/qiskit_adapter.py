@@ -1422,6 +1422,35 @@ def _smallest_int_pair_index(pair_basis: Any) -> int:
     return _integer_argmin(_limb_columns(alpha) + _limb_columns(beta))
 
 
+@dataclass
+class _PairPostprocessBasis:
+    """Keep result strings and counts without retaining matvec lookup tables."""
+
+    alpha_of_pair: torch.Tensor
+    beta_of_pair: torch.Tensor
+    n_unique_alphas: int
+    n_unique_betas: int
+
+    @property
+    def n_pairs(self) -> int:
+        """Number of result pairs."""
+        return int(self.alpha_of_pair.shape[0])
+
+
+def _pair_postprocess_basis(pair_basis: Any) -> Any:
+    """Retain explicit result strings, or the compact structural description."""
+    from torch_sci_solver.torch_impl.pairs import StructuralPairBasis
+
+    if isinstance(pair_basis, StructuralPairBasis):
+        return pair_basis
+    return _PairPostprocessBasis(
+        pair_basis.alpha_of_pair,
+        pair_basis.beta_of_pair,
+        pair_basis.n_unique_alphas,
+        pair_basis.n_unique_betas,
+    )
+
+
 def _pair_strings_at(pair_basis, indices: "torch.Tensor"):
     """Alpha/beta bitmasks of the given global pair indices.
 
@@ -7265,7 +7294,8 @@ class TorchSCISolver:
         for root_idx in range(n_found):
             t0_occ = _time.perf_counter()
             occ_a_t, occ_b_t = make_one_rdm_diag_pair_torch(
-                all_eigvecs[root_idx], alpha_local, beta_local, norb
+                all_eigvecs[root_idx], alpha_local, beta_local, norb,
+                chunk_size=self.chunk_size,
             )
             if context.world_size > 1:
                 dist.all_reduce(occ_a_t, op=dist.ReduceOp.SUM, group=context.group)
@@ -10934,6 +10964,32 @@ class TorchSCISolver:
 
         if local_gdb:
             assert local_bounds is not None and dist_ctx is not None
+            block_stats = (
+                dict(pair_helpers.blocks.stats) if pair_helpers.blocks is not None else None
+            )
+            if not self.compute_full_rdm and not self.compute_spin_squared and spin_sq is None:
+                # All component solves and precision refinements are finished.
+                # The caller frame otherwise retains these tables throughout
+                # occupancy calculation and result hand-back.
+                pair_basis = _pair_postprocess_basis(pair_basis)
+                orig_pair_basis = (
+                    _pair_postprocess_basis(orig_pair_basis)
+                    if superset_active is not None else None
+                )
+                local_operator = _gdb_op_for_dav = _gdb_s2_op = None
+                local_project_fn = project_fn = None
+                pair_helpers = orig_pair_helpers = None
+                _pair_move_cache = None
+                hii_local = hii_for_davidson = _gdb_hii_for_dav = None
+                W = blocks = swap = None
+                basis_arrays = ()
+                if tiled:
+                    owned_alpha = owned_beta = None
+                if dev.type == "cuda":
+                    # Return the retired solver's unused allocator blocks to
+                    # CUDA once at the phase boundary, not between matvecs.
+                    with torch.cuda.device(dev):
+                        torch.cuda.empty_cache()
             return self._finish_pair_local_subspace(
                 sub_idx=sub_idx,
                 dav_result=_dav_result,
@@ -10952,9 +11008,7 @@ class TorchSCISolver:
                 get_integrals_fingerprint=get_integrals_fingerprint,
                 solver_knob_snapshot=solver_knob_snapshot,
                 verbose_lines=verbose_lines,
-                block_stats=(
-                    pair_helpers.blocks.stats if pair_helpers.blocks is not None else None
-                ),
+                block_stats=block_stats,
                 partition=local_partition,
                 operator=local_operator,
                 penalty=(
@@ -11045,6 +11099,7 @@ class TorchSCISolver:
                 pair_basis.alpha_of_pair,
                 pair_basis.beta_of_pair,
                 norb,
+                chunk_size=self.chunk_size,
             )
             occupancies = (occ_a_t.cpu().numpy(), occ_b_t.cpu().numpy())
             if dev.type == "cuda":

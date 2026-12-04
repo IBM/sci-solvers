@@ -65,6 +65,7 @@ from torch_sci_solver.torch_impl.pair_helpers import (
 from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
 
 DEFAULT_CHUNK_SIZE = 2_000_000
+_DIAG_WORKSPACE_BYTES = 256 << 20
 
 # Pairs per interleaved-Wick → spin-block sign chunk. Bounds the transient
 # ``(rows, n_orb)`` occupancy workspace the structural builders use when they
@@ -166,7 +167,9 @@ def make_one_rdm_pair_torch(
         eigvec = eigvec * sigma
 
     # Diagonals — pair-mode weighted occupancy.
-    occ_a, occ_b = make_one_rdm_diag_pair_torch(eigvec, alpha_of_pair, beta_of_pair, L)
+    occ_a, occ_b = make_one_rdm_diag_pair_torch(
+        eigvec, alpha_of_pair, beta_of_pair, L, chunk_size=chunk_size
+    )
     gamma_a = torch.diag(occ_a)
     gamma_b = torch.diag(occ_b)
 
@@ -202,20 +205,31 @@ def make_one_rdm_diag_pair_torch(
     alpha_of_pair: Tensor,
     beta_of_pair: Tensor,
     n_orb: int,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> Tuple[Tensor, Tensor]:
     """Diagonal 1-RDM in pair mode: per-orbital α- and β-spin occupancies.
 
     The diagonal is convention-invariant (σ² = 1), so the caller may pass
     the eigenvector in either interleaved-Wick or spin-block form. The
     strings may be 1-D single words or ``(N, n_limbs)`` limb matrices.
+    Process the spins sequentially in chunks capped by a 256 MiB workspace
+    estimate, including the int64 bit-expansion intermediates.
     """
     dtype = eigvec.dtype
-    # |C_k|^2 (real for complex C via conj*C, plain square for real C — byte-identical).
-    weights = (eigvec.conj() * eigvec).to(dtype)
-    alpha_bits = _occupancy_bits(alpha_of_pair, n_orb).to(dtype)
-    beta_bits = _occupancy_bits(beta_of_pair, n_orb).to(dtype)
-    occ_a = (weights.unsqueeze(-1) * alpha_bits).sum(dim=0)
-    occ_b = (weights.unsqueeze(-1) * beta_bits).sum(dim=0)
+    itemsize = eigvec.element_size()
+    bytes_per_row = max(1, n_orb) * (32 + 2 * itemsize) + itemsize
+    chunk = min(max(1, int(chunk_size)), max(1, _DIAG_WORKSPACE_BYTES // bytes_per_row))
+    occ_a = torch.zeros(n_orb, dtype=dtype, device=eigvec.device)
+    occ_b = torch.zeros_like(occ_a)
+    for start in range(0, eigvec.shape[0], chunk):
+        stop = start + chunk
+        coeffs = eigvec[start:stop]
+        weights = coeffs.conj() * coeffs
+        for strings, occ in ((alpha_of_pair, occ_a), (beta_of_pair, occ_b)):
+            bits = _occupancy_bits(strings[start:stop], n_orb).to(dtype)
+            occ.add_((weights.unsqueeze(-1) * bits).sum(dim=0))
+            del bits
     return occ_a, occ_b
 
 
