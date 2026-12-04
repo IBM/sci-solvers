@@ -9,6 +9,8 @@ energy path most other solvers are validated against. It runs on CPU.
 
 ## Features
 
+([Sun et al., 2020, J. Chem. Phys.](https://doi.org/10.1063/5.0006074)); see [code](https://github.com/pyscf/pyscf).
+
 | feature | support |
 |---|---|
 | complex integrals | no (real only) |

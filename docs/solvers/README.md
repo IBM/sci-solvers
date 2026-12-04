@@ -9,16 +9,16 @@ but the intent is to document the solvers, not to walk a reader through a first 
 
 - [1. Overview](#1-overview)
 - [2. The feature matrix](#2-the-feature-matrix)
-- [3. What every solver shares — the contract](#3-what-every-solver-shares--the-contract)
+- [3. What every solver shares — the contract](#3-what-every-solver-shares-the-contract)
 - [4. Two families: native vs general-algebra](#4-two-families-native-vs-general-algebra)
 - [5. Feature axes](#5-feature-axes)
   - [5.1 Complex integrals](#51-complex-integrals)
   - [5.2 Multi-root (excited states)](#52-multi-root-excited-states)
   - [5.3 Spin projection](#53-spin-projection)
-  - [5.4 TPB vs GDB (torch_sci and sbd)](#54-tpb-vs-gdb-torch_sci-and-sbd)
+  - [5.4 TPB vs GDB](#54-tpb-vs-gdb-torch_sci-sbd-and-the-general-algebra-family)
   - [5.5 GPU and multi-GPU](#55-gpu-and-multi-gpu)
   - [5.6 Reduced density matrices](#56-reduced-density-matrices)
-  - [5.7 Interior eigenvalues / spectrum slicing](#57-interior-eigenvalues--spectrum-slicing)
+  - [5.7 Interior eigenvalues / spectrum slicing](#57-interior-eigenvalues-spectrum-slicing)
 - [6. The solvers, one by one](#6-the-solvers-one-by-one)
 - [7. Invocation](#7-invocation)
   - [7.1 Standalone (no outer loop)](#71-standalone-no-outer-loop)
@@ -62,6 +62,8 @@ only when it is used, and a plugin cannot replace a built-in name.
 
 ## 2. The feature matrix
 
+See [Supported solvers](../../README.md#supported-solvers) for method papers and upstream code.
+
 The registered factory names and their confirmed features. "Native spin" means the
 solver projects onto a target ⟨S²⟩ inside its own diagonalization; "filter" means the
 generic post-hoc spin filter (Section 5.3); "—" means the feature is rejected loudly,
@@ -69,18 +71,18 @@ not silently ignored.
 
 | name | class | complex | multi-root | spin projection | GPU | 1-RDM | 2-RDM | family | extra |
 |---|---|---|---|---|---|---|---|---|---|
-| `pyscf` | `PySCFSolver` | — | yes (`n_roots`) | native (`fix_spin_`) | — | yes | yes | native | — |
-| `torch_sci` | `TorchSCISolver` | — | yes (`n_roots`) | native (penalty) | **yes + multi-GPU** | yes | yes | native | — |
-| `sbd` | `SBDSolver` | — | **no** | — (S² only) | **yes** (Thrust) | no¹ | no¹ | native | `sbd` extra |
-| `dice` | `DICESolver` | — | yes (`nroots`) | S²=0 only | — | no¹ | no¹ | native | external binary |
-| `truncated_davidson` | `TruncatedDavidsonSolver` | not yet | yes (`nroots`) | filter | — (reserved) | yes | yes (sparse) | native | — |
-| `arpack` | `ArpackSolver` | **yes** | yes (`nroots`) | filter | — | yes | opt | general-algebra | — |
-| `davidson` | `MultiRootDavidsonSolver` | **yes** | yes (`nroots`) | filter | — | yes | opt | general-algebra | — |
-| `lobpcg` | `LobpcgSolver` | **yes** | yes (`nroots`) | filter | — | yes | opt | general-algebra | — |
-| `primme` | `PrimmeSolver` | **yes** | yes (`nroots`) | filter | — | yes | opt | general-algebra | `primme` |
-| `slepc` | `SlepcSolver` | **yes**² | yes (`nroots`) | filter | — | yes | opt | general-algebra | `slepc` |
-| `evsl` | `EvslSolver` | — | yes (`nroots`) | filter | — | yes | opt | general-algebra | built `libevsl` |
-| `pyscf_davidson` | `PyscfDavidsonSolver` | — | yes (`nroots`) | native (`fix_spin_`) | — | yes | opt | general-algebra | — |
+| **PySCF** | [`PySCFSolver`](../api/sci_solvers/energy_solvers/pyscf_solver.md) | — | yes (`n_roots`) | native (`fix_spin_`) | — | yes | yes | native | — |
+| **TorchSCISolver** | [`TorchSCISolver`](../api/sci_solvers/energy_solvers/torch_sci_solver.md) | — | yes (`n_roots`) | native (penalty) | **yes + multi-GPU** | yes | yes | native | — |
+| **SBD** | [`SBDSolver`](../api/sci_solvers/energy_solvers/sbd_solver.md) | — | **no** | — (S² only) | **yes** (Thrust) | no¹ | no¹ | native | `sbd` extra |
+| **Dice** | [`DICESolver`](../api/sci_solvers/energy_solvers/dice_solver.md) | — | yes (`nroots`) | S²=0 only | — | no¹ | no¹ | native | external binary |
+| **Truncated Davidson** | [`TruncatedDavidsonSolver`](../api/sci_solvers/energy_solvers/truncated_davidson_solver/solver.md) | not yet | yes (`nroots`) | filter | — (reserved) | yes | yes (sparse) | native | — |
+| **ARPACK** | [`ArpackSolver`](../api/sci_solvers/energy_solvers/general_algebra_solvers/arpack.md) | **yes** | yes (`nroots`) | filter | — | yes | opt | general-algebra | — |
+| **Davidson** | [`MultiRootDavidsonSolver`](../api/sci_solvers/energy_solvers/general_algebra_solvers/davidson.md) | **yes** | yes (`nroots`) | filter | — | yes | opt | general-algebra | — |
+| **LOBPCG** | [`LobpcgSolver`](../api/sci_solvers/energy_solvers/general_algebra_solvers/lobpcg.md) | **yes** | yes (`nroots`) | filter | — | yes | opt | general-algebra | — |
+| **PRIMME** | [`PrimmeSolver`](../api/sci_solvers/energy_solvers/general_algebra_solvers/primme.md) | **yes** | yes (`nroots`) | filter | — | yes | opt | general-algebra | **PRIMME** |
+| **SLEPc** | [`SlepcSolver`](../api/sci_solvers/energy_solvers/general_algebra_solvers/slepc.md) | **yes**² | yes (`nroots`) | filter | — | yes | opt | general-algebra | **SLEPc** |
+| **EVSL** | [`EvslSolver`](../api/sci_solvers/energy_solvers/general_algebra_solvers/evsl.md) | — | yes (`nroots`) | filter | — | yes | opt | general-algebra | built `libevsl` |
+| **PySCF Davidson** | [`PyscfDavidsonSolver`](../api/sci_solvers/energy_solvers/general_algebra_solvers/pyscf_davidson.md) | — | yes (`nroots`) | native (`fix_spin_`) | — | yes | opt | general-algebra | — |
 
 ¹ `sbd` and `dice` return per-orbital **occupancies** (and, for `sbd`, amplitudes), not
 full 1-/2-RDMs. `sbd` runs RIKEN's `sbd-eigensolver` package **in process** (`import
@@ -373,13 +375,13 @@ which genuinely differs between solvers, so it deliberately carries two names:
 
 | solver | loop structure | subspace | iteration budget |
 |---|---|---|---|
-| `torch_sci` | nested (outer restarts × inner expansion) | `davidson_block_size` | `max_davidson_iters` |
-| `sbd` | nested (`--block` × `--iteration`) | `davidson_block_size` | `max_davidson_iters` |
-| `pyscf` | flat (restart is an internal flag) | `davidson_block_size` | `max_cycle` |
+| **TorchSCISolver** | nested (outer restarts × inner expansion) | `davidson_block_size` | `max_davidson_iters` |
+| **SBD** | nested (`--block` × `--iteration`) | `davidson_block_size` | `max_davidson_iters` |
+| **PySCF** | flat (restart is an internal flag) | `davidson_block_size` | `max_cycle` |
 | `davidson` (native) | flat (same `davidson1` kernel) | `davidson_block_size` | `max_cycle` |
 | `davidson` (general-algebra) | flat (same `davidson1` kernel) | `davidson_block_size` | `max_cycle` |
-| `truncated_davidson` | flat (restart collapses in place) | `davidson_block_size` | `max_cycle` |
-| `dice` | not exposed (compile-time constants) | — | — |
+| **Truncated Davidson** | flat (restart collapses in place) | `davidson_block_size` | `max_cycle` |
+| **Dice** | not exposed (compile-time constants) | — | — |
 
 **`max_cycle` is a total, `max_davidson_iters` is a restart count.** On the flat solvers
 every iteration — restarts included — spends one cycle from the same budget, so
@@ -415,12 +417,12 @@ Each is a self-contained page.
 | solver | page | best for |
 |---|---|---|
 | **PySCF** | [pyscf.md](pyscf.md) | the reference correctness baseline; native spin, full RDMs |
-| **torch_sci** | [torch_sci.md](torch_sci.md) | large active spaces, GPU / multi-GPU, TPB or GDB |
+| **TorchSCISolver** | [torch_sci.md](torch_sci.md) | large active spaces, GPU / multi-GPU, TPB or GDB |
 | **SBD** | [sbd.md](sbd.md) | in-process RIKEN `sbd-eigensolver`, GPU (Thrust), TPB or GDB; ground state only |
-| **DICE** | [dice.md](dice.md) | the Dice C binary through a Python wrapper |
-| **truncated_davidson** | [truncated_davidson.md](truncated_davidson.md) | sparse, single-batch selected-CI with sparse RDMs |
-| **general-algebra** | [general_algebra.md](general_algebra.md) | `arpack`/`davidson`/`lobpcg`/`primme`/`slepc`/`evsl`/`pyscf_davidson` — complex integrals, interior eigenvalues, swappable backend |
-| **fulqrum backend** | [fulqrum.md](fulqrum.md) | `hamiltonian_backend="fulqrum"` on the general-algebra solvers — a much faster CPU Hamiltonian build, TPB, GDB or spinless |
+| **Dice** | [dice.md](dice.md) | the Dice C binary through a Python wrapper |
+| **Truncated Davidson** | [truncated_davidson.md](truncated_davidson.md) | sparse, single-batch selected-CI with sparse RDMs |
+| **General-algebra solvers** | [general_algebra.md](general_algebra.md) | `arpack`/`davidson`/`lobpcg`/`primme`/`slepc`/`evsl`/`pyscf_davidson` — complex integrals, interior eigenvalues, swappable backend |
+| **Fulqrum backend** | [fulqrum.md](fulqrum.md) | `hamiltonian_backend="fulqrum"` on the general-algebra solvers — a much faster CPU Hamiltonian build, TPB, GDB or spinless |
 
 ## 7. Invocation
 

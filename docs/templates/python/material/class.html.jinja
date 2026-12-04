@@ -1,0 +1,9 @@
+{% extends "_base/class.html.jinja" %}
+
+{% block heading scoped %}
+  {{ super() }}
+  <small>
+    <a href="https://github.com/IBM/sci-solvers/blob/{{ config.extra.source_ref }}/{{ class.relative_filepath.as_posix()|urlencode }}#L{{ class.lineno }}"
+       title="View {{ class.name }} on GitHub">[source]</a>
+  </small>
+{% endblock heading %}

@@ -2450,38 +2450,20 @@ class _PairLocalPenalizedOperator:
 
 
 class TorchSCISolver:
-    """SCI solver — class form of the former closure-style factory.
+    """Diagonalize selected CI subspaces on CPU, GPU or distributed GPU ranks.
 
-    Use via the ``make_torch_sci_solver(...)`` factory which returns a
-    ``TorchSCISolver`` instance. The instance is callable and matches the
-    ``sci_solver`` contract expected by
-    ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``:
+    The callable engine returns one ``EigenStates`` container per input
+    subspace, with the lowest ``n_roots`` eigenpairs in ascending energy order.
+    ``mode="tpb"`` uses Cartesian alpha/beta products; ``mode="gdb"`` uses
+    explicit determinant pairs. A scalar particle count selects spinless bases.
 
-        solver(ci_strings, h1, eri, norb, nelec, *, spin_sq=None, **kw)
+    ``devices=[...]`` assigns independent batches to GPUs, while
+    ``distributed=...`` partitions a single subspace across ranks.
+    ``config``, ``capabilities`` and ``preflight`` expose the resolved settings
+    and supported inputs. ``stats`` and ``format_perf_summary`` report timings.
 
-    Public surface (unchanged from the closure version):
-      - ``solver(...)``                  — callable solver
-      - ``solver.stats``                 — dict of cumulative perf timings
-      - ``solver.format_perf_summary()`` — multi-line perf table
-
-    Internal structure (introduced by the v0.11.0 refactor):
-      - ``__init__``        stores factory kwargs as attributes and
-                            initializes the integrals cache, stats dict,
-                            and recovery-gap tracker.
-      - ``__call__``        per-call orchestration: probe-arg
-                            normalization, integrals build/cache,
-                            per-subspace loop, per-call aggregate.
-      - utility methods     ``_free_bytes``, ``_fmt``,
-                            ``_pick_num_block``, ``_get_integrals_fingerprint``
-                            (extracted from former closures).
-      - ``format_perf_summary``  — exposes the cumulative perf log.
-
-    The per-subspace loop body stays inline in ``__call__`` for now. A
-    follow-on can split it into named methods if needed; the conversion
-    from closure-style to class-style already gives the main debuggability
-    win (pdb can step into ``self.X`` instead of free vars).
-
-    Behavioral parity: byte-identical to the v0.11.0 closure factory.
+    For the ground-state callback used by the SQD recovery loop, use the
+    factory in ``torch_sci_solver.qiskit``.
     """
 
     def __init__(
@@ -5429,8 +5411,9 @@ class TorchSCISolver:
             the real call sees; pass a cap for a deterministic plan.
 
         Raises:
-            The same ``ValueError`` / ``TypeError`` /
-            ``NotImplementedError`` the solve would raise for these inputs.
+            ValueError: Invalid settings or incompatible basis inputs.
+            TypeError: Input types do not match the selected solver configuration.
+            NotImplementedError: The requested mode or feature is unsupported.
         """
         # ``spin_sq`` is an explicit argument of ``__call__``, so it arrives in
         # ``**call_kwargs`` here; pop it before the unknown-name filter.
@@ -7584,18 +7567,23 @@ class TorchSCISolver:
         spin_sq: Optional[float] = None,
         **kwargs,
     ):
-        """Diagonalize H in subspaces. Drop-in for
-        ``qiskit_addon_sqd.fermion.solve_sci_batch``.
+        """Diagonalize each input subspace and return its lowest eigenpairs.
 
         Args:
-            ci_strings: list of (strings_a, strings_b) pairs.
-            one_body_tensor, two_body_tensor, norb, nelec: standard SCI inputs.
+            ci_strings (list): Per-subspace inputs: ``(strings_a, strings_b)``
+                arrays for TPB/GDB, or flat string arrays for spinless systems.
+                Structural GDB bases are also accepted where supported.
+            one_body_tensor (numpy.ndarray): One-electron integrals, shape ``(norb, norb)``.
+            two_body_tensor (numpy.ndarray): Two-electron integrals, shape ``(norb,)*4``.
+            norb (int): Spatial orbital count, or spin-orbital count for spinless inputs.
+            nelec (tuple[int, int] | int): Alpha/beta particle counts, or a scalar
+                particle count for spinless inputs.
             spin_sq: target S² value. ``None`` (default) → no penalty.
                 A float → enable the S² penalty biasing Davidson toward
                 the ``⟨S²⟩ = spin_sq`` sector. The reported energy is the
                 physical ⟨ψ|H|ψ⟩, with the penalty contribution stripped
                 before return. See the factory docstring for details.
-            **kwargs: per-call overrides. Recognized:
+            **kwargs (Any): Per-call overrides. Recognized:
                   - ``max_davidson_iters`` → Davidson outer restart count
                     (overrides this solver's ``self.max_davidson_iters`` for this call)
                   - ``tol``       → Davidson ‖R‖ convergence threshold
@@ -7637,11 +7625,13 @@ class TorchSCISolver:
                     warning); its ``spin_sq``/``compute_spin_squared``
                     refusals are physics limitations reported by
                     ``preflight`` and ``capabilities()``.
-                Other kwargs are silently ignored — including pyscf-only knobs
-                (``max_cycle``, ``nroots``, ``max_space``, …) that have no
-                equivalent in this matvec/Davidson stack. Note ``max_cycle`` was
-                previously accepted here as an alias for ``max_davidson_iters``; it is
-                not any more, and passing it now has NO effect.
+                Unknown names follow ``unknown_call_kwargs`` (ignore, warn or error).
+                Unsupported PySCF iteration controls such as ``max_cycle`` raise.
+
+        Returns:
+            results (list[EigenStates]): One container per input subspace, with root 0 the ground
+                state and electronic energies excluding nuclear repulsion. Probe calls
+                that request output states return ``(results, output_states)`` instead.
         """
         with _deterministic_algorithms(self.deterministic):
             return self._call_body(

@@ -1017,51 +1017,67 @@ arithmetic, a world_size=4 uneven-`N` gather, the owner-computes TPB matvec
 against the full-vector matvec, a standalone Davidson-style subspace, and
 tiny-block Davidson against the exact spectrum).
 
-## 9. 8-GPU capacity estimate
+## 9. Capacity and memory
 
-Assumptions: one 8-GPU H100 node with NVLink/NCCL; a budget of 0.65 of free
-memory per rank; the Davidson working vectors and matvec buffers are
-partitioned across the 8 ranks; ERI and the β/α helper tables are replicated per
-rank. "Global N" is the total determinant count over all ranks.
+There is no universal maximum subspace dimension: it depends on the basis
+(TPB, GDB or spinless), orbital count, precision, Davidson size, GPU memory and
+host memory. A measured capacity must include these settings.
 
-The model `(2b + ~9) * N/P * 8 B` (fp64) is a **lower bound on bytes**, i.e. an
-upper bound on reachable N: it omits replicated ERI/helper tables and the
-per-subspace setup. Measured per-rank usage has added roughly 145 B/N at
-representative configurations, so treat the table as a ceiling rather than a
-promise. A narrow subspace (`torch.float32`, or `torch.complex64` over
-complex128) halves the `2b` term.
+### Single-node capacity and timings
 
-| precision | budget/GPU | b=30 | b=10 | b=2 |
-|---|---|---|---|---|
-| fp64 | 80 GB | <=~0.81B | <=~1.93B | <=~4.29B |
-| narrow subspace (fp32 / complex64) | 80 GB | <=~1.43B | <=~2.94B | <=~5.08B |
+| Basis | Subspace dimension | Wall-clock time | Peak GPU allocated (max rank) |
+|---|---|---|---|
+| **TPB** | **3 billion fit**; 5 billion exceed memory | **TODO — eight-GPU timing** | Not recorded |
+| **GDB** | **10 million** | **3.9 min** | **10.1 GiB** |
+| **GDB** | **50 million**, largest completed point so far | **24.9 min** | **24.4 GiB** |
 
-The narrow row uses `(b + 9) * N/P * 8 B`: only `C`/`HC` halve; the ~9
-full-precision working vectors do not.
+The TPB record brackets a memory boundary between the tested 3B and 5B points;
+the estimate near 4B is not a measured fitting point. The GDB sweep is ongoing,
+so 50M is a demonstrated solve, not its capacity limit. Results are current as
+of December 3, 2026.
 
-Replicated ERI `(2L)^4 * 8 B` per rank (fp64, 80 GB, b=30; model ceiling).
-The solver builds the bundle with `compact_eri=True` whenever the matvec is not
-Triton, which stores only the spatial `L^4` tensor and reconstructs the
-spin-orbital entries through a masked indexing wrapper (Section 6); the table
-below is the dense form, 16x the compact one. A streamed-GDB Triton run keeps
-the compact store: the entry-parallel doubles kernel needs a flat dense ERI
-and declines it per table, so that matvec falls back to the batched scatter
-(Section 4.2).
+**Shared hardware and precision:** one node, **8 NVIDIA A100-SXM4-80GB GPUs**,
+FP32 Hamiltonian arithmetic and Davidson storage, ground state (first root).
+TPB used a Davidson block size of 4. GDB uses size 20, a 2×4 tile grid, an 8 GiB
+GDB scratch budget per rank, and 800 GiB host RAM allocated to the job.
 
-| L | ERI per rank | Global N ceiling |
-|---|---|---|
-| 50 | 0.8 GB | ~1.5B (unchanged) |
-| 100 | 12.8 GB | ~1.3B |
-| 150 | 64.8 GB | ~0.29B |
+**Molecule and basis:** the current GDB sweep and the archived TPB timing study
+identify **molecule 751**, NOON MP2, from the
+[controlled benchmark dataset](https://zenodo.org/records/23042438): 60 spatial
+orbitals (120 bits), a real spinful Hamiltonian and **41α + 41β electrons**.
+The separate 3B TPB capacity record does not identify its molecule. Bases are
+synthetic Hartree–Fock-plus-excitation sets; GDB fills complete excitation tiers
+and samples the final partial tier to reach the requested determinant count.
 
-Caveats: ERI replication can bind before the Davidson working set; smaller `b`
-means more iterations; the replicated fallback's all-gather moves
-`(P-1)/P * N * itemsize` per rank per matvec (~3.5 GB per rank at `N=1e9` fp64,
-`P=8`, not the ~1 GB of a local block), the flat GDB/spinless owner-computes
-paths move one full `N * itemsize` per matvec through an asynchronous
-`FlatGather` (their replicated-input trade-off, Section 4.4), while the TPB
-owner-computes path
-exchanges only the α rows a peer references, double-buffered.
+Each GDB point is one cold solve at residual tolerance **5e-3**, with HF energy
+shifting and Ritz energy reporting. Full RDMs, S² diagnostics and alpha–beta
+spin projection are disabled. Wall-clock times include FCIDUMP loading, basis
+generation, solver setup, connectivity, Davidson and result return; they exclude
+job scheduling and environment installation. Davidson alone took **3.1 min** at
+10M and **21.2 min** at 50M. Peak GPU reserved memory was **10.7 / 34.7 GiB**,
+and peak host memory for the whole job was **43.8 / 71.2 GiB**, respectively.
+
+### Earlier TPB timing measurements
+
+The archived molecule-751 study solved **999,950,884 determinants in 10.9 min
+(656.5 s)** end to end, including setup and result return. That run used **32
+A100 GPUs across multiple nodes**, a 4×8 tile grid, **FP64 Davidson storage** and
+block size 30; cold Davidson alone took 538 s, with 23.1 GiB peak GPU memory per
+rank. In the earlier 1–4 GPU study, **400M determinants on four GPUs** took
+400 s of cold solve time (359 s of warm Davidson), using FP32 Davidson storage
+and block size 30. These timings do not establish the runtime of the eight-GPU,
+full-FP32 3B capacity point.
+
+`devices=[...]` distributes independent batches: each subspace must fit on one
+GPU. `distributed=...` lets GPUs cooperate on one subspace by partitioning the
+Davidson vectors and output work. Integrals and some basis/lookup data remain
+replicated, so capacity does not grow exactly with the number of GPUs.
+
+Use [`solver.preflight(...)`](solvers/torch_sci.md#public-interface-config-capabilities-preflight)
+to inspect the selected layout and memory estimates before a solve. Estimates
+do not guarantee that all transient allocations will fit; verify GPU and host
+peaks for the intended workload. Narrowing only `davidson_dtype` reduces the
+subspace storage, while `dtype` controls Hamiltonian and working-vector precision.
 
 ## 10. Feasibility risks and limitations
 

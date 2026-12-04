@@ -1,0 +1,12 @@
+[project]
+name = "sci-solvers-docs"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "mkdocstrings[python]>=1.0.8,<2",
+    "zensical>=0.1.5,<0.2",
+]
+
+# Keep documentation builds independent of the solver workspace and native builds.
+[tool.uv]
+package = false

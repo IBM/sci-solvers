@@ -15,6 +15,9 @@ RDMs the same way. They differ only in the eigensolver behind `_diagonalize`.
 
 ## Shared behaviour
 
+Method papers and upstream code are linked for each backend in the
+[solver list](../../README.md#general-algebra-solvers-multi-root).
+
 - **Complex Hermitian integrals** (SOC / GHF / k-point) build a complex operator
   (`HermitianOperator` in `mode="tpb"`, a complex `PairCIProblem` in `mode="gdb"`); a
   **scalar** `nelec` selects the spinless spin-orbital path. Complex is dispatched only for

@@ -82,7 +82,7 @@ class TorchSCISolver(EnergyCalculatorBase):
             devices: Opt into single-node, multi-GPU **batch-parallel**
                 dispatch by passing a list of CUDA devices, e.g.
                 ``["cuda:0", "cuda:1"]``. Each SQD subspace (batch) is then
-                diagonalized on its own GPU via a thread-pool fan-out. Speedup
+                diagonalized on its own GPU via a persistent process pool. Speedup
                 is bounded by ``min(num_batches, len(devices))``: it is near-
                 linear only when ``num_batches >= len(devices)`` and roughly
                 divisible by it (an awkward remainder leaves GPUs idle in the
@@ -95,9 +95,8 @@ class TorchSCISolver(EnergyCalculatorBase):
                 opt-in only: passing complex ``hcore``/``eri`` to
                 :meth:`sci_solver_callable_eigen_states` while this stays at
                 its real default raises rather than silently dropping the
-                imaginary part. Complex dtype forces the underlying matvec
-                onto the portable ``"batched"`` backend even on
-                ``device="cuda"`` (the Triton kernel is real-only); see
+                imaginary part. The underlying engine selects the supported
+                arithmetic for the dtype, basis and device; see
                 ``torch_sci_solver.torch_impl.qiskit_adapter.TorchSCISolver``'s
                 ``matvec_impl`` docs.
             davidson_block_size: Davidson subspace size — vectors accumulated
@@ -222,8 +221,6 @@ class TorchSCISolver(EnergyCalculatorBase):
                 (spinless — see above).
             spin_sq: Target value for total spin squared (S²). Spatial path
                 only; rejected on the spinless path.
-            shift: Strength of the spin-penalty shift (only effective
-                when ``spin_sq`` is set).
             max_davidson_iters: Outer Davidson restart count for this call.
                 Defaults to the solver's own ``max_davidson_iters`` (set at
                 construction) when omitted — pass it only to override for a

@@ -9,6 +9,7 @@ Jump to: &nbsp;
 [Main features](#main-features) &nbsp;·&nbsp;
 [Install](#install) &nbsp;·&nbsp;
 [Usage](#usage) &nbsp;·&nbsp;
+[Distributed GPU solving](#feature-distributed) &nbsp;·&nbsp;
 [Tuning and memory](#tuning-and-memory) &nbsp;·&nbsp;
 [Precision](#precision) &nbsp;·&nbsp;
 [Console script](#console-script) &nbsp;·&nbsp;
@@ -21,9 +22,9 @@ Jump to: &nbsp;
 Click a feature to jump to a short code example.
 
 - [GPU acceleration (`device="cuda"`)](#feature-gpu)
-- [Multi-GPU on one node (`devices=[...]`)](#feature-multi-gpu)
+- [Distributed diagonalization — one subspace across GPUs (`distributed=...`)](#feature-distributed)
+- [Multi-GPU independent batches (`devices=[...]`)](#feature-multi-gpu)
 - [Apple MPS (`device="mps"`)](#feature-mps)
-- [Distributed state vector and checkpoint/restart (`distributed=...`)](#feature-distributed)
 - [TPB — tensor product basis (`mode="tpb"`, Cartesian product)](#feature-tpb)
 - [GDB — general determinant basis (`mode="gdb"`, explicit determinant list)](#feature-gdb)
 - [Complex integrals (`dtype=torch.complex128`)](#feature-complex-integrals)
@@ -75,6 +76,16 @@ pip install -e "packages/torch-sci-solver[sqd]"    # SQD loop integration
 
 ## Usage
 
+**For one large subspace, use [distributed GPU diagonalization](#feature-distributed).**
+The GPUs cooperate on the same eigenproblem. For many independent subspaces,
+use `devices=[...]` to run separate batches in parallel.
+
+| Setting | GPU work |
+|---|---|
+| `device="cuda"` | One GPU diagonalizes each subspace. |
+| **`distributed={...}`** | **Multiple GPUs share one subspace's Davidson vectors and matrix-vector work.** |
+| `devices=["cuda:0", "cuda:1", ...]` | Each GPU diagonalizes an independent batch. |
+
 Engine only (no qiskit dependency):
 
 ```python
@@ -101,6 +112,70 @@ result = diagonalize_fermionic_hamiltonian(
 
 Within sci-solvers, the usual entry point is `create_solver("torch_sci", ...)`; see
 [`docs/solvers/torch_sci.md`](../../docs/solvers/torch_sci.md).
+
+<a id="feature-distributed"></a>
+### Distributed GPU diagonalization (one subspace across GPUs)
+
+`distributed=...` partitions the Davidson state vectors and matrix-vector work
+across ranks, allowing a single subspace to grow beyond one GPU's memory.
+Integrals and some lookup data remain replicated, so usable capacity does not
+scale exactly with the GPU count. TPB, GDB and spinless bases support this path,
+with real or complex integrals and single or multiple roots.
+
+For example, solve one TPB subspace on eight GPUs with FP32 arithmetic and
+Davidson storage. Assume `hcore`, `eri`, `norb`, `nelec`, `strs_a` and `strs_b`
+are already loaded. Run this from a Python script with a `__main__` guard:
+the solver launches one worker process per GPU automatically.
+
+```python
+import torch
+from torch_sci_solver import make_torch_sci_solver
+
+if __name__ == "__main__":
+    solver = make_torch_sci_solver(
+        mode="tpb",
+        dtype=torch.float32,
+        davidson_dtype=torch.float32,
+        davidson_block_size=4,
+        distributed={
+            "world_size": 8,
+            "backend": "nccl",
+            "device_ids": list(range(8)),
+            "matvec": "local",
+            "tile": "auto",
+        },
+    )
+    results = solver([(strs_a, strs_b)], hcore, eri, norb, nelec)
+    print(results[0].states[0].energy)  # Electronic ground-state energy.
+    solver.close()
+```
+
+For TPB, the subspace dimension is `len(strs_a) * len(strs_b)`. For GDB, set
+`mode="gdb"` and pass parallel length-N alpha/beta arrays, one pair per determinant.
+`distributed=True` selects all visible CUDA GPUs when there are at least two;
+`distributed` and `devices` are mutually exclusive. Workers persist across calls
+until `solver.close()`.
+
+See the [TPB/GDB capacity and timing summary](../../README.md#torchscisolver-distributed-diagonalization-one-subspace-across-gpus)
+and [distributed guide](../../docs/distributed_state_vector.md) for memory budgets,
+GPU layouts, multi-node launches and checkpoint/restart. Checkpointing for TPB/GDB
+uses `checkpoint_dir`, `checkpoint_every` and `checkpoint_resume` inside `distributed`.
+The [engine API](../../docs/api/torch_sci_solver/torch_impl/qiskit_adapter.md)
+documents the full constructor and return types.
+
+### Multi-GPU independent batches
+
+Use `devices` when each subspace fits on one GPU and you want to diagonalize
+several batches concurrently:
+
+```python
+solver = make_torch_sci_solver(devices=["cuda:0", "cuda:1"])
+```
+
+Each batch stays on one GPU; this does not increase the capacity of one solve.
+See the [batch-parallel example](#feature-multi-gpu) for scheduling details.
+
+### Lower-level building blocks
 
 Lower-level building blocks, for a single diagonalization without the recovery loop
 (`I0, I1, I2` from `torch_sci_solver.sbd_ref.setup_integrals_from_pyscf_h1_eri`):
@@ -203,6 +278,11 @@ solver = make_torch_sci_solver(device="cuda")  # or "cpu"; Triton auto-selected 
 <a id="feature-multi-gpu"></a>
 ### Multi-GPU on one node (batch-parallel)
 
+Each subspace must fit on one GPU; this mode does not pool GPU memory. For a
+single larger subspace, use the [distributed state vector](#feature-distributed).
+The maximum dimension depends on the basis, precision, Davidson size and available
+memory; see [capacity guidance](../../docs/distributed_state_vector.md#9-capacity-and-memory).
+
 ```python
 solver = make_torch_sci_solver(devices=["cuda:0", "cuda:1"])
 # Each subspace is diagonalized on its own GPU by a persistent one-process-per-GPU
@@ -220,30 +300,6 @@ solver = make_torch_sci_solver(device="mps", dtype=torch.float32)
 # MPS has no float64/complex128: pass float32 (or complex64 for a complex H).
 # `matvec_impl="triton"` and `distributed=` are rejected; `davidson_tolerance`
 # below 1e-5 is raised to that floor with a warning.
-```
-
-<a id="feature-distributed"></a>
-### Distributed state vector / checkpoint-restart
-
-```python
-solver = make_torch_sci_solver(
-    distributed={
-        "world_size": 2,
-        "backend": "nccl",  # "nccl" for CUDA ranks, "gloo" for CPU ranks
-        "device_ids": [0, 1],
-        "persistent": True,  # default: ranks stay up across solver calls
-        "matvec": "local",  # owner-computes; "replicated" is the fallback
-        "tile": "auto",  # 2-D tile grid: "auto" | "force" | [p_a, p_b]
-        # "checkpoint_dir": "/path/to/ckpt",  # periodic Davidson checkpoint/restart
-        # "checkpoint_every": 50,             # Davidson iterations between writes
-        # "checkpoint_resume": "auto",        # "auto" | "off" | "require"
-    },
-)
-# TPB, GDB and spinless bases, real or complex, single- or multi-root.
-# `distributed=True` uses all visible CUDA devices (NCCL) when there are at
-# least two, else the launcher's WORLD_SIZE. `devices=` and `distributed=`
-# are mutually exclusive. Checkpointing is TPB/GDB only.
-# See ../../docs/distributed_state_vector.md.
 ```
 
 <a id="feature-tpb"></a>

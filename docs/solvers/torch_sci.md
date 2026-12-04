@@ -1,12 +1,14 @@
-# `torch_sci` — the torch batched-matvec solver
+# TorchSCISolver
 
 `create_solver("torch_sci", ...)` → `TorchSCISolver`
 (`src/sci_solvers/energy_solvers/torch_sci_solver.py`). Wraps the `torch_sci_solver`
 package's matvec + Davidson + RDM stack.
 
-This is the solver for **large active spaces**: the batched matvec runs on GPU by
-default and is the fastest inner diagonalizer here, it scales to multiple GPUs on one
-node, and it is the only solver with a basis-mode choice.
+The native PyTorch/Triton solver supports CPU, GPU and distributed diagonalization
+with TPB, GDB and spinless bases. See the
+[Python API](../api/sci_solvers/energy_solvers/torch_sci_solver.md) for the wrapper
+signature and the [standalone engine API](../api/torch_sci_solver/torch_impl/qiskit_adapter.md)
+for all constructor options, input/output types and docstrings.
 
 ## Features
 
@@ -294,10 +296,17 @@ also record device, library versions, precision, tolerance, matvec counts and nu
 errors. These are measurements, with no hardware-dependent speed assertions; they
 are not repeated, warmed-up performance benchmarks.
 
-## Multi-GPU
+## Distributed diagonalization (one subspace across GPUs)
+
+`distributed=...` partitions one subspace's Davidson vectors and matrix-vector work
+across GPU ranks. See the [distributed guide](../distributed_state_vector.md) for
+layouts and memory, and the [landing-page example](../../README.md#torchscisolver-distributed-diagonalization-one-subspace-across-gpus)
+for the eight-A100 FP32 setup, TPB capacity and completed GDB timings.
+
+## Multi-GPU (independent batches)
 
 `devices=["cuda:0", "cuda:1", ...]` dispatches each SQD subspace (batch) to its own GPU
-via a thread-pool fan-out — no cross-GPU communication, since the batches are
+via a persistent process pool — no cross-GPU communication, since the batches are
 independent. Speedup is bounded by `min(num_batches, len(devices))` and near-linear only
 when `num_batches` ≥ and is roughly divisible by `len(devices)`; an awkward remainder
 leaves GPUs idle in the last wave, and `num_batches=1` sees no speedup. A single large

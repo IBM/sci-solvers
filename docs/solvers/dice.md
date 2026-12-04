@@ -12,6 +12,11 @@ heat-bath selector.
 
 ## Features
 
+([Holmes et al., 2016, J. Chem. Theory Comput.](https://doi.org/10.1021/acs.jctc.6b00407);
+[Sharma et al., 2017, J. Chem. Theory Comput.](https://doi.org/10.1021/acs.jctc.6b01028));
+see [code](https://github.com/caleb-johnson/Dice) and
+[wrapper](https://github.com/Qiskit/qiskit-addon-dice-solver).
+
 | feature | support |
 |---|---|
 | complex integrals | no |

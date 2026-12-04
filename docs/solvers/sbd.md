@@ -13,6 +13,10 @@ only**.
 
 ## Features
 
+([Doi et al., 2026, arXiv](https://arxiv.org/abs/2601.16637));
+see [code](https://github.com/r-ccs-cms/sbd) and
+[bindings](https://github.com/Qiskit/sbd-eigensolver-python).
+
 | feature | support |
 |---|---|
 | complex integrals | no |
