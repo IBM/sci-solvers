@@ -162,6 +162,12 @@ def test_batched_solve_keeps_move_discovery_and_components_on_torch(
     )[0].states[0]
     assert state.state == "converged"
     assert state.energy == pytest.approx(1.0 if spinless else 2.0, abs=1e-12)
-    assert "certificate" in calls and "edge_forest" in calls
+    if spinless:
+        assert "certificate" in calls and "edge_forest" in calls
+    else:
+        # A full Cartesian product with connected halves is proven on the
+        # string forests, so the pair-level certificate/forest analysis is
+        # skipped; the per-half label pass still runs on Torch.
+        assert "graph_block_labels" in calls
     if not spinless:
         assert "_single_moves" in calls and "_double_moves" in calls

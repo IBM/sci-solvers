@@ -136,6 +136,29 @@ controls alpha–beta swap projection. Spin penalties and S² measurements are
 unavailable for spinless inputs, which have no alpha/beta partition.
 In TPB/GDB, full RDMs and spin diagnostics are ground-state only.
 
+### Collinear spinless bases reuse the pair engine
+
+A flat basis whose determinants split at `nmo // 2` into constant up/down half
+occupations, under a Hamiltonian that conserves both half-spin counts (no
+spin-flip one-/two-body terms), is exactly an `(α, β)` pair list over the two
+halves. For those problems the solver **auto-routes the subspace through the
+GDB pair engine** and converts the eigenvector back: the halves become
+`(α, β)`, the integrals are re-indexed from the `[up | down]` block layout onto
+the pair engine's interleaved layout, and a per-determinant sign bridges the two
+Slater-determinant conventions. This inherits the pair engine's deduplicated
+same-spin excitation enumeration (once per unique string, not once per
+determinant) and its Triton block kernels, which the flat enumerator does not
+use.
+
+The gate is conservative and silent on failure, so a genuinely spinless
+(SOC / spin-flip) or non-collinear problem keeps the flat path unchanged. The
+route is also skipped for `compute_full_rdm` and `compute_spin_squared` requests
+and for caller `init_vectors` in this release; those fall back to the flat
+engine. An internal per-process override (`solver._spinless_collinear = "off"`,
+used by the tests and the A/B benchmark) forces the flat path; it is not part of
+the public API. The bridge lives in
+`torch_sci_solver.torch_impl.spinless_pair_bridge`.
+
 ## Warm start from a previous state (`init_vectors`)
 
 Use `project_init_vector` to map a previous state's amplitudes onto the new basis,
