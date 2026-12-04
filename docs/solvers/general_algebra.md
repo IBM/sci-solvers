@@ -14,8 +14,11 @@ from sci_solvers.hamiltonian import HamiltonianData
 ham = HamiltonianData.from_fcidump("FCIDUMP")
 solver = create_solver("arpack", symmetrize_spin=False, hamiltonian=ham, mode="gdb", nroots=3)
 results = solver.sci_solver_callable_eigen_states(
-    [(strs_a, strs_b)], ham.hcore, ham.eri,
-    ham.num_orbitals, (ham.num_elec_a, ham.num_elec_b),
+    [(strs_a, strs_b)],
+    ham.hcore,
+    ham.eri,
+    ham.num_orbitals,
+    (ham.num_elec_a, ham.num_elec_b),
 )
 energies = [root.energy for root in results[0].states]
 ```

@@ -116,9 +116,7 @@ To keep FP64 arithmetic with FP32 Davidson storage:
 import torch
 from torch_sci_solver import make_torch_sci_solver
 
-solver = make_torch_sci_solver(
-    device="cuda", dtype=torch.float64, davidson_dtype=torch.float32
-)
+solver = make_torch_sci_solver(device="cuda", dtype=torch.float64, davidson_dtype=torch.float32)
 ```
 
 ## Tuning and memory

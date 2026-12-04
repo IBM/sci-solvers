@@ -117,10 +117,15 @@ from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData
 
 ham = HamiltonianData.from_fcidump("FCIDUMP")
-solver = create_solver("torch_sci", symmetrize_spin=False, hamiltonian=ham, nroots=4, davidson_block_size=20)
+solver = create_solver(
+    "torch_sci", symmetrize_spin=False, hamiltonian=ham, nroots=4, davidson_block_size=20
+)
 results = solver.sci_solver_callable_eigen_states(
-    [(strs_a, strs_b)], ham.hcore, ham.eri,
-    ham.num_orbitals, (ham.num_elec_a, ham.num_elec_b),
+    [(strs_a, strs_b)],
+    ham.hcore,
+    ham.eri,
+    ham.num_orbitals,
+    (ham.num_elec_a, ham.num_elec_b),
 )
 energies = [root.energy for root in results[0].states]
 ```
@@ -147,7 +152,12 @@ init_vectors = [
     for strings in ci_strs_batches
 ]
 results = solver.sci_solver_callable_eigen_states(
-    ci_strs_batches, hcore, eri, norb, nelec, init_vectors=init_vectors,
+    ci_strs_batches,
+    hcore,
+    eri,
+    norb,
+    nelec,
+    init_vectors=init_vectors,
 )
 ```
 

@@ -79,9 +79,7 @@ from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.fulqrum_ramps import ramps_expand
 
 strs_a, strs_b = ramps_expand(hcore, eri, core_a, core_b, energy, tol=1e-6, max_recursion=1)
-solver = create_solver(
-    "arpack", mode="gdb", hamiltonian_backend="fulqrum", symmetrize_spin=False
-)
+solver = create_solver("arpack", mode="gdb", hamiltonian_backend="fulqrum", symmetrize_spin=False)
 results = solver.sci_solver_callable([(strs_a, strs_b)], hcore, eri, norb, nelec)
 ```
 

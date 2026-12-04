@@ -176,7 +176,9 @@ from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData
 
 ham = HamiltonianData.from_fcidump("FCIDUMP")
-solver = create_solver("torch_sci", symmetrize_spin=False, devices=["cuda:0", "cuda:1"], hamiltonian=ham)
+solver = create_solver(
+    "torch_sci", symmetrize_spin=False, devices=["cuda:0", "cuda:1"], hamiltonian=ham
+)
 ```
 
 Each subspace must fit on one GPU. This setting parallelizes batches; use

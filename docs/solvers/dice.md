@@ -18,7 +18,9 @@ from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData
 
 ham = HamiltonianData.from_fcidump("FCIDUMP")
-solver = create_solver("dice", symmetrize_spin=False, hamiltonian=ham, nroots=1, mpirun_options="-n 16")
+solver = create_solver(
+    "dice", symmetrize_spin=False, hamiltonian=ham, nroots=1, mpirun_options="-n 16"
+)
 results = solver.compute_energy(ci_strs_batches=[(strs_a, strs_b)])
 ```
 
