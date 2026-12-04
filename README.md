@@ -1,5 +1,10 @@
 # sci-solvers
 
+[![CI](https://github.com/IBM/sci-solvers/actions/workflows/ci.yml/badge.svg)](https://github.com/IBM/sci-solvers/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-Zensical-blue)](https://ibm.github.io/sci-solvers/)
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://github.com/IBM/sci-solvers/blob/main/pyproject.toml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 Selected configuration interaction (SCI) eigensolvers behind one interface. Given sampled
 electronic configurations (for example from a quantum computer, in
 [sample-based quantum diagonalization](https://github.com/Qiskit/qiskit-addon-sqd)), each
@@ -7,6 +12,12 @@ solver diagonalizes the molecular Hamiltonian projected onto that subspace. The 
 wraps external diagonalizers, provides native CPU/GPU solvers, and ships build recipes for
 the external binaries. Every solver plugs into `qiskit-addon-sqd`'s SQD loop as its
 `sci_solver`, or can be called standalone on CI-string batches.
+
+**⚡ [TorchSCISolver](packages/torch-sci-solver/README.md)** is our native PyTorch/Triton
+solver for CPU, GPU and distributed diagonalization. Start with its feature examples,
+or browse the [documentation](https://ibm.github.io/sci-solvers/) and
+[Python API reference](https://ibm.github.io/sci-solvers/api/).
+**Please [cite our paper](#citation) if you use the library.**
 
 ## Installation
 
@@ -23,120 +34,157 @@ Optional backends are extras, e.g. `uv sync --extra fulqrum`, `--extra sbd`, or
 run an external binary (Dice, EVSL) need it built first; see
 [`scripts/energy_solvers/README.md`](scripts/energy_solvers/README.md).
 
-## Supported solvers:
+## Supported solvers
 
-* pyscf
-* torch_sci_solver - "homegrown" torch sci solver, based on torch, supports both GPU and CPU; `mode="tpb"` (Cartesian product, default) or `mode="gdb"` (explicit determinant list) — see [TPB vs GDB](#torch_sci-basis-modes-tpb-vs-gdb)
-* SBD - based on https://github.com/r-ccs-cms/sbd
-* DICE - based on https://github.com/Qiskit/qiskit-addon-dice-solver python wrapper and C binary from https://github.com/caleb-johnson/Dice.git
-* general-algebra family - `arpack`, `davidson`, `lobpcg`, `primme`, `slepc`, `evsl`, `pyscf_davidson`: consistent multi-root (ground + excited states) support behind one shared reduction — see [general-algebra solvers](docs/solvers/general_algebra.md)
-* fulqrum - not a separate solver: an alternative Hamiltonian builder for the general-algebra solvers (`create_solver("arpack", hamiltonian_backend="fulqrum", ...)`), based on https://github.com/qiskit-community/fulqrum. CPU-only; TPB, GDB and spinless; real and complex integrals; much faster than the default builder. Install with `uv sync --extra fulqrum` (compiles locally; on macOS, prefix it with `CXX="$PWD/scripts/energy_solvers/clang_omp.sh"`, or use `pixi install -e fulqrum`) — see [fulqrum backend](docs/solvers/fulqrum.md)
+* **TorchSCISolver** (`torch_sci`) — our native PyTorch/Triton solver for CPU,
+  GPU and distributed diagonalization, with TPB and GDB bases; see
+  [features](packages/torch-sci-solver/README.md),
+  [API](https://ibm.github.io/sci-solvers/api/sci_solvers/energy_solvers/torch_sci_solver/)
+  and [code](src/sci_solvers/energy_solvers/torch_sci_solver.py).
+* **PySCF** (`pyscf`) — the selected-CI reference solver
+  ([Sun et al., 2020, J. Chem. Phys.](https://doi.org/10.1063/5.0006074));
+  see [code](https://github.com/pyscf/pyscf).
+* **SBD** (`sbd`) — RIKEN's selected-basis diagonalizer
+  ([Doi et al., 2026, arXiv](https://arxiv.org/abs/2601.16637));
+  see [code](https://github.com/r-ccs-cms/sbd) and
+  [Python bindings](https://github.com/Qiskit/sbd-eigensolver-python).
+* **Dice** (`dice`) — heat-bath CI
+  ([Holmes et al., 2016, J. Chem. Theory Comput.](https://doi.org/10.1021/acs.jctc.6b00407);
+  [Sharma et al., 2017, J. Chem. Theory Comput.](https://doi.org/10.1021/acs.jctc.6b01028));
+  see [code](https://github.com/caleb-johnson/Dice) and
+  [Qiskit wrapper](https://github.com/Qiskit/qiskit-addon-dice-solver).
+* **Truncated Davidson** (`truncated_davidson`) — our sparse selected-CI implementation
+  of the Davidson method ([Davidson, 1975, J. Comput. Phys.](https://doi.org/10.1016/0021-9991(75)90065-0));
+  see [code](src/sci_solvers/energy_solvers/truncated_davidson_solver) and
+  [guide](docs/solvers/truncated_davidson.md).
+* **General-algebra solvers** — **ARPACK**, **Davidson**, **LOBPCG**, **PRIMME**,
+  **SLEPc**, **EVSL** and **PySCF Davidson**, with a shared Hamiltonian reduction
+  and multi-root interface. Method references and code are listed below.
+* **Fulqrum** — an alternative CPU Hamiltonian builder for the general-algebra solvers,
+  supporting TPB, GDB and spinless systems with real or complex integrals.
+  Select it with `hamiltonian_backend="fulqrum"` and install with `uv sync --extra fulqrum`;
+  see [code](https://github.com/qiskit-community/fulqrum) and
+  [guide](docs/solvers/fulqrum.md).
 
-### general-algebra solvers (multi-root)
+### General-algebra solvers (multi-root)
 
-Each of `arpack`, `davidson`, `lobpcg`, `primme`, `slepc`, `evsl`, `pyscf_davidson` is a
-standalone solver name passed straight to `create_solver(name, nroots=k, ...)` — there is no
-separate wrapper solver to select an eigensolver through. Raising `nroots` diagonalizes each
-sampled CI subspace for the lowest `k` roots. The standard `sci_solver_callable` hands
-qiskit-addon-sqd each batch's ground state; call `sci_solver_callable_eigen_states(...)`
-instead to get one `EigenStates` per batch — a list of `SCIResult` roots (ascending energy,
-`states[0]` is the ground state) with per-root energies, amplitudes, and occupancies.
+Use `create_solver(name, nroots=k, ...)` to request the lowest `k` roots.
+Read all roots with `sci_solver_callable_eigen_states(...)`; the SQD convenience
+interface returns the ground state of each batch.
 
-* `arpack` - `scipy.sparse.linalg.eigsh`, matrix-free over the fast torch matvec;
-  fastest dependency-free option
-* `davidson` - block Davidson, also matrix-free and dependency-free
-* `lobpcg` - `scipy.sparse.linalg.lobpcg` with a diagonal preconditioner, also matrix-free
-* `pyscf_davidson` - PySCF fixed-space Davidson; native multi-root, but uses PySCF's own
-  (slower) matvec so it lags `arpack`/`lobpcg` at large `norb`
-* `slepc` - SLEPc EPS via slepc4py — needs `uv sync --extra slepc`. For a **complex**
-  Hermitian operator this also requires a PETSc built with complex scalars: PETSc fixes its
-  scalar type at build time, and the default `petsc` wheel is real-scalar, so `slepc` raises
-  on a complex problem there. Use `arpack`/`lobpcg`/`davidson`/`primme` for complex work
-  unless you have a complex-scalar PETSc build.
-* `primme` - PRIMME Davidson/JDQMR — needs `uv sync --extra primme`
-* `evsl` - EVSL polynomial/rational-filter Lanczos, for *interval* eigenvalues rather than
-  the lowest `nroots` — needs a locally built `libevsl` (see `scripts/energy_solvers/README.md`)
+* **ARPACK** (`arpack`) — SciPy's matrix-free `eigsh`
+  ([Lehoucq et al., 1998, SIAM](https://doi.org/10.1137/1.9780898719628);
+  [Virtanen et al., 2020, Nature Methods](https://doi.org/10.1038/s41592-019-0686-2));
+  see [code](https://github.com/opencollab/arpack-ng) and
+  [SciPy interface](https://github.com/scipy/scipy).
+* **Davidson** (`davidson`) — our matrix-free block-Davidson implementation
+  ([Davidson, 1975, J. Comput. Phys.](https://doi.org/10.1016/0021-9991(75)90065-0));
+  see [code](src/sci_solvers/energy_solvers/general_algebra_solvers/davidson.py).
+* **LOBPCG** (`lobpcg`) — SciPy's block eigensolver with a diagonal preconditioner
+  ([Knyazev, 2001, SIAM J. Sci. Comput.](https://doi.org/10.1137/S1064827500366124));
+  see [code](https://github.com/scipy/scipy).
+* **PySCF Davidson** (`pyscf_davidson`) — PySCF's fixed-space Davidson with native
+  multi-root support ([Sun et al., 2020, J. Chem. Phys.](https://doi.org/10.1063/5.0006074));
+  see [code](https://github.com/pyscf/pyscf).
+* **SLEPc** (`slepc`) — distributed eigensolvers through `slepc4py`
+  ([Hernández et al., 2005, ACM Trans. Math. Softw.](https://doi.org/10.1145/1089014.1089019));
+  see [code](https://github.com/slepc/slepc). Install with `uv sync --extra slepc`.
+  Complex Hermitian problems require PETSc built with complex scalars.
+* **PRIMME** (`primme`) — preconditioned Davidson/JDQMR
+  ([Stathopoulos and McCombs, 2010, ACM Trans. Math. Softw.](https://doi.org/10.1145/1731022.1731031));
+  see [code](https://github.com/primme/primme). Install with `uv sync --extra primme`.
+* **EVSL** (`evsl`) — filtered Lanczos for interval eigenvalues
+  ([Li et al., 2019, SIAM J. Sci. Comput.](https://doi.org/10.1137/18M1170935));
+  see [code](https://github.com/eigs/EVSL). Requires a locally built `libevsl`;
+  see [build instructions](scripts/energy_solvers/README.md).
 
 Install all external backends at once with `uv sync --extra external-solvers`.
 
-**Hamiltonian backend.** All of these except `pyscf_davidson` accept
-`hamiltonian_backend="fulqrum"`, which builds each batch's projected Hamiltonian with
-fulqrum instead of the torch kernel; the eigensolver and everything downstream are
-unchanged. It needs `uv sync --extra fulqrum` and runs on CPU only (a GPU `device` warns
-and falls back to CPU, or raises with `device_fallback="raise"`). Its tests skip
-without the extra (CI included); run them with `uv run --extra fulqrum pytest -rs ...`.
-See [docs/solvers/fulqrum.md](docs/solvers/fulqrum.md).
+The general-algebra solvers share a Hamiltonian interface and support multi-root
+solving. See the [guide](docs/solvers/general_algebra.md) for basis modes,
+spin projection and optional backends.
 
-**Spin projection.** Pass `spin_sq=<target>` (e.g. `0.0` for a singlet) to any of these
-solvers. `pyscf_davidson` projects natively via PySCF's `fix_spin_`; every other solver is
-wrapped automatically in a filter that oversolves and keeps roots whose ⟨S²⟩ matches the
-target. Prefer `pyscf_davidson` when the target sector sits deep in the spectrum, where the
-filter would need a large oversample to reach it.
+### TorchSCISolver basis modes: TPB vs GDB
 
-See [docs/solvers/general_algebra.md](docs/solvers/general_algebra.md) for the full feature
-matrix (complex Hermitian support, RDMs, GDB basis mode) across all seven.
+- **TPB** (`mode="tpb"`, default): independent alpha and beta string sets define
+  their Cartesian product, of dimension `len(strs_a) * len(strs_b)`.
+- **GDB** (`mode="gdb"`): parallel arrays define explicit determinant pairs
+  `(strs_a[i], strs_b[i])`, of dimension `len(strs_a)` after deduplication.
 
+For GDB, preserve the alpha/beta pairing. `bitstring_matrix_to_ci_strs` deduplicates
+spin sets independently and is intended for TPB. Use
+`torch_sci_solver.diagonalize_fermionic_hamiltonian_pairs` for a GDB SQD loop.
+See the [solver guide](docs/solvers/torch_sci.md) for input formats and options.
 
-### torch_sci basis modes: TPB vs GDB
+### TorchSCISolver distributed diagonalization (one subspace across GPUs)
 
-`torch_sci` takes `mode="tpb"` (default) or `mode="gdb"`, which decide what subspace a
-batch of CI strings defines:
+With `distributed=...`, the GPUs cooperate on **one large subspace**: Davidson
+vectors and matrix-vector work are partitioned across ranks. This increases the
+size of an individual diagonalization. It differs from `devices=[...]`, which
+assigns independent batches to separate GPUs.
 
-* **TPB** — *tensor product basis*, the historical behaviour. `(strs_a, strs_b)` are two
-  independent per-spin sets and the basis is their full **Cartesian product**, of
-  dimension `len(strs_a) * len(strs_b)`. Every α string is paired with every β string,
-  including combinations never sampled.
-* **GDB** — *general determinant basis*. `(strs_a, strs_b)` are **parallel length-N
-  lists**: index `i` is the single determinant `(strs_a[i], strs_b[i])`, and the basis
-  dimension is N. No expansion.
+Single-node size and runtime summary:
 
-The same measurement data therefore gives very different subspaces — 1,000 sampled
-determinants become ~1e6 under TPB and stay 1,000 under GDB.
+| Basis | Subspace dimension | Runtime |
+|---|---|---|
+| **TPB** | **1 billion** | **≈30 min** |
+| **GDB** | **300 million** | **≈13 h** |
 
-See [Example usage](#example-usage) for how to select GDB. Three things to know:
+TPB uses a conservative rounded Davidson time; GDB reports the full solver call.
 
-* **Do not feed GDB the output of `bitstring_matrix_to_ci_strs`** (nor
-  `compute_energy(bitstring_matrix_batches=...)`, which calls it). That helper dedups each
-  spin independently, so GDB would read per-spin-unique arrays as parallel pairs — a
-  different, wrong subspace, silently. Extract the α and β halves of each measured
-  bitstring yourself and pass those length-N arrays. For the same reason GDB is not a
-  drop-in for `qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian`; use
-  `torch_sci_solver.diagonalize_fermionic_hamiltonian_pairs` for a GDB outer loop.
-* **GDB returns a flat `PairSCIState`**, whose `amplitudes` is `(N,)`. Anything that
-  reshapes amplitudes to 2-D needs adjusting.
-* **`gdb_kwargs={"budget_bytes": ...}`** caps the scratch memory used while GDB re-derives
-  which determinants interact (TPB gets that from index arithmetic and needs no such
-  knob). `None` auto-sizes: a slice of free VRAM on CUDA, a small fixed value on CPU.
-  Raise it on a large GPU; lower it if memory is tight. On NVIDIA CUDA,
-  `matvec_impl="auto"` selects Triton for real FP32/FP64 GDB. Eligible blocks use
-  fused singles and doubles factor construction, with bounded Triton move discovery
-  and exact connectivity checks. The diagonal and αβ arithmetic keep their existing
-  paths; complex GDB keeps its batched default.
+-**Hardware and system:** 8 **NVIDIA A100-SXM4-80GB** GPUs, ground state of
+transition-metal complex **molecule 751** from the
+[benchmark dataset](https://zenodo.org/records/23042438): 60 spatial orbitals
+(120 bits), a real Hamiltonian and **41α + 41β electrons**. Bases were generated
+from Hartree–Fock excitation levels. GDB used FP32 arithmetic and Davidson storage;
+TPB used FP64 arithmetic and FP32 Davidson storage.
+See the [distributed guide](docs/distributed_state_vector.md#capacity-and-memory)
+for settings and memory guidance.
 
-
-
-### torch_sci multi-GPU (single node, batch-parallel)
-
-`torch_sci` can spread an SQD iteration's subspace batches across multiple GPUs on one
-node. Pass a list of CUDA devices as `devices=`:
+To distribute one TPB subspace across eight GPUs, save the following as `solve.py`
+and launch it with `torchrun --standalone --nproc-per-node=8 solve.py`.
+`ci_strings.npz` contains the alpha and beta arrays `strs_a` and `strs_b`.
 
 ```python
+import numpy as np
+import torch
+
+from sci_solvers.energy_solvers.factory import create_solver
+from sci_solvers.hamiltonian import HamiltonianData
+
+ham = HamiltonianData.from_fcidump("FCIDUMP")
+basis = np.load("ci_strings.npz")
 solver = create_solver(
-    "torch_sci", symmetrize_spin=True, devices=["cuda:0", "cuda:1"], hamiltonian=ham
+    "torch_sci",
+    symmetrize_spin=False,
+    hamiltonian=ham,
+    mode="tpb",
+    dtype=torch.float32,
+    davidson_dtype=torch.float32,
+    davidson_block_size=4,
+    distributed={"world_size": 8, "backend": "nccl"},
 )
-# or directly: make_torch_sci_solver(devices=["cuda:0", "cuda:1"])
+results = solver.compute_energy(ci_strs_batches=[(basis["strs_a"], basis["strs_b"])])
 ```
 
-Each subspace (batch) is diagonalized on its own GPU via a thread-pool fan-out; the
-subspaces are independent, so no cross-GPU communication is needed. This parallelizes the
-**batch** axis only — a single large diagonalization still runs on one GPU.
+The solver uses the launcher's ranks; rank 0 receives the results.
 
-Speedup is bounded by `min(num_batches, len(devices))` and is near-linear only when
-`num_batches >= len(devices)` **and** roughly divisible by it. An awkward remainder leaves
-GPUs idle in the final wave (e.g. 5 batches on 4 GPUs ≈ 2.5×, not 5×), and `num_batches=1`
-sees no speedup at all. `devices=None` (default) keeps single-device behaviour; `device=`
-is ignored when `devices=` is set.
+### TorchSCISolver multi-GPU (single node, batch-parallel)
 
+Use `devices` to diagonalize independent batches on separate GPUs:
+
+```python
+from sci_solvers.energy_solvers.factory import create_solver
+from sci_solvers.hamiltonian import HamiltonianData
+
+ham = HamiltonianData.from_fcidump("FCIDUMP")
+solver = create_solver(
+    "torch_sci", symmetrize_spin=False, devices=["cuda:0", "cuda:1"], hamiltonian=ham
+)
+```
+
+Each subspace must fit on one GPU. This setting parallelizes batches; use
+`distributed` to share a single large subspace across GPUs.
 
 ## Example usage
 
@@ -151,21 +199,10 @@ from torch_sci_solver.shots import load_shots_bit_array
 from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData
 
-# 1. Hamiltonian
 ham = HamiltonianData.from_fcidump("path/to/FCIDUMP")
-
-# 2. Solver: the factory picks TorchSCISolver and forwards kwargs to its __init__.
-# Default mode="tpb". For GDB pass mode="gdb" (and optionally
-# gdb_kwargs={"budget_bytes": ...}), then call solver.compute_energy(
-# ci_strs_batches=[(strs_a, strs_b)]) with parallel arrays where strs_a[i], strs_b[i]
-# form determinant i, or run torch_sci_solver.diagonalize_fermionic_hamiltonian_pairs
-# as the outer loop instead of step 4 (see "TPB vs GDB" above).
 solver = create_solver("torch_sci", symmetrize_spin=True, device="cuda", hamiltonian=ham)
-
-# 3. Measured bitstrings -> BitArray (a pickled dict of bitstring -> count, or .npz)
 bit_array = load_shots_bit_array("path/to/shots.pkl")
 
-# 4. qiskit-addon-sqd's outer SQD loop, with our solver as sci_solver
 result = diagonalize_fermionic_hamiltonian(
     one_body_tensor=ham.hcore,
     two_body_tensor=ham.eri,
@@ -219,6 +256,12 @@ uv run mypy
 `scripts/local_ci.sh --gpu` also runs the GPU, sbd and slow tests that CI skips (it needs an
 NVIDIA GPU and the NVIDIA HPC SDK).
 
+Preview the documentation locally (only the docs dependencies are installed):
+
+```console
+uv run --project docs python scripts/build_docs.py --serve
+```
+
 Commit messages follow [conventional commits](https://www.conventionalcommits.org/en/v1.0.0/)
 (`feat:`, `fix:`, `test:`, ...). Contributions are accepted under the
 [Developer's Certificate of Origin](https://developercertificate.org/): sign off each commit
@@ -234,3 +277,36 @@ Parts of `torch-sci-solver` are modified Python ports of RIKEN's
 copyright holders. The bundled test data is from the SQD molecules dataset
 (CDLA-Permissive-2.0); see
 [`packages/torch-sci-solver/torch_sci_solver/data/README.md`](packages/torch-sci-solver/torch_sci_solver/data/README.md).
+
+## Citation
+
+**If you use sci-solvers in your work, please cite our benchmark paper:**
+
+Alex Golts et al., *Eigensolvers for sample-based quantum diagonalization: a
+controlled benchmark* (2026). Manuscript last updated November 21, 2026.
+
+```bibtex
+@unpublished{golts2026eigensolvers,
+  title = {Eigensolvers for sample-based quantum diagonalization: a controlled benchmark},
+  author = {Golts, Alex and
+            Shoshan, Yoel and
+            Levine, Yishai and
+            Hamri, May and
+            Born, Jannis and
+            Ruch, Patrick and
+            Ratner, Vadim and
+            Raboh, Moshiko and
+            Van Elst, Anna and
+            Zipoli, Federico and
+            Cadow-Gossweiler, Joris and
+            Kosugi, Akihiro and
+            Schaller, Joris and
+            Hexter, Efrat and
+            Manica, Matteo},
+  year = {2026},
+  note = {Manuscript}
+}
+```
+
+Also cite the external methods you use; their papers and code are linked in
+[Supported solvers](#supported-solvers).
