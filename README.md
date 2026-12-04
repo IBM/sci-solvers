@@ -127,7 +127,7 @@ Multi-GPU capacity and wall-clock results:
 
 | Basis | Subspace dimension | Wall-clock time |
 |---|---|---|
-| **TPB** | **3 billion** (reported capacity) | **TODO — eight-GPU runtime** |
+| **TPB** | **3 billion** | **TODO — eight-GPU runtime** |
 | **GDB** | **300 million** | **≈13 h** |
 
 **Hardware and system:** 8 **NVIDIA A100-SXM4-80GB** GPUs, ground state of
@@ -137,7 +137,7 @@ transition-metal complex **molecule 751** from the
 from Hartree–Fock excitation levels. GDB used FP32 arithmetic and Davidson storage;
 the recovered TPB attempt used FP64 arithmetic and FP32 Davidson storage.
 See the [distributed guide](docs/distributed_state_vector.md#capacity-and-memory)
-for settings and memory measurements.
+for settings and memory guidance.
 
 To distribute one TPB subspace across eight GPUs, save the following as `solve.py`
 and launch it with `torchrun --standalone --nproc-per-node=8 solve.py`.

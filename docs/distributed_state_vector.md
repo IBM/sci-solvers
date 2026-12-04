@@ -115,12 +115,10 @@ Hamiltonian is rejected.
 
 ## Capacity and memory
 
-| Basis | Subspace dimension | Wall-clock time | Peak GPU allocated (max rank) |
-|---|---|---|---|
-| **TPB** | **3 billion** (reported capacity) | See [TPB runtime](../README.md#torchscisolver-distributed-diagonalization-one-subspace-across-gpus) | Not recorded |
-| **GDB** | **10 million** | **3.9 min** | **10.1 GiB** |
-| **GDB** | **50 million** | **24.9 min** | **24.4 GiB** |
-| **GDB** | **300 million** | **≈13 h** | Not reported |
+| Basis | Subspace dimension | Wall-clock time |
+|---|---|---|
+| **TPB** | **3 billion** | See [TPB runtime](../README.md#torchscisolver-distributed-diagonalization-one-subspace-across-gpus) |
+| **GDB** | **300 million** | **≈13 h** |
 
 **Hardware and system:** one node with **8 NVIDIA A100-SXM4-80GB GPUs**, ground
 state of **molecule 751** from the
@@ -137,8 +135,6 @@ were disabled. Wall-clock time includes input loading, basis generation, setup,
 connectivity, Davidson and result return; scheduling and installation are excluded.
 The recovered TPB attempt used FP64 arithmetic and FP32 Davidson storage.
 
-At 10M / 50M, Davidson alone took **3.1 / 21.2 min**, peak GPU reserved memory was
-**10.7 / 34.7 GiB**, and peak host memory was **43.8 / 71.2 GiB** for the whole job.
 The 300M runtime was reported separately; its memory peaks are not recorded here.
 
 See the [engine API](api/torch_sci_solver/torch_impl/qiskit_adapter.md) for complete

@@ -14,18 +14,18 @@ theme:
     code: IBM Plex Mono
   palette:
     # The first palette is the default, independent of the OS preference.
-    - scheme: slate
-      primary: black
-      accent: blue
-      toggle:
-        icon: material/brightness-7
-        name: Switch to light mode
     - scheme: default
       primary: black
       accent: blue
       toggle:
         icon: material/brightness-4
         name: Switch to dark mode
+    - scheme: slate
+      primary: black
+      accent: blue
+      toggle:
+        icon: material/brightness-7
+        name: Switch to light mode
   features:
     - navigation.tabs
     - navigation.indexes
