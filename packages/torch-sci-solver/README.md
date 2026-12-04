@@ -129,7 +129,7 @@ solver = make_torch_sci_solver(device="cuda", dtype=torch.float64, davidson_dtyp
 
 These budgets do not cap total GPU or host memory. See the
 [distributed guide](../../docs/distributed_state_vector.md#capacity-and-memory)
-for measured memory and capacity.
+for memory guidance and benchmark sizes.
 
 `matvec_impl="auto"` selects the supported backend for the device and dtype.
 `"triton"` requests CUDA kernels; `"torch"` selects portable PyTorch throughout,

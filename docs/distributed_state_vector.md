@@ -115,25 +115,26 @@ Hamiltonian is rejected.
 
 ## Capacity and memory
 
-| Basis | Subspace dimension | Wall-clock time |
+| Basis | Subspace dimension | Runtime |
 |---|---|---|
-| **TPB** | **3 billion** | See [TPB runtime](../README.md#torchscisolver-distributed-diagonalization-one-subspace-across-gpus) |
+| **TPB** | **1 billion** | **≈30 min** |
 | **GDB** | **300 million** | **≈13 h** |
 
-**Hardware and system:** one node with **8 NVIDIA A100-SXM4-80GB GPUs**, ground
-state of **molecule 751** from the
+TPB uses a conservative rounded Davidson time; GDB reports the full solver call.
+
+**Hardware and system:** **8 NVIDIA A100-SXM4-80GB GPUs**
+ground state of **molecule 751** from the
 [benchmark dataset](https://zenodo.org/records/23042438): 60 spatial orbitals
 (120 bits), a real Hamiltonian and **41α + 41β electrons**. Bases were generated
-from Hartree–Fock excitation levels. These are measured points, not universal
-size limits. The TPB figure reports capacity; the recovered 3B log does not record
-a completed solve or runtime.
+from Hartree–Fock excitation levels.
 
 GDB used FP32 arithmetic and Davidson storage, Davidson size 20, residual tolerance
 **5e-3**, a **2×4 grid**, an **8 GiB scratch budget per rank**, and **800 GiB host
 RAM** allocated to the job. Full RDMs, S² diagnostics and alpha–beta projection
 were disabled. Wall-clock time includes input loading, basis generation, setup,
 connectivity, Davidson and result return; scheduling and installation are excluded.
-The recovered TPB attempt used FP64 arithmetic and FP32 Davidson storage.
+TPB used FP64 arithmetic and FP32 Davidson storage, Davidson size **9** and
+residual tolerance **1e-5**.
 
 The 300M runtime was reported separately; its memory peaks are not recorded here.
 

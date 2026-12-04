@@ -123,19 +123,21 @@ vectors and matrix-vector work are partitioned across ranks. This increases the
 size of an individual diagonalization. It differs from `devices=[...]`, which
 assigns independent batches to separate GPUs.
 
-Multi-GPU capacity and wall-clock results:
+Single-node size and runtime summary:
 
-| Basis | Subspace dimension | Wall-clock time |
+| Basis | Subspace dimension | Runtime |
 |---|---|---|
-| **TPB** | **3 billion** | **TODO — eight-GPU runtime** |
+| **TPB** | **1 billion** | **≈30 min** |
 | **GDB** | **300 million** | **≈13 h** |
 
-**Hardware and system:** 8 **NVIDIA A100-SXM4-80GB** GPUs, ground state of
+TPB uses a conservative rounded Davidson time; GDB reports the full solver call.
+
+-**Hardware and system:** 8 **NVIDIA A100-SXM4-80GB** GPUs, ground state of
 transition-metal complex **molecule 751** from the
 [benchmark dataset](https://zenodo.org/records/23042438): 60 spatial orbitals
 (120 bits), a real Hamiltonian and **41α + 41β electrons**. Bases were generated
 from Hartree–Fock excitation levels. GDB used FP32 arithmetic and Davidson storage;
-the recovered TPB attempt used FP64 arithmetic and FP32 Davidson storage.
+TPB used FP64 arithmetic and FP32 Davidson storage.
 See the [distributed guide](docs/distributed_state_vector.md#capacity-and-memory)
 for settings and memory guidance.
 

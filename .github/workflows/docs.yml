@@ -2,7 +2,7 @@ name: Documentation
 
 on:
   push:
-    branches: [docs-review-zensical]
+    branches: [main]
   pull_request:
   release:
     types: [published]
