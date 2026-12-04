@@ -4,7 +4,6 @@
 
 Alex Golts et al., *Eigensolvers for sample-based quantum diagonalization: a
 controlled benchmark* (2026). Manuscript last updated November 21, 2026.
-**arXiv: TODO — link forthcoming.**
 
 ```bibtex
 @unpublished{golts2026eigensolvers,
@@ -25,7 +24,7 @@ controlled benchmark* (2026). Manuscript last updated November 21, 2026.
             Hexter, Efrat and
             Manica, Matteo},
   year = {2026},
-  note = {Manuscript; arXiv link forthcoming}
+  note = {Manuscript}
 }
 ```
 

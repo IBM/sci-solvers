@@ -70,7 +70,7 @@ nav:
   - TorchSCISolver:
       - Overview and examples: torch-sci-solver.md
       - Solver options: solvers/torch_sci.md
-      - Distributed state vector: distributed_state_vector.md
+      - Distributed solving: distributed_state_vector.md
   - Solver integrations:
       - Overview and feature matrix: solvers/index.md
       - PySCF: solvers/pyscf.md

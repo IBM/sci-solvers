@@ -1,7 +1,7 @@
 # Python API reference
 
-Signatures, type annotations and docstrings are generated from source. The navigation
-follows the package structure; private kernel helpers are omitted.
+Public classes and functions, organized by package, with signatures, types and
+links to their source code.
 
 ## `sci_solvers`
 
