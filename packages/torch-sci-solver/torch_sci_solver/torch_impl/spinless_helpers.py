@@ -259,7 +259,14 @@ def _strings_to_limb_matrix(strs, n_limbs: int) -> "np.ndarray":
     arr = np.asarray(strs)
     if arr.ndim == 2 and np.issubdtype(arr.dtype, np.integer):
         return np.ascontiguousarray(arr.astype(np.int64))
-    values = [int(v) for v in arr.reshape(-1)]
+    if arr.dtype.kind in "iu":
+        values = [int(v) for v in arr.reshape(-1)]
+    else:
+        # ``np.asarray`` picks float64 for a Python list mixing values above
+        # the int64 range with ordinary small ints, silently rounding bit-63
+        # strings and dropping their low bits; an object array keeps the exact
+        # ints.
+        values = [int(v) for v in np.asarray(strs, dtype=object).reshape(-1)]
     mask64 = (1 << 64) - 1
     out = np.empty((len(values), n_limbs), dtype=np.int64)
     for k in range(n_limbs):
