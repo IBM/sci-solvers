@@ -26,7 +26,9 @@ from torch_sci_solver.torch_impl.distributed_davidson import DistributedContext
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
 @pytest.mark.parametrize("norb", [8, 70])
 def test_chunked_occupancies_match_bit_reference(
-    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, norb: int,
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    norb: int,
 ) -> None:
     """Small capped chunks retain exact occupations and complex coefficient weights."""
     rng = np.random.default_rng(31)
@@ -51,7 +53,11 @@ def test_chunked_occupancies_match_bit_reference(
     monkeypatch.setattr(rdm_pairs, "_occupancy_bits", observed)
     monkeypatch.setattr(rdm_pairs, "_DIAG_WORKSPACE_BYTES", 16 << 10)
     actual = rdm_pairs.make_one_rdm_diag_pair_torch(
-        coeffs, strings[0], strings[1], norb, chunk_size=7,
+        coeffs,
+        strings[0],
+        strings[1],
+        norb,
+        chunk_size=7,
     )
     reference = np.einsum("i,sip->sp", coeffs.abs().double().numpy() ** 2, occupations)
     for result, expected in zip(actual, reference, strict=True):
@@ -70,7 +76,9 @@ def test_empty_occupancies() -> None:
 
 @pytest.mark.parametrize("diagnostic", ["occupancies", "rdm", "spin", "penalty"])
 def test_local_hand_back_releases_only_unneeded_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, diagnostic: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    diagnostic: str,
 ) -> None:
     """Real local solves release tables, while RDMs and spin retain their operator."""
     if not dist.is_available() or not dist.is_gloo_available():
@@ -109,12 +117,20 @@ def test_local_hand_back_releases_only_unneeded_state(
     monkeypatch.setattr(pairs, "pair_basis_from_arrays", basis)
     monkeypatch.setattr(dpt.LocalPairTileOperator, "__init__", operator)
     monkeypatch.setattr(qiskit_adapter.TorchSCISolver, "_finish_pair_local_subspace", finish)
-    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'group'}", rank=0, world_size=1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'group'}", rank=0, world_size=1
+    )
     try:
         with make_torch_sci_solver(
-            device="cpu", mode="gdb", matvec_impl="torch", apply_ab_projection=False,
-            davidson_block_size=4, max_davidson_iters=40, davidson_tolerance=1e-8,
-            chunk_size=3, compute_full_rdm=diagnostic == "rdm",
+            device="cpu",
+            mode="gdb",
+            matvec_impl="torch",
+            apply_ab_projection=False,
+            davidson_block_size=4,
+            max_davidson_iters=40,
+            davidson_tolerance=1e-8,
+            chunk_size=3,
+            compute_full_rdm=diagnostic == "rdm",
             compute_spin_squared=diagnostic == "spin",
             gdb_kwargs={"block_matvec": "on"},
             distributed={"world_size": 1, "backend": "gloo", "matvec": "local", "tile": [1, 1]},
@@ -122,7 +138,11 @@ def test_local_hand_back_releases_only_unneeded_state(
             # Exercise the rank-local path in-process so lifetime hooks observe
             # its real objects; the public world-size-one option stays serial.
             solver._distributed_ctx = DistributedContext(
-                0, 1, "gloo", torch.device("cpu"), tile=(1, 1),
+                0,
+                1,
+                "gloo",
+                torch.device("cpu"),
+                tile=(1, 1),
             )
             kwargs = {"spin_sq": 0.0} if diagnostic == "penalty" else {}
             state = solver([(alpha, beta)], h1, eri, 4, (2, 2), **kwargs)[0].states[0]

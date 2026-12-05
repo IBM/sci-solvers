@@ -7294,7 +7294,10 @@ class TorchSCISolver:
         for root_idx in range(n_found):
             t0_occ = _time.perf_counter()
             occ_a_t, occ_b_t = make_one_rdm_diag_pair_torch(
-                all_eigvecs[root_idx], alpha_local, beta_local, norb,
+                all_eigvecs[root_idx],
+                alpha_local,
+                beta_local,
+                norb,
                 chunk_size=self.chunk_size,
             )
             if context.world_size > 1:
@@ -10974,7 +10977,8 @@ class TorchSCISolver:
                 pair_basis = _pair_postprocess_basis(pair_basis)
                 orig_pair_basis = (
                     _pair_postprocess_basis(orig_pair_basis)
-                    if superset_active is not None else None
+                    if superset_active is not None
+                    else None
                 )
                 local_operator = _gdb_op_for_dav = _gdb_s2_op = None
                 local_project_fn = project_fn = None
