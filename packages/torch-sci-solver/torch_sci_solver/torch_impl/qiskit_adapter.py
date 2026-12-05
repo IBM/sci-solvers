@@ -2479,38 +2479,20 @@ class _PairLocalPenalizedOperator:
 
 
 class TorchSCISolver:
-    """SCI solver — class form of the former closure-style factory.
+    """Diagonalize selected CI subspaces on CPU, GPU or distributed GPU ranks.
 
-    Use via the ``make_torch_sci_solver(...)`` factory which returns a
-    ``TorchSCISolver`` instance. The instance is callable and matches the
-    ``sci_solver`` contract expected by
-    ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``:
+    The callable engine returns one ``EigenStates`` container per input
+    subspace, with the lowest ``n_roots`` eigenpairs in ascending energy order.
+    ``mode="tpb"`` uses Cartesian alpha/beta products; ``mode="gdb"`` uses
+    explicit determinant pairs. A scalar particle count selects spinless bases.
 
-        solver(ci_strings, h1, eri, norb, nelec, *, spin_sq=None, **kw)
+    ``devices=[...]`` assigns independent batches to GPUs, while
+    ``distributed=...`` partitions a single subspace across ranks.
+    ``config``, ``capabilities`` and ``preflight`` expose the resolved settings
+    and supported inputs. ``stats`` and ``format_perf_summary`` report timings.
 
-    Public surface (unchanged from the closure version):
-      - ``solver(...)``                  — callable solver
-      - ``solver.stats``                 — dict of cumulative perf timings
-      - ``solver.format_perf_summary()`` — multi-line perf table
-
-    Internal structure (introduced by the v0.11.0 refactor):
-      - ``__init__``        stores factory kwargs as attributes and
-                            initializes the integrals cache, stats dict,
-                            and recovery-gap tracker.
-      - ``__call__``        per-call orchestration: probe-arg
-                            normalization, integrals build/cache,
-                            per-subspace loop, per-call aggregate.
-      - utility methods     ``_free_bytes``, ``_fmt``,
-                            ``_pick_num_block``, ``_get_integrals_fingerprint``
-                            (extracted from former closures).
-      - ``format_perf_summary``  — exposes the cumulative perf log.
-
-    The per-subspace loop body stays inline in ``__call__`` for now. A
-    follow-on can split it into named methods if needed; the conversion
-    from closure-style to class-style already gives the main debuggability
-    win (pdb can step into ``self.X`` instead of free vars).
-
-    Behavioral parity: byte-identical to the v0.11.0 closure factory.
+    For the ground-state callback used by the SQD recovery loop, use the
+    factory in ``torch_sci_solver.qiskit``.
     """
 
     def __init__(
@@ -3127,6 +3109,22 @@ class TorchSCISolver:
                 )
         self.ab_factorization = ab_factorization
         self.ab_factorization_tol = float(ab_factorization_tol)
+        # Collinear flat-spinless problems are routed through the pair engine
+        # automatically; this internal override exists only for reference/debug
+        # runs and the A/B benchmark (set it to "off" to force the flat path).
+        self._spinless_collinear = "auto"
+        # Per-Hamiltonian cache of the collinear/spin-conservation verdict:
+        # (identity of hcore, identity of eri, split, verdict). A scalar-nelec
+        # SQD loop reuses the same integral objects across iterations.
+        self._spinless_collinear_cache: "Optional[tuple[int, int, int, bool]]" = None
+        # Permuted-integrals cache for the collinear route: each rank must hold
+        # its own copy, but it is re-indexed once per Hamiltonian, not once per
+        # SQD iteration. Keyed on the source integral objects' identity, split,
+        # device and dtype (the same identity assumption the existing caches
+        # make).
+        self._spinless_pair_integrals_cache: "Optional[tuple[int, int, int, str, str, Any]]" = None
+        # Diagnostic count of subspaces solved through the collinear pair route.
+        self._spinless_collinear_routes = 0
         self._ab_factor_cache: "Optional[tuple[Any, tuple[torch.Tensor, torch.Tensor]]]" = None
         self._cpu_wide_integrals_cache: "Optional[tuple[Any, Any, bool, Any]]" = None
         # Distributed execution options, applied by ``distributed_solver`` for
@@ -5458,8 +5456,9 @@ class TorchSCISolver:
             the real call sees; pass a cap for a deterministic plan.
 
         Raises:
-            The same ``ValueError`` / ``TypeError`` /
-            ``NotImplementedError`` the solve would raise for these inputs.
+            ValueError: Invalid settings or incompatible basis inputs.
+            TypeError: Input types do not match the selected solver configuration.
+            NotImplementedError: The requested mode or feature is unsupported.
         """
         # ``spin_sq`` is an explicit argument of ``__call__``, so it arrives in
         # ``**call_kwargs`` here; pop it before the unknown-name filter.
@@ -6259,12 +6258,32 @@ class TorchSCISolver:
             )
         from torch_sci_solver.torch_impl.connectivity import is_connected
 
-        forest = None
-        if use_triton and pair_basis.device.type == "cuda":
-            from torch_sci_solver.torch_impl.connectivity_triton import pair_components
+        # A single exact Cartesian group is connected iff both unique string sets
+        # are connected under their own singles/doubles: a same-spin move changes
+        # one half and keeps the other fixed, so a path in each half composes into
+        # a path in the product. Prove it on the strings (M_a^2 + M_b^2) instead
+        # of running the exact N = M_a*M_b pair analysis.
+        string_forest_max_pairs = 1 << 26
+        if pair_helpers.blocks is not None:
+            groups = pair_helpers.blocks.by_beta.groups
+            if len(groups) == 1 and int(groups[0].n_pairs) == int(pair_basis.n_pairs):
+                group = groups[0]
+                n_alpha, n_beta = int(group.alpha_uids.numel()), int(group.beta_uids.numel())
+                if n_alpha * n_alpha + n_beta * n_beta <= string_forest_max_pairs:
+                    device = pair_basis.device
+                    alphas = pair_basis.unique_alphas[group.alpha_uids.to(device)].cpu().numpy()
+                    betas = pair_basis.unique_betas[group.beta_uids.to(device)].cpu().numpy()
+                    forest_a = hb.string_forest(alphas, norb, use_triton=use_triton)
+                    forest_b = hb.string_forest(betas, norb, use_triton=use_triton)
+                    _, n_alpha_blocks, _ = hb.graph_block_labels(forest_a, use_triton=False)
+                    _, n_beta_blocks, _ = hb.graph_block_labels(forest_b, use_triton=False)
+                    if n_alpha_blocks == 1 and n_beta_blocks == 1:
+                        return None
 
-            forest = pair_components(pair_helpers, context=context)
-        if forest is None and is_connected(
+        # Prove one component with the bounded positive certificate first: it is
+        # far cheaper than the exact forest at large pair counts, and a proof
+        # needs no further work. False only means the exact analysis must run.
+        if is_connected(
             (pair_basis.alpha_of_pair, pair_basis.beta_of_pair),
             (pair_helpers.n_a, pair_helpers.n_b),
             context=context,
@@ -6272,6 +6291,11 @@ class TorchSCISolver:
             use_triton=use_triton,
         ):
             return None
+        forest = None
+        if use_triton and pair_basis.device.type == "cuda":
+            from torch_sci_solver.torch_impl.connectivity_triton import pair_components
+
+            forest = pair_components(pair_helpers, context=context)
         n = int(pair_basis.n_pairs)
         share = None
         if context is not None and context.world_size > 1:
@@ -7617,18 +7641,23 @@ class TorchSCISolver:
         spin_sq: Optional[float] = None,
         **kwargs,
     ):
-        """Diagonalize H in subspaces. Drop-in for
-        ``qiskit_addon_sqd.fermion.solve_sci_batch``.
+        """Diagonalize each input subspace and return its lowest eigenpairs.
 
         Args:
-            ci_strings: list of (strings_a, strings_b) pairs.
-            one_body_tensor, two_body_tensor, norb, nelec: standard SCI inputs.
+            ci_strings (list): Per-subspace inputs: ``(strings_a, strings_b)``
+                arrays for TPB/GDB, or flat string arrays for spinless systems.
+                Structural GDB bases are also accepted where supported.
+            one_body_tensor (numpy.ndarray): One-electron integrals, shape ``(norb, norb)``.
+            two_body_tensor (numpy.ndarray): Two-electron integrals, shape ``(norb,)*4``.
+            norb (int): Spatial orbital count, or spin-orbital count for spinless inputs.
+            nelec (tuple[int, int] | int): Alpha/beta particle counts, or a scalar
+                particle count for spinless inputs.
             spin_sq: target S² value. ``None`` (default) → no penalty.
                 A float → enable the S² penalty biasing Davidson toward
                 the ``⟨S²⟩ = spin_sq`` sector. The reported energy is the
                 physical ⟨ψ|H|ψ⟩, with the penalty contribution stripped
                 before return. See the factory docstring for details.
-            **kwargs: per-call overrides. Recognized:
+            **kwargs (Any): Per-call overrides. Recognized:
                   - ``max_davidson_iters`` → Davidson outer restart count
                     (overrides this solver's ``self.max_davidson_iters`` for this call)
                   - ``tol``       → Davidson ‖R‖ convergence threshold
@@ -7670,11 +7699,13 @@ class TorchSCISolver:
                     warning); its ``spin_sq``/``compute_spin_squared``
                     refusals are physics limitations reported by
                     ``preflight`` and ``capabilities()``.
-                Other kwargs are silently ignored — including pyscf-only knobs
-                (``max_cycle``, ``nroots``, ``max_space``, …) that have no
-                equivalent in this matvec/Davidson stack. Note ``max_cycle`` was
-                previously accepted here as an alias for ``max_davidson_iters``; it is
-                not any more, and passing it now has NO effect.
+                Unknown names follow ``unknown_call_kwargs`` (ignore, warn or error).
+                Unsupported PySCF iteration controls such as ``max_cycle`` raise.
+
+        Returns:
+            results (list[EigenStates]): One container per input subspace, with root 0 the ground
+                state and electronic energies excluding nuclear repulsion. Probe calls
+                that request output states return ``(results, output_states)`` instead.
         """
         with _deterministic_algorithms(self.deterministic):
             return self._call_body(
@@ -11298,6 +11329,235 @@ class TorchSCISolver:
             "n_roots": knobs["n_roots"],
         }
 
+    def _spinless_spin_conserving(
+        self, one_body_tensor: Any, two_body_tensor: Any, split: int
+    ) -> bool:
+        """Cached verdict: does the Hamiltonian conserve the two half-spin counts?
+
+        The check is a one-time scan of the ERI's forbidden spin quads, cached by
+        the identity of the two integral objects (an SQD loop reuses them across
+        iterations, the same assumption the existing integral caches make).
+        """
+        from torch_sci_solver.torch_impl.spinless_pair_bridge import is_spin_conserving
+
+        key = (id(one_body_tensor), id(two_body_tensor), int(split))
+        cached = self._spinless_collinear_cache
+        if cached is not None and cached[:3] == key:
+            return cached[3]
+        verdict = is_spin_conserving(one_body_tensor, two_body_tensor, int(split))
+        self._spinless_collinear_cache = (key[0], key[1], key[2], verdict)
+        return verdict
+
+    def _solve_spinless_collinear(
+        self,
+        *,
+        sub_idx: int,
+        solve_strs: Any,
+        basis: Any,
+        integrals: Any,
+        one_body_tensor: Any,
+        two_body_tensor: Any,
+        norb: int,
+        n_particles: int,
+        probe_state: Any,
+        init_vector: Any,
+        call_max_iter: int,
+        call_eps: float,
+        call_de_tol: "Optional[float]",
+        dev: torch.device,
+        integrals_fingerprint: "Optional[str]",
+        solver_knobs: dict,
+        build_output_states: bool,
+    ) -> "Optional[tuple[Any, Any, dict]]":
+        """Solve a collinear flat-spinless subspace through the GDB pair engine.
+
+        A flat basis with a fixed up/down half split and a spin-conserving
+        Hamiltonian is exactly an ``(alpha, beta)`` pair list; this method converts
+        it, runs :meth:`_solve_one_subspace_pair` on the permuted integrals, and
+        maps the pair-order eigenvector(s) back to the flat (block-convention)
+        basis. It returns ``None`` when any precondition fails, so the caller keeps
+        the unchanged flat path.
+
+        The pair engine's deduplicated same-spin enumeration and Triton block
+        kernels are the reason for the route; the bridge module documents the
+        interleaved/block sign conversion.
+
+        Returns:
+            ``(EigenStates, output_state_or_None, perf)`` on a routed solve, or
+            ``None`` to fall back.
+        """
+        from torch_sci_solver.torch_impl.distributed_solver import (
+            MemmapAmplitudes,
+            _materialize_array,
+        )
+        from torch_sci_solver.torch_impl.pairs import pair_basis_from_arrays
+        from torch_sci_solver.torch_impl.probe_spinless import _embed_eigvec_spinless
+        from torch_sci_solver.torch_impl.rdm_spinless import spinless_rdm1_diag_torch
+        from torch_sci_solver.torch_impl.spinless_helpers import (
+            SpinlessSCIState,
+            _split_to_limbs,
+            dets_to_python_ints,
+        )
+        from torch_sci_solver.torch_impl.spinless_pair_bridge import (
+            collinear_split,
+            flat_to_pair_arrays,
+            flat_to_pair_vector,
+            pair_basis_strings,
+            pair_strings_to_limbs,
+            pair_to_flat_vector,
+            permute_block_to_interleaved,
+        )
+
+        if self._spinless_collinear != "auto":
+            return None
+        # The first cut keeps the flat path for full-RDM and spin-squared
+        # requests (the pair finish builds spatial-shaped RDMs), for MPS (its
+        # fp32 refinement rebuilds spatial integrals), and for caller init
+        # vectors (their flat ordering is not re-mapped here).
+        if dev.type == "mps" or self.compute_full_rdm or self.compute_spin_squared:
+            return None
+        if init_vector is not None:
+            return None
+        dist_ctx = self._distributed_ctx
+        if dist_ctx is not None and getattr(dist_ctx, "tile", None) not in (None, "auto"):
+            # An explicit spinless tile grid is not a pair tile grid; keep flat.
+            return None
+
+        split_info = collinear_split(basis.dets, norb, n_particles=n_particles)
+        if split_info is None:
+            return None
+        split = split_info.split
+        if not self._spinless_spin_conserving(one_body_tensor, two_body_tensor, split):
+            return None
+
+        alpha, beta = flat_to_pair_arrays(basis.dets, split)
+        cache_key = (
+            id(one_body_tensor),
+            id(two_body_tensor),
+            split,
+            str(integrals.device),
+            str(integrals.dtype),
+        )
+        cached_integrals = self._spinless_pair_integrals_cache
+        if cached_integrals is not None and cached_integrals[:5] == cache_key:
+            pair_integrals = cached_integrals[5]
+        else:
+            pair_integrals = permute_block_to_interleaved(integrals, split)
+            self._spinless_pair_integrals_cache = (*cache_key, pair_integrals)
+        a_arr, b_arr = pair_basis_strings(alpha, beta, split)
+
+        pair_init = None
+        if probe_state is not None:
+            W = _embed_eigvec_spinless(
+                probe_state.eigvec_inter,
+                probe_state.dets,
+                solve_strs,
+                norb,
+                device=dev,
+                dtype=self.dtype,
+            )
+            if float(torch.linalg.norm(W).item()) > 0.0:
+                n_limbs = int(basis.dets.shape[1])
+                caller_rows = np.array(
+                    [_split_to_limbs(int(x), n_limbs) for x in solve_strs], dtype=np.int64
+                ).reshape(-1, n_limbs)
+                k = _first_index(caller_rows, basis.dets, device=dev)
+                W_basis = _gather_or_zero(W, k)
+                norm = torch.linalg.norm(W_basis).clamp_min(torch.finfo(self.dtype).tiny)
+                pair_basis = pair_basis_from_arrays(a_arr, b_arr, n_orb=split, device=dev)
+                pair_init = flat_to_pair_vector(
+                    W_basis / norm,
+                    pair_basis.alpha_of_pair,
+                    pair_basis.beta_of_pair,
+                    basis.dets,
+                    split,
+                )
+
+        # The flat path has no alpha/beta split, so an alpha<->beta projection is
+        # meaningless here; the pair engine would otherwise apply it by default.
+        saved_projection = self.apply_ab_projection
+        self.apply_ab_projection = False
+        try:
+            eigen_states, _pair_output, perf = self._solve_one_subspace_pair(
+                sub_idx=sub_idx,
+                strings_a=a_arr,
+                strings_b=b_arr,
+                probe_state_this=None,
+                one_body_tensor=one_body_tensor,
+                two_body_tensor=two_body_tensor,
+                norb=split,
+                nelec=(split_info.n_up, split_info.n_down),
+                n_a=split_info.n_up,
+                n_b=split_info.n_down,
+                spin_sq=None,
+                spin_sq_target=0.0,
+                integrals=pair_integrals,
+                get_integrals_fingerprint=lambda: integrals_fingerprint or "",
+                probe_method=None,
+                probe_kwargs_in={},
+                build_output_states=False,
+                solver_knob_snapshot=solver_knobs,
+                call_max_iter=call_max_iter,
+                call_eps=call_eps,
+                call_de_tol=call_de_tol,
+                call_spin_lambda=0.0,
+                device=dev,
+                init_vector=pair_init,
+            )
+        finally:
+            self.apply_ab_projection = saved_projection
+
+        flat_ci_strs = dets_to_python_ints(basis.dets)
+        converted: List[SCIResultWithConvergence] = []
+        for sci_result in eigen_states.states:
+            amplitudes = sci_result.sci_state.amplitudes
+            if isinstance(amplitudes, MemmapAmplitudes):
+                amplitudes = _materialize_array(amplitudes)
+            pair_alpha = pair_strings_to_limbs(sci_result.sci_state.ci_strs_a)
+            pair_beta = pair_strings_to_limbs(sci_result.sci_state.ci_strs_b)
+            flat_amp = pair_to_flat_vector(
+                pair_alpha,
+                pair_beta,
+                np.asarray(amplitudes),
+                basis.dets,
+                split,
+                n_flat=int(basis.dim),
+            )
+            eigvec = torch.as_tensor(flat_amp, device=dev).to(self.dtype)
+            occupancies = (spinless_rdm1_diag_torch(basis, eigvec).cpu().numpy(),)
+            spin_state = SpinlessSCIState(
+                amplitudes=flat_amp,
+                ci_strs=flat_ci_strs,
+                norb=norb,
+                nelec=(n_particles, 0),
+            )
+            converted.append(
+                SCIResultWithConvergence(
+                    energy=float(sci_result.energy),
+                    sci_state=spin_state,
+                    orbital_occupancies=occupancies,
+                    rdm1=None,
+                    rdm2=None,
+                    state=getattr(sci_result, "state", "converged"),
+                )
+            )
+        converted_states = EigenStates(states=converted)
+
+        output_state = None
+        if build_output_states and converted:
+            output_state = _spinless_output_state(
+                converted[0],
+                n_orb=norb,
+                n_particles=n_particles,
+                integrals_fingerprint=integrals_fingerprint or "",
+                solver_knobs=solver_knobs,
+                n_matvecs=perf.get("n_matvecs"),
+                final_residual=perf.get("final_residual", perf.get("final_residual_norm")),
+            )
+        perf["spinless_collinear_pair"] = True
+        self._spinless_collinear_routes += 1
+        return converted_states, output_state, perf
+
     def _solve_spinless(
         self,
         ci_strings,
@@ -11463,6 +11723,35 @@ class TorchSCISolver:
                             f"(+{dedup_info['dets_added']} determinant(s))"
                         )
             basis = spinless_basis_from_array(solve_strs, norb, n_particles, device=dev)
+            # A collinear, spin-conserving problem is an (alpha, beta) pair list
+            # over the two halves; route it through the pair/GDB engine (dedup
+            # enumeration + fused block kernels) and convert the result back.
+            # ``None`` means a precondition failed, so the flat path below runs.
+            _collinear = self._solve_spinless_collinear(
+                sub_idx=sub_idx,
+                solve_strs=solve_strs,
+                basis=basis,
+                integrals=integrals,
+                one_body_tensor=one_body_tensor,
+                two_body_tensor=two_body_tensor,
+                norb=norb,
+                n_particles=n_particles,
+                probe_state=probe_state,
+                init_vector=init_vector_list[sub_idx],
+                call_max_iter=call_max_iter,
+                call_eps=call_eps,
+                call_de_tol=call_de_tol,
+                dev=dev,
+                integrals_fingerprint=integrals_fingerprint,
+                solver_knobs=solver_knobs,
+                build_output_states=build_output_states,
+            )
+            if _collinear is not None:
+                eigen_states, output_state, _collinear_info = _collinear
+                results.append(eigen_states)
+                if build_output_states and output_state is not None:
+                    output_states[sub_idx] = output_state
+                continue
             helpers = generate_spinless_helpers(basis, budget_bytes=self.memory_budget_bytes)
             _ctx = self._distributed_ctx
             _auto_cap = max(30, self.n_roots + 3)

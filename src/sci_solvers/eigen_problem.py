@@ -510,14 +510,9 @@ class SymmetrizedEigenProblem:
 
         .. note::
 
-            The benefit here is reduced **memory / Krylov dimension** (packed
-            vectors of length ``D(D+1)/2`` instead of ``D**2``, and ~4x smaller
-            dense operators via :meth:`sparse`), **not** per-apply runtime: the
-            operator is applied by expanding to the full ``(D*D,)`` space, calling
-            ``base.matvec``, and compressing back, so each apply still does the
-            full-space FLOPs. A genuine per-apply speedup needs a spin0-aware
-            contraction in ``torch_sci_solver`` — see the ``TODO`` on
-            ``torch_sci_solver.torch_impl.mult.mult_torch``.
+            Packing reduces vector storage and Krylov dimension. Each product
+            still expands to the full space, applies ``base.matvec``, and
+            compresses the result.
         """
         if x.ndim == 1:
             return self._compress(self.base.matvec(self._expand(x)))
