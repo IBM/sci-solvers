@@ -24,9 +24,9 @@ from sci_solvers.hamiltonian import HamiltonianData
 
 GLOO = {"world_size": 2, "backend": "gloo"}
 TIGHT_ATOL = 1e-8
-# Both GDB-capable backends. cpp is skipped when the optional extension is not
+# Every GDB-capable backend. cpp is skipped when the optional extension is not
 # built (the importorskip inside the tests reports why).
-GDB_BACKENDS = ["torch", "cpp"]
+GDB_BACKENDS = ["torch", "cpp", "numba"]
 
 
 def _require_cpp(backend: str) -> None:
@@ -311,15 +311,8 @@ def test_gdb_cuda_path(kernel: str):
     np.testing.assert_allclose(E_gpu, E_cpu, atol=1e-8, rtol=0)
 
 
-def test_gdb_rejects_numba_and_bad_mode():
-    """GDB runs on cpp/torch only; unknown modes are rejected."""
-    norb, nelec = 2, (1, 1)
-    hcore, eri = _real_integrals(norb, seed=1)
-    strs_a, strs_b = np.array([1], dtype=np.int64), np.array([1], dtype=np.int64)
-    with pytest.raises(NotImplementedError, match="cpp"):
-        TruncatedDavidsonSolver(symmetrize_spin=False, backend="numba", mode="gdb")
-    with pytest.raises(NotImplementedError, match="cpp"):
-        truncated_davidson((strs_a, strs_b), hcore, eri, norb, nelec, backend="numba", mode="gdb")
+def test_gdb_rejects_bad_mode():
+    """Unknown basis modes are rejected; every backend supports GDB."""
     with pytest.raises(ValueError, match="mode"):
         TruncatedDavidsonSolver(symmetrize_spin=False, backend="torch", mode="bad")
 
@@ -360,7 +353,7 @@ def test_gdb_compute_energy_dedups_pairs_and_reports_capabilities(backend: str):
     assert active_pairs
     assert active_pairs <= full_pairs
     assert solver.capabilities()["gdb"] is True
-    assert solver.capabilities()["gdb_backends"] == ["cpp", "torch"]
+    assert solver.capabilities()["gdb_backends"] == ["cpp", "numba", "torch"]
     preflight = solver.preflight([(clean_a, clean_b)], nelec)
     assert preflight["mode"] == "gdb"
     assert preflight["batches"] == [{"n_pairs": len(clean_a), "dim": len(clean_a)}]

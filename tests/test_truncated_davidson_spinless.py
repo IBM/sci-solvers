@@ -23,6 +23,7 @@ SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
 import pytest
+import torch
 from pyscf.fci.cistring import make_strings
 from test_spinless_complex_ci import (
     _canonical_strings,
@@ -373,6 +374,26 @@ def test_collinear_solver_matches_dense_on_every_backend(backend):
     got = _solve_energies(solver, [flat], hcore_so, eri_so, 2 * n_half, n_particles)
 
     np.testing.assert_allclose(got, ref, atol=1e-7)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_collinear_torch_cuda_matches_dense():
+    """The collinear flat solve stays correct on the CUDA/Triton backend."""
+    n_half, n_up, n_down, nroots, seed = 3, 2, 1, 3, 1
+    _, _, hcore_so, eri_so, _, _, flat = _collinear_flat_problem(n_half, n_up, n_down, seed)
+    n_particles = n_up + n_down
+    ref = np.sort(np.linalg.eigvalsh(_spinless_dense(hcore_so, eri_so, n_particles, flat)))[:nroots]
+
+    solver = _spinless_solver(
+        nroots,
+        backend="torch",
+        device="cuda",
+        kernel="auto",
+        add_reference_determinant=False,
+    )
+    got = _solve_energies(solver, [flat], hcore_so, eri_so, 2 * n_half, n_particles)
+
+    np.testing.assert_allclose(got, ref, atol=1e-6)
 
 
 def test_collinear_single_root_seeds_from_batch_not_hf():

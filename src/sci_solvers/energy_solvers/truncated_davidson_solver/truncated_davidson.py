@@ -65,21 +65,38 @@ def cpp_kernels_available() -> bool:
     return True
 
 
-def resolve_backend(backend: str, *, mode: str, distributed: object, kernel: str) -> str:
+def is_mpi_distributed(distributed: object) -> bool:
+    """Whether ``distributed`` selects the mpi4py transport.
+
+    Accepts the string ``"mpi"`` (case-insensitive) or a dict whose
+    ``"backend"`` is ``"mpi"``. The torch ``gloo``/``nccl`` requests and the
+    bool/``None`` forms are not MPI.
+    """
+    if isinstance(distributed, str):
+        return distributed.lower() == "mpi"
+    if isinstance(distributed, dict):
+        return str(distributed.get("backend", "")).lower() == "mpi"
+    return False
+
+
+def resolve_backend(backend: str, *, distributed: object, kernel: str) -> str:
     """Resolve ``backend="auto"`` to the fastest available backend for the call.
 
     The C++ kernels are preferred when the optional extension is built. Without
-    them, TPB/spinless fall back to numba (faster than torch CPU on those paths)
-    and GDB falls back to torch (numba has no pair kernels). Distributed and
-    explicitly selected connection kernels force torch.
+    them, every CPU path (TPB, spinless, GDB) falls back to numba, which is
+    faster than torch CPU on these kernels. Distributed and explicitly selected
+    connection kernels force torch, except for the mpi4py transport, which stays
+    on the CPU backends.
     """
     if backend != "auto":
         return backend
+    if is_mpi_distributed(distributed):
+        return "cpp" if cpp_kernels_available() else "numba"
     if (distributed is not None and distributed is not False) or kernel != "auto":
         return "torch"
     if cpp_kernels_available():
         return "cpp"
-    return "torch" if mode == "gdb" else "numba"
+    return "numba"
 
 
 def _solve_generalized_eigenproblem(
@@ -342,7 +359,7 @@ def truncated_davidson(
     e_nuc: float = 0.0,
     add_reference_determinant: bool = True,
     seed_indices: np.ndarray | None = None,
-    distributed: bool | dict | None = None,
+    distributed: bool | dict | str | None = None,
     mode: str = "tpb",
     backend: str = "auto",
     device: str | torch.device = "auto",
@@ -422,26 +439,29 @@ def truncated_davidson(
         one-determinant invariant subspace. Must lie in ``[0, na*nb)``; rejected
         when ``nroots != 1``, where seeding already uses the lowest-diagonal
         determinants.
-    distributed : bool or dict or None
-        Distributed sparse state vector for ``backend="torch"`` only. ``True``
-        auto-selects all visible CUDA devices when at least two are present,
-        else the launcher's ``WORLD_SIZE``; a dict accepts ``world_size``,
-        ``backend`` (``"gloo"``/``"nccl"``), ``device_ids``, ``master_addr``,
-        ``master_port``, ``init_method`` and ``timeout``. Non-``None`` with a
-        non-torch backend raises.
+    distributed : bool or dict or str or None
+        Distributed sparse state vector. ``"mpi"`` (or a dict with
+        ``"backend": "mpi"``) partitions the flat index across
+        ``MPI.COMM_WORLD`` and runs the CPU ``"cpp"``/``"numba"`` backends; the
+        dict may carry ``world_size`` as a consistency check only. For
+        ``backend="torch"``, ``True`` auto-selects all visible CUDA devices
+        when at least two are present, else the launcher's ``WORLD_SIZE``; a
+        dict accepts ``world_size``, ``backend`` (``"gloo"``/``"nccl"``),
+        ``device_ids``, ``master_addr``, ``master_port``, ``init_method`` and
+        ``timeout``. Every rank returns the same replicated result. Any other
+        non-``None`` value with a non-torch backend raises.
     mode : str
         ``"tpb"`` (default, Cartesian alpha/beta product) or ``"gdb"`` (explicit
-        parallel ``(alpha_i, beta_i)`` pair list). ``"gdb"`` requires
-        ``backend="cpp"`` or ``"torch"``: the pair list is deduplicated and
-        lexicographically sorted, and solver flat indices are pair indices.
-        The C++ backend returns amplitudes in the spin-block convention; the
+        parallel ``(alpha_i, beta_i)`` pair list). The pair list is deduplicated
+        and lexicographically sorted, and solver flat indices are pair indices.
+        The CPU backends return amplitudes in the spin-block convention; the
         torch backend returns torch-sci's interleaved-Wick pair convention.
     backend : str
         ``"auto"`` (default) selects the C++ kernels when the optional extension
-        is built, otherwise numba for TPB/spinless and torch for GDB. The
-        explicit values are ``"numba"`` (CPU, real or complex, TPB only),
-        ``"cpp"`` (CPU, real or complex, TPB or GDB pair lists), and ``"torch"``
-        (sparse GPU/CPU backend, dispatched to
+        is built, otherwise numba on the CPU for every path. The explicit values
+        are ``"numba"`` (CPU, real or complex, TPB or GDB pair lists), ``"cpp"``
+        (CPU, real or complex, TPB or GDB pair lists), and ``"torch"`` (sparse
+        GPU/CPU backend, dispatched to
         ``torch_backend.truncated_davidson_torch``).
     device : str or torch.device
         Device for ``backend="torch"`` only; ignored by the numba/cpp backends.
@@ -473,17 +493,24 @@ def truncated_davidson(
         raise ValueError(f"mode must be 'tpb' or 'gdb', got {mode!r}.")
     if kernel not in ("auto", "torch", "triton"):
         raise ValueError(f"kernel must be 'auto', 'torch' or 'triton', got {kernel!r}.")
-    backend = resolve_backend(backend, mode=mode, distributed=distributed, kernel=kernel)
-
-    if distributed is not None and backend != "torch":
+    if isinstance(distributed, str) and not is_mpi_distributed(distributed):
         raise ValueError(
-            f"distributed is only supported with backend='torch'; got backend={backend!r}."
+            f"Unknown distributed request {distributed!r}; expected the string "
+            "'mpi', a dict, a bool, or None."
         )
+    mpi_requested = is_mpi_distributed(distributed)
+    backend = resolve_backend(backend, distributed=distributed, kernel=kernel)
 
-    if mode == "gdb" and backend not in ("cpp", "torch"):
-        raise NotImplementedError(
-            f"mode='gdb' requires backend='cpp' or 'torch'; got backend={backend!r}. "
-            "The numba backend has no pair kernels."
+    if mpi_requested:
+        if backend == "torch":
+            raise ValueError(
+                "distributed={'backend': 'mpi'} runs the CPU 'cpp'/'numba' backends; "
+                "backend='torch' selects the separate gloo/nccl transport instead."
+            )
+    elif distributed is not None and backend != "torch":
+        raise ValueError(
+            f"distributed is only supported with backend='torch' or the MPI "
+            f"transport; got backend={backend!r}."
         )
 
     if backend != "torch" and kernel != "auto":
@@ -513,12 +540,53 @@ def truncated_davidson(
         # numba/cpp default keeps the historical `norb <= 18` rule.
         precomputed_diag = False if backend == "torch" else norb <= 18
 
+    if mpi_requested:
+        # Lazy import: mpi4py is only needed when the MPI transport is requested.
+        from sci_solvers.energy_solvers.truncated_davidson_solver import (  # noqa: PLC0415
+            distributed_mpi,
+        )
+
+        return distributed_mpi.truncated_davidson_mpi(
+            ci_strings,
+            one_body_tensor,
+            two_body_tensor,
+            norb,
+            nelec,
+            nroots=nroots,
+            n_extra_roots=n_extra_roots,
+            eps=eps,
+            tol_residual=tol_residual,
+            max_iter=max_iter,
+            delta_max=delta_max,
+            delta_min=delta_min,
+            growth_factor=growth_factor,
+            precomputed_diag=precomputed_diag,
+            lindep_cutoff=lindep_cutoff,
+            plateau_window=plateau_window,
+            plateau_rel_tol=plateau_rel_tol,
+            require_buffer_convergence=require_buffer_convergence,
+            max_space_size=max_space_size,
+            ignore_res=ignore_res,
+            verbose=verbose,
+            print_every=print_every,
+            e_nuc=e_nuc,
+            add_reference_determinant=add_reference_determinant,
+            seed_indices=seed_indices,
+            distributed=distributed,
+            mode=mode,
+            backend=backend,
+            kernel=kernel,
+        )
+
     if backend == "torch":
         # Lazy import: torch is an optional dependency for the default numba path.
         from sci_solvers.energy_solvers.truncated_davidson_solver import (  # noqa: PLC0415
             torch_backend,
         )
 
+        # The MPI string form was dispatched above; the torch transport keeps
+        # its bool/dict request type.
+        torch_distributed = None if isinstance(distributed, str) else distributed
         return torch_backend.truncated_davidson_torch(
             ci_strings,
             one_body_tensor,
@@ -548,7 +616,7 @@ def truncated_davidson(
             e_nuc=e_nuc,
             add_reference_determinant=add_reference_determinant,
             seed_indices=seed_indices,
-            distributed=distributed,
+            distributed=torch_distributed,
             mode=mode,
             dtype=None,
         )

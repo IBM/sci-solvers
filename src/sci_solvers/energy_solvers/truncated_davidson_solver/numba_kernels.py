@@ -859,6 +859,606 @@ def calc_trunc_pcr_fused(
     return out_keys, out_vals
 
 
+# ---------------------------------------------------------------------------
+# GDB pair-list mode
+# ---------------------------------------------------------------------------
+# A GDB flat index is a pair index: pair_a[J] / pair_b[J] are J's alpha/beta
+# bitstrings, and connection targets are resolved through a tuple-keyed typed
+# dict instead of the product-space ia*nb+ib address tables. Excitation
+# enumeration, Slater-Condon elements, the registry and the hash-table
+# machinery are shared with the product kernels above; only the source-bit
+# lookup and the target flat-index computation differ.
+
+_PAIR_KEY_TYPE = types.UniTuple(types.int64, 2)
+
+
+@njit(cache=True)
+def _fill_pair_addr_dict(pair_a, pair_b, out):
+    """Fill a ``(alpha, beta) -> pair index`` typed dict in compiled code."""
+    for i in range(pair_a.shape[0]):
+        out[(pair_a[i], pair_b[i])] = np.int64(i)
+
+
+def build_pair_addr_dict(pair_a, pair_b):
+    """Build a ``(alpha, beta) -> pair index`` NumbaDict for GDB pair mode.
+
+    ``pair_a[i]`` and ``pair_b[i]`` are the parallel strings of pair ``i``;
+    duplicate pairs keep the last index (the pair basis is deduplicated before
+    this is called).
+    """
+    pair_a = np.ascontiguousarray(pair_a, dtype=np.int64)
+    pair_b = np.ascontiguousarray(pair_b, dtype=np.int64)
+    if pair_a.ndim != 1 or pair_b.ndim != 1 or pair_a.shape[0] != pair_b.shape[0]:
+        raise ValueError("pair_a and pair_b must be equal-length 1-D int64 arrays.")
+    d = NumbaDict.empty(key_type=_PAIR_KEY_TYPE, value_type=types.int64)
+    _fill_pair_addr_dict(pair_a, pair_b, d)
+    return d
+
+
+@njit(cache=True, inline="always")
+def _pair_addr_get(pair_addr, a, b):
+    """Return the pair index for ``(a, b)``, or -1 if the pair is not in the basis."""
+    key = (a, b)
+    if key in pair_addr:
+        return pair_addr[key]
+    return np.int64(-1)
+
+
+@njit(cache=True, inline="always")
+def _accum_pair(bits, elem, pair_addr, fixed_bits, is_alpha, registry, cJ, col_local, t):
+    """Accumulate same-spin moves in pair mode; ``fixed_bits`` is the other spin."""
+    for k in range(bits.shape[0]):
+        if is_alpha:
+            target = _pair_addr_get(pair_addr, bits[k], fixed_bits)
+        else:
+            target = _pair_addr_get(pair_addr, fixed_bits, bits[k])
+        if target < 0:
+            continue
+        if target in registry:
+            e = elem[k]
+            for i_basis, cI in registry[target].items():
+                # <b_i|H|J>: conjugate-linear in the bra coefficient.
+                col_local[t, i_basis] += np.conj(cI) * cJ * e
+
+
+@njit(cache=True, inline="always")
+def _accum_pair_cross(bits_a, bits_b, elem, pair_addr, registry, cJ, col_local, t):
+    """Accumulate cross-spin moves in pair mode."""
+    for k in range(bits_a.shape[0]):
+        target = _pair_addr_get(pair_addr, bits_a[k], bits_b[k])
+        if target < 0:
+            continue
+        if target in registry:
+            e = elem[k]
+            for i_basis, cI in registry[target].items():
+                col_local[t, i_basis] += np.conj(cI) * cJ * e
+
+
+@njit(parallel=True)
+def add_basis_vector_fused_pair(
+    new_idx,  # int64[:] -- pair indices
+    new_val,  # float64[:] or complex128[:] -- values
+    n_new,  # int64: index of this new basis vector
+    registry,  # NumbaDict[int64, DictType(int64,value_dtype)]
+    norb,
+    nelec_a,
+    nelec_b,
+    pair_a,  # int64[:] -- alpha string of each pair index
+    pair_b,  # int64[:] -- beta string of each pair index
+    pair_addr,  # NumbaDict[UniTuple(int64,2), int64]
+    inner_template,
+    h1e,
+    eri,
+    use_dense_hdiag,
+    hdiag,
+    hdiag1,
+    jdiag,
+    kdiag,
+    col,
+):
+    """GDB analog of :func:`add_basis_vector_fused` (flat index == pair index)."""
+    # pass 1: register every determinant of new_vector (serial).
+    n_J = new_idx.shape[0]
+    for _p in range(n_J):
+        J_idx = new_idx[_p]
+        cJ = new_val[_p]
+        if J_idx in registry:
+            registry[J_idx][n_new] = cJ
+        else:
+            d = _empty_like_dict(inner_template)
+            d[n_new] = cJ
+            registry[J_idx] = d
+
+    # pass 2: per-thread private accumulation columns.
+    n_threads = get_num_threads()
+    ncol = col.shape[0]
+    col_local = np.zeros((n_threads, ncol), dtype=new_val.dtype)
+    chunk = (n_J + n_threads - 1) // n_threads if n_threads > 0 else n_J
+
+    for t in prange(n_threads):
+        start = t * chunk
+        end = start + chunk
+        if end > n_J:
+            end = n_J
+
+        occ_a_buf = np.empty(nelec_a, dtype=np.int64)
+        virt_a_buf = np.empty(norb - nelec_a, dtype=np.int64)
+        occ_b_buf = np.empty(nelec_b, dtype=np.int64)
+        virt_b_buf = np.empty(norb - nelec_b, dtype=np.int64)
+
+        for idx in range(start, end):
+            J_idx = new_idx[idx]
+            cJ = new_val[idx]
+            bits_a0 = pair_a[J_idx]
+            bits_b0 = pair_b[J_idx]
+            _decode_bits(bits_a0, norb, occ_a_buf, virt_a_buf)
+            _decode_bits(bits_b0, norb, occ_b_buf, virt_b_buf)
+
+            bucket = registry[J_idx]
+            e_diag = _ediag(
+                use_dense_hdiag,
+                J_idx,
+                bits_a0,
+                bits_b0,
+                hdiag,
+                hdiag1,
+                jdiag,
+                kdiag,
+                nelec_a,
+                nelec_b,
+            )
+            for i_basis, ci in bucket.items():
+                col_local[t, i_basis] += np.conj(ci) * cJ * e_diag
+
+            # singles (alpha); the beta string stays bits_b0.
+            bits, elem, _, _ = singles_kernel(occ_a_buf, virt_a_buf, occ_b_buf, bits_a0, h1e, eri)
+            _accum_pair(bits, elem, pair_addr, bits_b0, True, registry, cJ, col_local, t)
+
+            # singles (beta); the alpha string stays bits_a0.
+            bits, elem, _, _ = singles_kernel(occ_b_buf, virt_b_buf, occ_a_buf, bits_b0, h1e, eri)
+            _accum_pair(bits, elem, pair_addr, bits_a0, False, registry, cJ, col_local, t)
+
+            # double alpha-alpha
+            bits, elem = doubles_same_spin_kernel(occ_a_buf, virt_a_buf, bits_a0, eri)
+            _accum_pair(bits, elem, pair_addr, bits_b0, True, registry, cJ, col_local, t)
+
+            # double beta-beta
+            bits, elem = doubles_same_spin_kernel(occ_b_buf, virt_b_buf, bits_b0, eri)
+            _accum_pair(bits, elem, pair_addr, bits_a0, False, registry, cJ, col_local, t)
+
+            # cross alpha-beta double
+            bits_a_new, bits_b_new, elem = doubles_cross_spin_kernel(
+                occ_a_buf, virt_a_buf, occ_b_buf, virt_b_buf, bits_a0, bits_b0, eri
+            )
+            _accum_pair_cross(bits_a_new, bits_b_new, elem, pair_addr, registry, cJ, col_local, t)
+
+    for t in range(n_threads):
+        for i in range(ncol):
+            col[i] += col_local[t, i]
+
+
+@njit(cache=True, inline="always")
+def _accum_singles_pair(
+    bits,
+    elem,
+    i_arr,
+    a_arr,
+    pair_addr,
+    fixed_bits,
+    is_alpha,
+    cI,
+    keys_t,
+    vals_t,
+    cnt_t,
+    use_dense_hdiag,
+    hdiag,
+    hdiag1,
+    jdiag,
+    kdiag,
+    E_I,
+    Sx,
+    Ty,
+    E,
+    level_shift,
+    trunc_eps,
+    delta,
+):
+    """Pair-mode singles accumulation into the thread-private flat map."""
+    for k in range(bits.shape[0]):
+        if is_alpha:
+            new_flat = _pair_addr_get(pair_addr, bits[k], fixed_bits)
+        else:
+            new_flat = _pair_addr_get(pair_addr, fixed_bits, bits[k])
+        if new_flat < 0:
+            continue
+        cIp = elem[k] * cI
+        if use_dense_hdiag:
+            e_diag = hdiag[new_flat]
+        else:
+            e_diag = E_I + _delta_single(i_arr[k], a_arr[k], hdiag1, jdiag, kdiag, Sx, Ty)
+        denom = e_diag - (E - level_shift)
+        if abs(denom) < trunc_eps:
+            denom = trunc_eps if np.real(denom) >= 0.0 else -trunc_eps
+        cIp /= denom
+        if abs(cIp) > delta:
+            keys_t, vals_t = ht_add_grow(keys_t, vals_t, cnt_t, new_flat, cIp)
+    return keys_t, vals_t
+
+
+@njit(cache=True, inline="always")
+def _accum_same_spin_doubles_pair(
+    occ_buf,
+    nelec_exc,
+    bits0,
+    other_bits,
+    is_alpha,
+    same_a,
+    same_b,
+    same_v,
+    pair_addr,
+    use_dense_hdiag,
+    hdiag,
+    hdiag1,
+    jdiag,
+    kdiag,
+    E_I,
+    Sx,
+    Ty,
+    cI,
+    E,
+    delta,
+    keys_t,
+    vals_t,
+    cnt_t,
+):
+    """Pair-mode same-spin doubles accumulation into the thread-private flat map."""
+    floor = np.float64(1e-10)
+    for oi in range(nelec_exc):
+        i = occ_buf[oi]
+        for oj in range(oi + 1, nelec_exc):
+            j = occ_buf[oj]
+            a_arr = same_a[i, j]
+            b_arr = same_b[i, j]
+            val_arr = same_v[i, j]
+            for k in range(a_arr.shape[0]):
+                a = a_arr[k]
+                b = b_arr[k]
+                if (bits0 >> a) & np.int64(1):
+                    continue
+                if (bits0 >> b) & np.int64(1):
+                    continue
+                raw_c = val_arr[k] * cI
+                if abs(raw_c) < delta:
+                    break
+                lo1 = i if i < a else a
+                hi1 = a if i < a else i
+                mask1 = ((np.int64(1) << hi1) - np.int64(1)) & ~(
+                    (np.int64(1) << (lo1 + 1)) - np.int64(1)
+                )
+                s1 = np.int64(1) if (_popcount(bits0 & mask1) % 2 == 0) else np.int64(-1)
+                bits_mid = (bits0 & ~(np.int64(1) << i)) | (np.int64(1) << a)
+                lo2 = j if j < b else b
+                hi2 = b if j < b else j
+                mask2 = ((np.int64(1) << hi2) - np.int64(1)) & ~(
+                    (np.int64(1) << (lo2 + 1)) - np.int64(1)
+                )
+                s2 = np.int64(1) if (_popcount(bits_mid & mask2) % 2 == 0) else np.int64(-1)
+                cIp = np.float64(s1 * s2) * val_arr[k] * cI
+                new_bits = (
+                    (bits0 & ~(np.int64(1) << i) & ~(np.int64(1) << j))
+                    | (np.int64(1) << a)
+                    | (np.int64(1) << b)
+                )
+                if is_alpha:
+                    new_flat = _pair_addr_get(pair_addr, new_bits, other_bits)
+                else:
+                    new_flat = _pair_addr_get(pair_addr, other_bits, new_bits)
+                if new_flat < 0:
+                    continue
+                if use_dense_hdiag:
+                    e_diag = hdiag[new_flat]
+                else:
+                    e_diag = E_I + _delta_double_same_spin(i, j, a, b, hdiag1, jdiag, kdiag, Sx, Ty)
+                denom = e_diag - E
+                if abs(denom) < floor:
+                    denom = floor if np.real(denom) >= np.float64(0) else -floor
+                cIp /= denom
+                if abs(cIp) > delta:
+                    keys_t, vals_t = ht_add_grow(keys_t, vals_t, cnt_t, new_flat, cIp)
+    return keys_t, vals_t
+
+
+@njit(parallel=True)
+def calc_trunc_pcr_fused_pair(
+    psi_keys,  # int64[:] -- pair indices (flat-map)
+    psi_vals,  # float64[:] or complex128[:]
+    norb,
+    nelec_a,
+    nelec_b,
+    pair_a,
+    pair_b,
+    pair_addr,
+    h1e,
+    eri,
+    use_dense_hdiag,
+    hdiag,
+    hdiag1,
+    jdiag,
+    kdiag,
+    same_a,
+    same_b,
+    same_v,
+    cross_a,
+    cross_b,
+    cross_v,
+    E,
+    delta,
+    level_shift=1e-3,
+    trunc_eps=1e-8,
+):
+    """GDB analog of :func:`calc_trunc_pcr_fused` (flat index == pair index).
+
+    The residual and its per-thread growable flat maps follow the product
+    kernel exactly; only the source determinant strings and the target flat
+    indices come from the pair arrays and pair address dict.
+    """
+    n_I = np.int64(0)
+    for _i in range(psi_keys.shape[0]):
+        if psi_keys[_i] != EMPTY:
+            n_I += np.int64(1)
+    I_idx_arr = np.empty(n_I, dtype=np.int64)
+    cI_arr = np.empty(n_I, dtype=psi_vals.dtype)
+    _p = np.int64(0)
+    for _i in range(psi_keys.shape[0]):
+        if psi_keys[_i] != EMPTY:
+            I_idx_arr[_p] = psi_keys[_i]
+            cI_arr[_p] = psi_vals[_i]
+            _p += np.int64(1)
+
+    n_threads = get_num_threads()
+    r_locals_keys = NumbaList()
+    r_locals_vals = NumbaList()
+    r_locals_cnt = NumbaList()
+    n_cap = _initial_cap(n_I, n_threads)
+    for _t in range(n_threads):
+        k0, v0, c0 = ht_new_growable(n_cap, psi_vals.dtype)
+        r_locals_keys.append(k0)
+        r_locals_vals.append(v0)
+        r_locals_cnt.append(c0)
+
+    chunk = (n_I + n_threads - 1) // n_threads if n_threads > 0 else n_I
+
+    for t in prange(n_threads):
+        start = t * chunk
+        end = start + chunk
+        if end > n_I:
+            end = n_I
+
+        keys_t = r_locals_keys[np.int64(t)]
+        vals_t = r_locals_vals[np.int64(t)]
+        cnt_t = r_locals_cnt[np.int64(t)]
+
+        occ_a_buf = np.empty(nelec_a, dtype=np.int64)
+        virt_a_buf = np.empty(norb - nelec_a, dtype=np.int64)
+        occ_b_buf = np.empty(nelec_b, dtype=np.int64)
+        virt_b_buf = np.empty(norb - nelec_b, dtype=np.int64)
+        Sa_buf = np.empty(norb, dtype=hdiag1.dtype)
+        Sb_buf = np.empty(norb, dtype=hdiag1.dtype)
+        Ta_buf = np.empty(norb, dtype=hdiag1.dtype)
+        Tb_buf = np.empty(norb, dtype=hdiag1.dtype)
+
+        for idx in range(start, end):
+            I_idx = I_idx_arr[idx]
+            cI = cI_arr[idx]
+
+            # seed r <- psi
+            keys_t, vals_t = ht_add_grow(keys_t, vals_t, cnt_t, I_idx, cI)
+
+            bits_a0 = pair_a[I_idx]
+            bits_b0 = pair_b[I_idx]
+            _decode_bits(bits_a0, norb, occ_a_buf, virt_a_buf)
+            _decode_bits(bits_b0, norb, occ_b_buf, virt_b_buf)
+
+            if use_dense_hdiag:
+                E_I = hdiag[I_idx]
+            else:
+                E_I = hii_from_bits(bits_a0, bits_b0, hdiag1, jdiag, kdiag, nelec_a, nelec_b)
+                _build_diag_ST(
+                    occ_a_buf, occ_b_buf, norb, jdiag, kdiag, Sa_buf, Sb_buf, Ta_buf, Tb_buf
+                )
+
+            # singles (alpha)
+            bits, elem, i_arr, a_arr = singles_kernel(
+                occ_a_buf, virt_a_buf, occ_b_buf, bits_a0, h1e, eri
+            )
+            keys_t, vals_t = _accum_singles_pair(
+                bits,
+                elem,
+                i_arr,
+                a_arr,
+                pair_addr,
+                bits_b0,
+                True,
+                cI,
+                keys_t,
+                vals_t,
+                cnt_t,
+                use_dense_hdiag,
+                hdiag,
+                hdiag1,
+                jdiag,
+                kdiag,
+                E_I,
+                Sa_buf,
+                Tb_buf,
+                E,
+                level_shift,
+                trunc_eps,
+                delta,
+            )
+
+            # singles (beta)
+            bits, elem, i_arr, a_arr = singles_kernel(
+                occ_b_buf, virt_b_buf, occ_a_buf, bits_b0, h1e, eri
+            )
+            keys_t, vals_t = _accum_singles_pair(
+                bits,
+                elem,
+                i_arr,
+                a_arr,
+                pair_addr,
+                bits_a0,
+                False,
+                cI,
+                keys_t,
+                vals_t,
+                cnt_t,
+                use_dense_hdiag,
+                hdiag,
+                hdiag1,
+                jdiag,
+                kdiag,
+                E_I,
+                Sb_buf,
+                Ta_buf,
+                E,
+                level_shift,
+                trunc_eps,
+                delta,
+            )
+
+            # same-spin alpha-alpha
+            keys_t, vals_t = _accum_same_spin_doubles_pair(
+                occ_a_buf,
+                nelec_a,
+                bits_a0,
+                bits_b0,
+                True,
+                same_a,
+                same_b,
+                same_v,
+                pair_addr,
+                use_dense_hdiag,
+                hdiag,
+                hdiag1,
+                jdiag,
+                kdiag,
+                E_I,
+                Sa_buf,
+                Tb_buf,
+                cI,
+                E,
+                delta,
+                keys_t,
+                vals_t,
+                cnt_t,
+            )
+
+            # same-spin beta-beta
+            keys_t, vals_t = _accum_same_spin_doubles_pair(
+                occ_b_buf,
+                nelec_b,
+                bits_b0,
+                bits_a0,
+                False,
+                same_a,
+                same_b,
+                same_v,
+                pair_addr,
+                use_dense_hdiag,
+                hdiag,
+                hdiag1,
+                jdiag,
+                kdiag,
+                E_I,
+                Sb_buf,
+                Ta_buf,
+                cI,
+                E,
+                delta,
+                keys_t,
+                vals_t,
+                cnt_t,
+            )
+
+            # cross-spin alpha-beta
+            floor = np.float64(1e-10)
+            for oi in range(nelec_a):
+                i = occ_a_buf[oi]
+                for oj in range(nelec_b):
+                    j = occ_b_buf[oj]
+                    a_arr = cross_a[i, j]
+                    b_arr = cross_b[i, j]
+                    val_arr = cross_v[i, j]
+                    for k in range(a_arr.shape[0]):
+                        a = a_arr[k]
+                        b = b_arr[k]
+                        if (bits_a0 >> a) & np.int64(1):
+                            continue
+                        if (bits_b0 >> b) & np.int64(1):
+                            continue
+                        raw_c = val_arr[k] * cI
+                        if abs(raw_c) < delta:
+                            break
+                        lo1 = i if i < a else a
+                        hi1 = a if i < a else i
+                        mask1 = ((np.int64(1) << hi1) - np.int64(1)) & ~(
+                            (np.int64(1) << (lo1 + 1)) - np.int64(1)
+                        )
+                        s1 = np.int64(1) if (_popcount(bits_a0 & mask1) % 2 == 0) else np.int64(-1)
+                        lo2 = j if j < b else b
+                        hi2 = b if j < b else j
+                        mask2 = ((np.int64(1) << hi2) - np.int64(1)) & ~(
+                            (np.int64(1) << (lo2 + 1)) - np.int64(1)
+                        )
+                        s2 = np.int64(1) if (_popcount(bits_b0 & mask2) % 2 == 0) else np.int64(-1)
+                        cIp = np.float64(s1 * s2) * val_arr[k] * cI
+                        new_ba = (bits_a0 & ~(np.int64(1) << i)) | (np.int64(1) << a)
+                        new_bb = (bits_b0 & ~(np.int64(1) << j)) | (np.int64(1) << b)
+                        new_flat = _pair_addr_get(pair_addr, new_ba, new_bb)
+                        if new_flat < 0:
+                            continue
+                        if use_dense_hdiag:
+                            e_diag = hdiag[new_flat]
+                        else:
+                            e_diag = _ediag(
+                                use_dense_hdiag,
+                                new_flat,
+                                new_ba,
+                                new_bb,
+                                hdiag,
+                                hdiag1,
+                                jdiag,
+                                kdiag,
+                                nelec_a,
+                                nelec_b,
+                            )
+                        denom = e_diag - E
+                        if abs(denom) < floor:
+                            denom = floor if np.real(denom) >= np.float64(0) else -floor
+                        cIp /= denom
+                        if abs(cIp) > delta:
+                            keys_t, vals_t = ht_add_grow(keys_t, vals_t, cnt_t, new_flat, cIp)
+
+        r_locals_keys[t] = keys_t
+        r_locals_vals[t] = vals_t
+
+    total = np.int64(0)
+    for t in range(n_threads):
+        total += r_locals_cnt[t][0]
+
+    out_keys, out_vals = ht_new(total, psi_vals.dtype)
+    for t in range(n_threads):
+        kt = r_locals_keys[t]
+        vt = r_locals_vals[t]
+        for i in range(kt.shape[0]):
+            k = kt[i]
+            if k != EMPTY:
+                ht_add(out_keys, out_vals, k, vt[i])
+
+    return out_keys, out_vals
+
+
 @njit(cache=True)
 def singles_kernel(
     occ: np.ndarray,

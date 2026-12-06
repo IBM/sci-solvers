@@ -40,6 +40,7 @@ from sci_solvers.energy_solvers.truncated_davidson_solver.hamiltonian import (
     insert_reference_strings,
 )
 from sci_solvers.energy_solvers.truncated_davidson_solver.truncated_davidson import (
+    is_mpi_distributed,
     resolve_backend,
     truncated_davidson,
 )
@@ -427,7 +428,7 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
         backend: str = "auto",
         device: "str | torch.device" = "auto",
         kernel: str = "auto",
-        distributed: bool | dict | None = None,
+        distributed: bool | dict | str | None = None,
         mode: str = "tpb",
         dtype: torch.dtype = torch.float64,
         chunk_size: int = 2_000_000,
@@ -512,13 +513,13 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             (a single-root solve is seeded from its first determinant).
         backend : str
             ``"auto"`` (default) selects the C++ kernels when the optional
-            extension is built, otherwise numba for TPB/spinless and torch for
-            GDB. Explicit values are ``"numba"``, ``"cpp"`` and ``"torch"``.
+            extension is built, otherwise numba on the CPU for every path.
+            Explicit values are ``"numba"``, ``"cpp"`` and ``"torch"``.
             ``"torch"`` runs the sparse Davidson on ``device`` with
             ``chunk_size``-sized connection chunks; ``"numba"`` and ``"cpp"`` are
             CPU-only and ignore ``device`` / ``chunk_size``. Complex Hermitian
-            integrals are auto-detected on all backends. The cpp backend
-            supports TPB and GDB pair-list bases; numba is TPB only.
+            integrals are auto-detected on all backends. The numba and cpp
+            backends support TPB, spinless and GDB pair-list bases.
         device : str or torch.device
             Torch device for ``backend="torch"``: ``"auto"`` (default) selects
             CUDA when available, otherwise CPU; an explicit ``"cpu"``/``"cuda"``
@@ -529,22 +530,26 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             the batched torch path; an explicit ``"triton"`` without
             CUDA/Triton raises. The CPU numba/cpp backends reject anything but
             ``"auto"`` rather than silently ignoring it.
-        distributed : bool or dict or None
-            Distributed sparse state vector for ``backend="torch"``. ``True``
-            auto-selects all visible CUDA devices when at least two are present,
-            else the launcher's ``WORLD_SIZE``; a dict accepts ``world_size``,
-            ``backend`` (``"gloo"``/``"nccl"``), ``device_ids``,
-            ``master_addr``, ``master_port``, ``init_method`` and ``timeout``.
-            Every rank returns the same replicated result. Non-``None`` with a
-            non-torch backend raises rather than being ignored.
+        distributed : bool, dict, str or None
+            Distributed sparse state vector. ``"mpi"`` (or a dict with
+            ``"backend": "mpi"``) runs the CPU ``"cpp"``/``"numba"`` backends
+            across ``MPI.COMM_WORLD``; the dict may carry ``world_size`` as a
+            consistency check only. For ``backend="torch"``, ``True``
+            auto-selects all visible CUDA devices when at least two are
+            present, else the launcher's ``WORLD_SIZE``; a dict accepts
+            ``world_size``, ``backend`` (``"gloo"``/``"nccl"``),
+            ``device_ids``, ``master_addr``, ``master_port``, ``init_method``
+            and ``timeout``. Every rank returns the same replicated result.
+            Other non-``None`` values with a non-torch backend raise rather
+            than being ignored.
         mode : str
             ``"tpb"`` (default, Cartesian alpha/beta product) or ``"gdb"``
             (explicit parallel ``(alpha_i, beta_i)`` pair-list batches).
-            ``"gdb"`` runs on ``backend="cpp"`` (CPU) and ``backend="torch"``
-            (CPU/GPU/distributed); the numba backend rejects it. Amplitudes are
-            returned as a ``PairSCIState`` in torch-sci's interleaved-Wick pair
-            convention on both backends (the cpp solve is converted when packed),
-            and RDMs are built with the pair-engine helpers.
+            ``"gdb"`` runs on ``backend="cpp"`` and ``"numba"`` (CPU) and
+            ``backend="torch"`` (CPU/GPU/distributed). Amplitudes are returned
+            as a ``PairSCIState`` in torch-sci's interleaved-Wick pair
+            convention on every backend (the CPU solves are converted when
+            packed), and RDMs are built with the pair-engine helpers.
         dtype : torch.dtype
             Accepted for API parity with the torch-backed solvers. The
             truncated Davidson follows the integral dtype (``float64`` or
@@ -567,8 +572,14 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             raise ValueError(f"kernel must be 'auto', 'torch' or 'triton', got {kernel!r}.")
         if mode not in ("tpb", "gdb"):
             raise ValueError(f"mode must be 'tpb' or 'gdb', got {mode!r}.")
+        if isinstance(distributed, str) and not is_mpi_distributed(distributed):
+            raise ValueError(
+                f"Unknown distributed request {distributed!r}; expected the string "
+                "'mpi', a dict, a bool, or None."
+            )
+        mpi_requested = is_mpi_distributed(distributed)
         backend_requested = backend
-        backend = resolve_backend(backend, mode=mode, distributed=distributed, kernel=kernel)
+        backend = resolve_backend(backend, distributed=distributed, kernel=kernel)
         if backend != "torch" and kernel != "auto":
             # Rejected rather than ignored: only the torch backend has selectable
             # connection kernels, so accepting this would silently drop it.
@@ -576,14 +587,17 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
                 f"kernel={kernel!r} applies only to backend='torch'; the {backend!r} "
                 "backend is fixed. Pass kernel='auto' (the default) or use backend='torch'."
             )
-        if distributed is not None and backend != "torch":
+        if mpi_requested:
+            if backend == "torch":
+                raise ValueError(
+                    "distributed={'backend': 'mpi'} runs the CPU 'cpp'/'numba' "
+                    "backends; backend='torch' selects the separate gloo/nccl "
+                    "transport instead."
+                )
+        elif distributed is not None and backend != "torch":
             raise ValueError(
-                f"distributed is only supported with backend='torch'; got backend={backend!r}."
-            )
-        if mode == "gdb" and backend not in ("cpp", "torch"):
-            raise NotImplementedError(
-                f"mode='gdb' requires backend='cpp' or 'torch'; got "
-                f"backend={backend!r}. The numba backend has no pair kernels."
+                f"distributed is only supported with backend='torch' or the MPI "
+                f"transport; got backend={backend!r}."
             )
         self.n_extra_roots = n_extra_roots
         self.eps = eps
@@ -699,6 +713,7 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             "dtype": str(self.dtype),
             "chunk_size": self.chunk_size,
             "distributed": distributed,
+            "mode": self.mode,
             "nroots": self.nroots,
             "n_extra_roots": self.n_extra_roots,
             "eps": self.eps,
@@ -729,7 +744,7 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             "spinless": True,
             "complex": True,
             "gdb": True,
-            "gdb_backends": ["cpp", "torch"],
+            "gdb_backends": ["cpp", "numba", "torch"],
             "multiroot": True,
             "init_vectors": False,
             "rdm1": True,
@@ -737,7 +752,7 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             "sparse": True,
             "backends": ["auto", "numba", "cpp", "torch"],
             "gpu": {"torch": True, "numba": False, "cpp": False},
-            "distributed": {"cpu": "gloo", "gpu": "nccl"},
+            "distributed": {"cpu": "gloo", "gpu": "nccl", "mpi": ["cpp", "numba"]},
             "kernels": ["auto", "torch", "triton"],
         }
 

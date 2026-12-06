@@ -45,6 +45,7 @@ SETTINGS = {
     "device": "cpu",
     "kernel": "torch",
     "chunk_size": 1234,
+    "mode": "tpb",
     "verbose": True,
 }
 
@@ -72,7 +73,11 @@ def test_capabilities_reports_supported_paths():
     assert capabilities["complex"] is True
     assert capabilities["multiroot"] is True
     assert capabilities["sparse"] is True
-    assert capabilities["distributed"] == {"cpu": "gloo", "gpu": "nccl"}
+    assert capabilities["distributed"] == {
+        "cpu": "gloo",
+        "gpu": "nccl",
+        "mpi": ["cpp", "numba"],
+    }
     assert capabilities["gpu"]["torch"] is True
     assert capabilities["kernels"] == ["auto", "torch", "triton"]
 
@@ -99,10 +104,10 @@ def test_auto_backend_prefers_cpp_then_numba():
     assert solver.config["backend_requested"] == "auto"
 
 
-def test_auto_backend_uses_torch_for_gdb_fallback_distributed_and_kernels():
-    """GDB falls back to torch without cpp; distributed/custom kernels force torch."""
+def test_auto_backend_gdb_fallback_and_torch_for_distributed_kernels():
+    """GDB resolves to cpp or numba; distributed/custom kernels force torch."""
     gdb = create_solver("truncated_davidson", symmetrize_spin=False, mode="gdb")
-    assert gdb.backend == ("cpp" if cpp_kernels_available() else "torch")
+    assert gdb.backend == ("cpp" if cpp_kernels_available() else "numba")
 
     distributed = create_solver(
         "truncated_davidson",

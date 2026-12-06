@@ -112,8 +112,8 @@ class SubspaceHamiltonianBuilder:
             If True (default), trigger any JIT-compilation (numba backend only).
         backend : str, optional
             ``"numba"`` (default) or ``"cpp"`` to select the kernel backend.
-            GDB pair-list Hamiltonians require ``"cpp"`` (the numba kernels have
-            no pair mode); the torch backend builds its own subspace matrices.
+            GDB pair-list Hamiltonians use the pair kernels on either backend;
+            the torch backend builds its own subspace matrices.
         """
         self._nk = _load_backend(backend)
         self.backend = backend
@@ -122,13 +122,6 @@ class SubspaceHamiltonianBuilder:
         self.nelec_a = hamiltonian.nelec_a
         self.nelec_b = hamiltonian.nelec_b
         self.gdb = getattr(hamiltonian, "gdb", False)
-        if self.gdb and backend != BACKEND_CPP:
-            # torch has its own pair engine and never builds this class; the
-            # numba kernels have no pair-list mode.
-            raise NotImplementedError(
-                "mode='gdb' requires backend='cpp' or 'torch'; the numba "
-                "backend has no pair kernels."
-            )
         # Complex Hermitian integrals stay complex; the real path stays float64.
         self.value_dtype = hamiltonian.value_dtype
         self.h1e = np.ascontiguousarray(hamiltonian.h1e, dtype=self.value_dtype)
@@ -162,9 +155,9 @@ class SubspaceHamiltonianBuilder:
 
         _t0 = time.perf_counter()
         if self.gdb:
-            # Pair flat index == pair index; the parallel pair arrays are kept
-            # for the C++ pair kernels and the registry's pair map. The
-            # product-space addr tables are unused placeholders.
+            # Pair flat index == pair index; the parallel pair arrays feed both
+            # the pair kernels and the (backend-specific) pair address lookup.
+            # The product-space addr tables are unused placeholders.
             self._use_direct_table = True
             self._pair_a = np.ascontiguousarray(hamiltonian.strs_a, dtype=np.int64)
             self._pair_b = np.ascontiguousarray(hamiltonian.strs_b, dtype=np.int64)
@@ -194,7 +187,9 @@ class SubspaceHamiltonianBuilder:
         # Precompute virtual-orbital complements per address on demand
         self._all_orbs = np.arange(self.norb, dtype=np.int64)
 
-        if warmup_jit:
+        if warmup_jit and not self.gdb:
+            # The pair kernels compile on first use; warming the product
+            # kernels here would only add JIT time to a GDB solve.
             self._nk.warmup(norb_hint=min(4, self.norb))
 
         self.basis: list[tuple[np.ndarray, np.ndarray]] = []  # compact sorted (idx, val) pairs
@@ -225,6 +220,9 @@ class SubspaceHamiltonianBuilder:
                 key_type=types.int64,
                 value_type=types.DictType(types.int64, inner_value_type),
             )
+            if self.gdb:
+                # (alpha, beta) -> pair index, built once per builder.
+                self._pair_addr = _nk_numba.build_pair_addr_dict(self._pair_a, self._pair_b)
         self.Hmat = np.zeros((0, 0), dtype=self.value_dtype)
         self.Smat = np.zeros((0, 0), dtype=self.value_dtype)
 
@@ -244,40 +242,64 @@ class SubspaceHamiltonianBuilder:
         use_dense_hdiag, hdiag, hdiag1, jdiag, kdiag = self.H.diag_inputs()
 
         col = np.zeros(n_new + 1, dtype=self.value_dtype)
-        extra: dict[str, object]
-        if self.backend == BACKEND_CPP:
-            extra = {"use_dense_addr": self._use_direct_table}
-            if self.gdb:
-                extra.update(
-                    pair_mode=True,
-                    pair_a=self._pair_a,
-                    pair_b=self._pair_b,
-                )
+        if self.gdb and self.backend != BACKEND_CPP:
+            # numba GDB: pair-index kernels with the tuple-keyed pair dict.
+            self._nk.add_basis_vector_fused_pair(
+                new_idx,
+                new_val,
+                np.int64(n_new),
+                self.registry,
+                self.norb,
+                self.nelec_a,
+                self.nelec_b,
+                self._pair_a,
+                self._pair_b,
+                self._pair_addr,
+                inner_template=self._inner_template,
+                h1e=self.h1e,
+                eri=self.eri,
+                use_dense_hdiag=use_dense_hdiag,
+                hdiag=hdiag,
+                hdiag1=hdiag1,
+                jdiag=jdiag,
+                kdiag=kdiag,
+                col=col,
+            )
         else:
-            extra = {"inner_template": self._inner_template}
-        self._nk.add_basis_vector_fused(
-            new_idx,
-            new_val,
-            np.int64(n_new),
-            self.registry,
-            self.norb,
-            np.int64(self.H.nb),
-            self.nelec_a,
-            self.nelec_b,
-            self._bits_a,
-            self._bits_b,
-            self._addr_table_a,
-            self._addr_table_b,
-            **extra,
-            h1e=self.h1e,
-            eri=self.eri,
-            use_dense_hdiag=use_dense_hdiag,
-            hdiag=hdiag,
-            hdiag1=hdiag1,
-            jdiag=jdiag,
-            kdiag=kdiag,
-            col=col,
-        )
+            extra: dict[str, object]
+            if self.backend == BACKEND_CPP:
+                extra = {"use_dense_addr": self._use_direct_table}
+                if self.gdb:
+                    extra.update(
+                        pair_mode=True,
+                        pair_a=self._pair_a,
+                        pair_b=self._pair_b,
+                    )
+            else:
+                extra = {"inner_template": self._inner_template}
+            self._nk.add_basis_vector_fused(
+                new_idx,
+                new_val,
+                np.int64(n_new),
+                self.registry,
+                self.norb,
+                np.int64(self.H.nb),
+                self.nelec_a,
+                self.nelec_b,
+                self._bits_a,
+                self._bits_b,
+                self._addr_table_a,
+                self._addr_table_b,
+                **extra,
+                h1e=self.h1e,
+                eri=self.eri,
+                use_dense_hdiag=use_dense_hdiag,
+                hdiag=hdiag,
+                hdiag1=hdiag1,
+                jdiag=jdiag,
+                kdiag=kdiag,
+                col=col,
+            )
 
         Hnew = np.zeros((n_new + 1, n_new + 1), dtype=self.value_dtype)
         Hnew[:n_new, :n_new] = self.Hmat

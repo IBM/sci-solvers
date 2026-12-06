@@ -32,7 +32,7 @@ nuclear repulsion.
 | **[PySCF](pyscf.md)** | No | Yes | No | No | Yes |
 | **[SBD](sbd.md)** | No | No | Yes | Thrust | No |
 | **[Dice](dice.md)** | No | Yes | Fixed determinant space | No | No |
-| **[Truncated Davidson](truncated_davidson.md)** | Yes | Yes | Yes, cpp/torch | Torch (sparse) | Yes, sparse support |
+| **[Truncated Davidson](truncated_davidson.md)** | Yes | Yes | Yes, cpp/numba/torch | Torch (sparse) | Yes, sparse support |
 | **[ARPACK](general_algebra.md#arpack)** | Yes | Yes | Yes | CPU eigensolver | Yes |
 | **[Davidson](general_algebra.md#davidson)** | Yes | Yes | Yes | CPU eigensolver | Yes |
 | **[LOBPCG](general_algebra.md#lobpcg)** | Yes | Yes | Yes | CPU eigensolver | Yes |

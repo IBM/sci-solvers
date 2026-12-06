@@ -191,6 +191,35 @@ def calc_trunc_pcr(builder, tables, psi, E, delta):
     use_dense_hdiag, hdiag, hdiag1, jdiag, kdiag = builder.H.diag_inputs()
 
     _nk = _load_backend(builder.backend)
+    if getattr(builder, "gdb", False) and builder.backend != BACKEND_CPP:
+        # numba GDB pair mode: flat indices are pair indices, resolved through
+        # the builder's tuple-keyed pair dict.
+        return _nk.calc_trunc_pcr_fused_pair(
+            psi_keys=psi_keys,
+            psi_vals=psi_vals,
+            norb=builder.norb,
+            nelec_a=builder.nelec_a,
+            nelec_b=builder.nelec_b,
+            pair_a=builder._pair_a,
+            pair_b=builder._pair_b,
+            pair_addr=builder._pair_addr,
+            h1e=builder.h1e,
+            eri=builder.eri,
+            use_dense_hdiag=use_dense_hdiag,
+            hdiag=hdiag,
+            hdiag1=hdiag1,
+            jdiag=jdiag,
+            kdiag=kdiag,
+            same_a=same_a,
+            same_b=same_b,
+            same_v=same_v,
+            cross_a=cross_a,
+            cross_b=cross_b,
+            cross_v=cross_v,
+            E=np.real(E),
+            delta=np.float64(delta),
+        )
+
     kwargs = dict(
         psi_keys=psi_keys,
         psi_vals=psi_vals,

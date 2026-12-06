@@ -61,13 +61,13 @@ ignored.
   Hamiltonian, is solved by the same flat spinless path.
 - **GDB pair list:** `mode="gdb"` reads parallel `(strs_a, strs_b)` arrays as
   explicit determinant pairs, deduplicated and lexicographically sorted. This
-  path runs on `backend="cpp"` (CPU, real or complex integrals) and
-  `backend="torch"` (CPU, CUDA and distributed); `"numba"` rejects it. A full
-  Cartesian product fed as pairs reproduces the TPB solve. Results are returned
-  as a `PairSCIState` in torch-sci's interleaved-Wick pair convention (the C++
-  solve is converted from its spin-block convention when packed); RDMs come
-  from the pair engine and are spin-summed the same way as the general-algebra
-  GDB path.
+  path runs on `backend="cpp"` and `"numba"` (CPU, real or complex integrals,
+  including the MPI transport) and `backend="torch"` (CPU, CUDA and torch
+  distributed). A full Cartesian product fed as pairs reproduces the TPB
+  solve. Results are returned as a `PairSCIState` in torch-sci's
+  interleaved-Wick pair convention (the CPU solves are converted from their
+  spin-block convention when packed); RDMs come from the pair engine and are
+  spin-summed the same way as the general-algebra GDB path.
 
 ## GDB usage
 
@@ -88,10 +88,11 @@ results = solver.sci_solver_callable_eigen_states(
 
 `strs_a[i]` and `strs_b[i]` form one determinant; the pair list is deduplicated
 and sorted as a pair (do not sort the two arrays independently). Use
-`backend="torch"` for GPU/distributed solves, or `backend="cpp"` for the CPU
-pair kernels (real or complex). Each result carries a `PairSCIState` whose flat
-amplitudes align with its `ci_strs_a` / `ci_strs_b`. `distributed=...` (torch
-only) partitions the pair indices across ranks exactly like TPB.
+`backend="torch"` for GPU solves or the torch `gloo`/`nccl` transport, and
+`backend="cpp"` or `"numba"` for the CPU pair kernels (real or complex,
+including the MPI transport). Each result carries a `PairSCIState` whose flat
+amplitudes align with its `ci_strs_a` / `ci_strs_b`. Under MPI, GDB pair
+indices are partitioned across ranks exactly like TPB on both CPU backends.
 
 ## Spinless usage
 
@@ -120,12 +121,15 @@ collinear basis whose determinant sectors the Hamiltonian does not couple.
 ## Backends
 
 `backend="auto"` is the default: it uses the optional C++ extension when it is
-built, otherwise numba on the CPU for TPB/spinless and torch for GDB. `"cpp"`
+built, otherwise numba on the CPU for every path including GDB (torch is
+selected explicitly, or automatically for the `gloo`/`nccl` transport). With
+MPI it stays on the CPU backends instead of selecting torch. `"cpp"`
 uses the C++ extension, built during installation when a compiler is available;
 requesting it without a built extension raises `ImportError`. The C++ kernels
-support real and complex128 integrals, the spatial/spinless paths, and GDB
-pair-list mode. `"numba"` and `"torch"` can be selected explicitly; numba is the
-CPU fallback when the extension is unavailable.
+support real and complex128 integrals, the spatial/spinless paths, GDB
+pair-list mode, and both the single-process and MPI-distributed drivers.
+`"numba"` and `"torch"` can be selected explicitly; numba is the CPU fallback
+when the extension is unavailable.
 
 `backend="torch"` runs on `device`, which defaults to `"auto"`: CUDA when a GPU
 is available, otherwise CPU (`"cpu"`/`"cuda"` are honored; `"mps"` is rejected
@@ -197,6 +201,49 @@ accepts `device_ids`, `master_addr`, `master_port`, `init_method` and
 `timeout`; other torch-sci distributed options (tile, checkpoint, hand-back,
 matvec) are rejected rather than ignored. On gloo, `kernel="auto"` resolves to
 the torch evaluators and an explicit `"triton"` raises.
+
+### MPI distributed CPU solve
+
+The CPU `"cpp"` and `"numba"` backends have their own mpi4py transport, which
+partitions the flat determinant (or GDB pair) index across `MPI.COMM_WORLD`
+with the same sparse state-vector algorithm: each rank enumerates connections
+for its own slice, routes them to the owning rank, and keeps only its slice
+until the final all-gather. Energies, amplitudes and RDMs are replicated, so
+every rank returns the same result. It covers real and complex TPB, the
+spinless `(N, 0)` embedding (including collinear bases) and GDB pair lists;
+the torch `gloo`/`nccl` transport is unchanged and selected by its own
+`"backend"` value.
+
+```python
+solver = create_solver(
+    "truncated_davidson",
+    symmetrize_spin=False,
+    hamiltonian=ham,
+    backend="auto",
+    distributed={"backend": "mpi"},
+    nroots=2,
+)
+results = solver.sci_solver_callable_eigen_states([(strs_a, strs_b)], hcore, eri, norb, nelec)
+```
+
+Launch the script with an MPI launcher:
+
+```bash
+mpiexec -n 2 python script.py      # or: srun -n 2 python script.py
+```
+
+`distributed="mpi"` is the shorthand. Rank and world size always come from
+`MPI.COMM_WORLD`; the dict may carry `world_size` as a consistency check (it
+must match) and rejects any other key rather than ignoring it. A world size of
+one falls back to the ordinary single-process solve.
+
+With `backend="auto"`, an MPI request resolves to `"cpp"` when the optional
+extension is built and otherwise to `"numba"` for every path, including GDB.
+The torch backend is reserved for the separate `gloo`/`nccl` transport;
+requesting MPI with `backend="torch"` raises rather than silently changing
+engines. `mpi4py` is imported lazily; if it or a working MPI
+runtime is unavailable, only an MPI solve raises an `ImportError` naming
+`mpi4py` and the launcher command.
 
 `spin_sq` has no native effect. `symmetrize_spin` performs post-solve amplitude
 symmetrization rather than spin projection.
