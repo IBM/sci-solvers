@@ -1,0 +1,14 @@
+# Truncated Davidson (sparse selected CI) on the CPU numba backend. The
+# constructor exposes every solver setting, so this file is also the settings
+# template for workflows: the same keys work in `solver_init_kwargs`.
+common_file: ../_common.yaml
+solver_variants:
+  - id: truncated_davidson_cpu_spin_sq_null
+    name: truncated_davidson
+    init_kwargs: {backend: numba, symmetrize_spin: true, n_extra_roots: 1,
+                  eps: 1.0e-4, max_cycle: 50, delta_max: 1.0e-3, delta_min: 1.0e-7,
+                  growth_factor: 2.0, precomputed_diag: null, lindep_cutoff: 1.0e-7,
+                  plateau_window: 3, plateau_rel_tol: 0.3,
+                  require_buffer_convergence: true, davidson_block_size: null,
+                  ignore_res: null, print_every: 5, add_reference_determinant: true}
+    call_kwargs: {spin_sq: null}

@@ -68,8 +68,6 @@ from sci_solvers.energy_solvers.truncated_davidson_solver.hamiltonian import Ham
 
 _compact_dot = spv.compact_dot
 
-_INNER_DICT_TYPE = types.DictType(types.int64, types.float64)
-
 BACKEND_NUMBA = "numba"
 BACKEND_CPP = "cpp"
 _DEFAULT_BACKEND = BACKEND_NUMBA
@@ -114,6 +112,8 @@ class SubspaceHamiltonianBuilder:
             If True (default), trigger any JIT-compilation (numba backend only).
         backend : str, optional
             ``"numba"`` (default) or ``"cpp"`` to select the kernel backend.
+            GDB pair-list Hamiltonians require ``"cpp"`` (the numba kernels have
+            no pair mode); the torch backend builds its own subspace matrices.
         """
         self._nk = _load_backend(backend)
         self.backend = backend
@@ -121,12 +121,27 @@ class SubspaceHamiltonianBuilder:
         self.norb = hamiltonian.norb
         self.nelec_a = hamiltonian.nelec_a
         self.nelec_b = hamiltonian.nelec_b
-        self.h1e = np.ascontiguousarray(hamiltonian.h1e, dtype=np.float64)
+        self.gdb = getattr(hamiltonian, "gdb", False)
+        if self.gdb and backend != BACKEND_CPP:
+            # torch has its own pair engine and never builds this class; the
+            # numba kernels have no pair-list mode.
+            raise NotImplementedError(
+                "mode='gdb' requires backend='cpp' or 'torch'; the numba "
+                "backend has no pair kernels."
+            )
+        # Complex Hermitian integrals stay complex; the real path stays float64.
+        self.value_dtype = hamiltonian.value_dtype
+        self.h1e = np.ascontiguousarray(hamiltonian.h1e, dtype=self.value_dtype)
 
-        # Full (norb,norb,norb,norb) chemist-notation ERI tensor
-        self.eri = np.ascontiguousarray(
-            ao2mo.restore(1, hamiltonian.eri, self.norb), dtype=np.float64
-        )
+        # Full (norb,norb,norb,norb) chemist-notation ERI tensor. Complex
+        # integrals carry only 4-fold symmetry, so they are already dense and
+        # must not go through ao2mo.restore (which rejects complex input).
+        if np.issubdtype(self.value_dtype, np.complexfloating):
+            self.eri = np.ascontiguousarray(hamiltonian.eri, dtype=self.value_dtype)
+        else:
+            self.eri = np.ascontiguousarray(
+                ao2mo.restore(1, hamiltonian.eri, self.norb), dtype=np.float64
+            )
 
         # Determinant space: whatever Hamiltonian was constructed with --
         # the full FCI string space, or a selected-CI subset (`ci_strs`).
@@ -146,7 +161,16 @@ class SubspaceHamiltonianBuilder:
         _DIRECT_TABLE_MAX_BITS = 24
 
         _t0 = time.perf_counter()
-        if self.norb <= _DIRECT_TABLE_MAX_BITS:
+        if self.gdb:
+            # Pair flat index == pair index; the parallel pair arrays are kept
+            # for the C++ pair kernels and the registry's pair map. The
+            # product-space addr tables are unused placeholders.
+            self._use_direct_table = True
+            self._pair_a = np.ascontiguousarray(hamiltonian.strs_a, dtype=np.int64)
+            self._pair_b = np.ascontiguousarray(hamiltonian.strs_b, dtype=np.int64)
+            self._addr_table_a = self._pair_a
+            self._addr_table_b = self._pair_b
+        elif self.norb <= _DIRECT_TABLE_MAX_BITS:
             self._use_direct_table = True
             self._addr_table_a = np.full(1 << self.norb, -1, dtype=np.int64)
             self._addr_table_a[self._bits_a] = np.arange(self._bits_a.shape[0])
@@ -179,13 +203,30 @@ class SubspaceHamiltonianBuilder:
                 kernels_cpp_wrapper as _cw,
             )
 
-            self.registry = _cw.make_registry()
-            if not self._use_direct_table:
+            # The registry's coefficient dtype follows the Hamiltonian, matching
+            # the complex/real kernel instantiation selected at call time.
+            self.registry = _cw.make_registry(self.value_dtype)
+            if self.gdb:
+                _cw.build_pair_addr_maps(self.registry, self._pair_a, self._pair_b)
+            elif not self._use_direct_table:
                 _cw.build_addr_maps(self.registry, self._bits_a, self._bits_b)
         else:
-            self.registry = NumbaDict.empty(key_type=types.int64, value_type=_INNER_DICT_TYPE)
-        self.Hmat = np.zeros((0, 0))
-        self.Smat = np.zeros((0, 0))
+            inner_value_type = (
+                types.complex128
+                if np.issubdtype(self.value_dtype, np.complexfloating)
+                else types.float64
+            )
+            # Empty typed dict used by the kernels to allocate per-determinant
+            # inner dicts with the right value dtype.
+            self._inner_template = NumbaDict.empty(
+                key_type=types.int64, value_type=inner_value_type
+            )
+            self.registry = NumbaDict.empty(
+                key_type=types.int64,
+                value_type=types.DictType(types.int64, inner_value_type),
+            )
+        self.Hmat = np.zeros((0, 0), dtype=self.value_dtype)
+        self.Smat = np.zeros((0, 0), dtype=self.value_dtype)
 
     def add_basis_vector(self, new_vector):
         """Append new_vector to the basis and incrementally update Hmat and Smat.
@@ -195,12 +236,25 @@ class SubspaceHamiltonianBuilder:
         """
         n_new = len(self.basis)
         new_idx, new_val = new_vector
+        # Basis coefficient dtype follows the Hamiltonian (a real seed vector
+        # on a complex problem is promoted; a matching dtype is a no-op).
+        new_val = np.asarray(new_val, dtype=self.value_dtype)
         self.basis.append((new_idx, new_val))
 
         use_dense_hdiag, hdiag, hdiag1, jdiag, kdiag = self.H.diag_inputs()
 
-        col = np.zeros(n_new + 1, dtype=np.float64)
-        extra = {"use_dense_addr": self._use_direct_table} if self.backend == BACKEND_CPP else {}
+        col = np.zeros(n_new + 1, dtype=self.value_dtype)
+        extra: dict[str, object]
+        if self.backend == BACKEND_CPP:
+            extra = {"use_dense_addr": self._use_direct_table}
+            if self.gdb:
+                extra.update(
+                    pair_mode=True,
+                    pair_a=self._pair_a,
+                    pair_b=self._pair_b,
+                )
+        else:
+            extra = {"inner_template": self._inner_template}
         self._nk.add_basis_vector_fused(
             new_idx,
             new_val,
@@ -225,19 +279,22 @@ class SubspaceHamiltonianBuilder:
             col=col,
         )
 
-        Hnew = np.zeros((n_new + 1, n_new + 1))
+        Hnew = np.zeros((n_new + 1, n_new + 1), dtype=self.value_dtype)
         Hnew[:n_new, :n_new] = self.Hmat
         Hnew[:, n_new] = col
-        Hnew[n_new, :] = col
+        # conj(col) makes the update exactly Hermitian: H[n_new, i] = <b_n|H|b_i>.
+        Hnew[n_new, :] = np.conj(col)
         self.Hmat = Hnew
 
-        Snew = np.zeros((n_new + 1, n_new + 1))
+        Snew = np.zeros((n_new + 1, n_new + 1), dtype=self.value_dtype)
         Snew[:n_new, :n_new] = self.Smat
         for i in range(n_new + 1):
             ki, vi = self.basis[i]
+            # compact_dot is conjugate-linear in its first argument:
+            # s = <b_i|b_n>.
             s = _compact_dot(ki, vi, new_idx, new_val)  # merge join (both sorted)
             Snew[i, n_new] = s
-            Snew[n_new, i] = s
+            Snew[n_new, i] = np.conj(s)
         self.Smat = Snew
 
         return self.Hmat, self.Smat

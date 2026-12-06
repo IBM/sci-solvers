@@ -54,7 +54,9 @@ run an external binary (Dice, EVSL) need it built first; see
   see [code](https://github.com/caleb-johnson/Dice) and
   [Qiskit wrapper](https://github.com/Qiskit/qiskit-addon-dice-solver).
 * **Truncated Davidson** (`truncated_davidson`) — our sparse selected-CI implementation
-  of the Davidson method ([Davidson, 1975, J. Comput. Phys.](https://doi.org/10.1016/0021-9991(75)90065-0));
+  of the Davidson method ([Davidson, 1975, J. Comput. Phys.](https://doi.org/10.1016/0021-9991(75)90065-0))
+  for real or complex Hermitian integrals, on spatial, spinless and explicit
+  pair (GDB) bases, with an optional fully sparse torch/GPU backend;
   see [code](src/sci_solvers/energy_solvers/truncated_davidson_solver) and
   [guide](docs/solvers/truncated_davidson.md).
 * **General-algebra solvers** — **ARPACK**, **Davidson**, **LOBPCG**, **PRIMME**,

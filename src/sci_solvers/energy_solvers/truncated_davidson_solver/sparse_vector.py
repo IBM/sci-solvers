@@ -34,18 +34,31 @@ from sci_solvers.energy_solvers.truncated_davidson_solver.hash_table import (
 # =====================================================================
 
 
-def init_flat_growable(capacity: int = 16):
+def init_flat_growable(capacity: int = 16, dtype: np.dtype | type = np.float64):
     """Return an empty growable flat vector (keys, vals) with initial capacity `capacity`.
 
     Grows automatically on insert. Default of 16 suits small seed/unit vectors.
+    `dtype` is the value dtype (np.float64 or np.complex128) and defaults to
+    float64 so the real path keeps its historical zero-argument call form.
     """
-    keys, vals, _cnt = ht_new_growable(capacity)
+    keys, vals, _cnt = ht_new_growable(capacity, dtype)
     return keys, vals
 
 
-def from_single(idx: int, value: float = 1.0, capacity: int = 4):
-    """Return a single-entry growable flat vector with v[idx] = value."""
-    keys, vals = init_flat_growable(capacity)
+def from_single(
+    idx: int,
+    value: complex = 1.0,
+    capacity: int = 4,
+    dtype: np.dtype | type | None = None,
+):
+    """Return a single-entry growable flat vector with v[idx] = value.
+
+    `dtype=None` infers the value dtype from the value itself via
+    ``np.result_type(value)`` (``1.0`` -> float64, ``1j`` -> complex128).
+    """
+    if dtype is None:
+        dtype = np.result_type(value)
+    keys, vals = init_flat_growable(capacity, dtype)
     return set_value(keys, vals, np.int64(idx), value)
 
 
@@ -76,7 +89,7 @@ def _cnt_box(keys: np.ndarray) -> np.ndarray:
 
 
 @njit(cache=True)
-def multiply(s: float, keys: np.ndarray, vals: np.ndarray) -> None:
+def multiply(s: complex, keys: np.ndarray, vals: np.ndarray) -> None:
     """Scale v in-place: vals[i] *= s for every live entry."""
     for i in range(keys.shape[0]):
         if keys[i] != EMPTY:
@@ -84,39 +97,56 @@ def multiply(s: float, keys: np.ndarray, vals: np.ndarray) -> None:
 
 
 @njit(cache=True)
-def dot(keys1: np.ndarray, vals1: np.ndarray, keys2: np.ndarray, vals2: np.ndarray) -> float:
-    """Dot product of two flat vectors (fixed or growable).
+def dot(keys1: np.ndarray, vals1: np.ndarray, keys2: np.ndarray, vals2: np.ndarray) -> complex:
+    """Inner product <v1|v2> of two flat vectors (fixed or growable).
+
+    Conjugate-linear in the FIRST argument: ``sum conj(vals1[i]) * vals2[j]``.
+    On real data the conjugation is a no-op.
 
     Iterates the smaller-capacity side and probes the larger; uses capacity as
     a proxy for live count (load <= 0.5 makes this equivalent for the swap decision
-    without paying two extra full-array scans to compute exact counts).
+    without paying two extra full-array scans to compute exact counts). When the
+    sides are swapped for that reason, the accumulated result is conjugated back
+    so the returned value is still <v1|v2>.
     Not valid on compact vectors -- use compact_dot() for those.
     """
-    if keys1.shape[0] > keys2.shape[0]:
+    swapped = keys1.shape[0] > keys2.shape[0]
+    if swapped:
         keys1, vals1, keys2, vals2 = keys2, vals2, keys1, vals1
 
-    total = 0.0
+    # Zero of the value dtype (works for both float64 and complex128).
+    total = np.zeros(1, dtype=vals1.dtype)[0]
     for i in range(keys1.shape[0]):
         k = keys1[i]
         if k != EMPTY:
             j = _slot(keys2, k)
             if keys2[j] == k:
-                total += vals1[i] * vals2[j]
+                total += np.conj(vals1[i]) * vals2[j]
+    if swapped:
+        return np.conj(total)
     return total
 
 
 @njit(cache=True)
 def normalize(keys: np.ndarray, vals: np.ndarray, tol: float = 1e-14) -> None:
-    """Normalize v in-place: v /= ||v||. No-op if ||v|| < tol."""
+    """Normalize v in-place: v /= ||v||. No-op if ||v|| < tol.
+
+    Uses the conjugate-linear dot, so ||v|| = sqrt(<v|v>) is real for both
+    real and complex vectors.
+    """
     norm_v = dot(keys, vals, keys, vals) ** 0.5
-    if norm_v < tol:
+    if abs(norm_v) < tol:
         return
     multiply(1.0 / norm_v, keys, vals)
 
 
 @njit(cache=True)
 def axpy_grow(
-    base_keys: np.ndarray, base_vals: np.ndarray, keys: np.ndarray, vals: np.ndarray, s: float = 1.0
+    base_keys: np.ndarray,
+    base_vals: np.ndarray,
+    keys: np.ndarray,
+    vals: np.ndarray,
+    s: complex = 1.0,
 ):
     """Growable axpy: base += s * vec, resizing base as needed.
 
@@ -132,7 +162,7 @@ def axpy_grow(
 
 
 @njit(cache=True)
-def set_value(keys: np.ndarray, vals: np.ndarray, key: np.int64, value: float):
+def set_value(keys: np.ndarray, vals: np.ndarray, key: np.int64, value: complex):
     """Set v[key] = value (overwrite). Growable only; grows if needed.
 
     Returns (keys, vals) -- caller MUST reassign.
@@ -150,8 +180,11 @@ def set_value(keys: np.ndarray, vals: np.ndarray, key: np.int64, value: float):
 
 
 @njit(cache=True, fastmath=True)
-def compact_dot(idx1: np.ndarray, val1: np.ndarray, idx2: np.ndarray, val2: np.ndarray) -> float:
-    """Dot product of two compact sorted vectors via two-pointer merge join: O(n+m).
+def compact_dot(idx1: np.ndarray, val1: np.ndarray, idx2: np.ndarray, val2: np.ndarray) -> complex:
+    """Inner product <v1|v2> of two compact sorted vectors via two-pointer merge join: O(n+m).
+
+    Conjugate-linear in the FIRST argument: ``sum conj(val1[i]) * val2[j]``.
+    On real data the conjugation is a no-op.
 
     fastmath=True enables SIMD reduction; data-dependent pointer advances in the
     while loop prevent vectorization there, but the accumulator benefits.
@@ -160,7 +193,9 @@ def compact_dot(idx1: np.ndarray, val1: np.ndarray, idx2: np.ndarray, val2: np.n
     j = 0
     n1 = idx1.shape[0]
     n2 = idx2.shape[0]
-    total = 0.0
+    # Zero of the value dtype (works for both float64 and complex128); a compact
+    # vector may legitimately be empty, so this cannot index val1[0].
+    total = np.zeros(1, dtype=val1.dtype)[0]
     while i != n1 and j != n2:
         ki = idx1[i]
         kj = idx2[j]
@@ -169,7 +204,7 @@ def compact_dot(idx1: np.ndarray, val1: np.ndarray, idx2: np.ndarray, val2: np.n
         elif ki > kj:
             j += 1
         else:
-            total += val1[i] * val2[j]
+            total += np.conj(val1[i]) * val2[j]
             i += 1
             j += 1
     return total
@@ -187,7 +222,7 @@ def from_flat(keys: np.ndarray, vals: np.ndarray):
             n += 1
 
     out_idx = np.empty(n, dtype=np.int64)
-    out_val = np.empty(n, dtype=np.float64)
+    out_val = np.empty(n, dtype=vals.dtype)
     p = 0
     for i in range(keys.shape[0]):
         k = keys[i]
@@ -245,16 +280,19 @@ def compact_truncate(keys: np.ndarray, vals: np.ndarray, target_size: int):
 
 @njit(cache=True, fastmath=True)
 def compact_norm(val: np.ndarray) -> float:
-    """Return ||v|| = sqrt(sum(v_i**2)) with one pass, zero allocation."""
+    """Return ||v|| = sqrt(sum(abs(v_i)**2)) with one pass, zero allocation.
+
+    Uses the magnitude squared so complex vectors get the Hermitian norm.
+    """
     total = 0.0
     for i in range(val.shape[0]):
         v = val[i]
-        total += v * v
+        total += abs(v) ** 2
     return total**0.5
 
 
 @njit(cache=True)
-def compact_multiply(s: float, val: np.ndarray) -> None:
+def compact_multiply(s: complex, val: np.ndarray) -> None:
     """Scale v in-place. No EMPTY check needed -- compact vectors have no holes."""
     for i in range(val.shape[0]):
         val[i] = s * val[i]
