@@ -1,0 +1,100 @@
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+# Do not let a main build cancel a published-release build.
+concurrency:
+  group: docs-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      deploy: ${{ steps.policy.outputs.deploy }}
+    steps:
+      # Until the first published GitHub Release, the push branch deploys automatically.
+      # After that, only release.published deploys, using the release's tag.
+      # Draft releases and bare tag pushes do not switch the policy. Published
+      # prereleases do. Pushes and pull requests continue to get build checks.
+      - name: Select documentation source and deployment policy
+        id: policy
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let deploy = false;
+            let ref = context.sha;
+            if (context.eventName === 'release') {
+              ref = context.payload.release.tag_name;
+              deploy = true;
+            } else if (context.eventName === 'push') {
+              const releases = await github.paginate(github.rest.repos.listReleases, {
+                ...context.repo, per_page: 100
+              });
+              deploy = !releases.some(release => !release.draft);
+            }
+            core.setOutput('ref', ref);
+            core.setOutput('deploy', String(deploy));
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.policy.outputs.ref }}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: docs/uv.lock
+      - name: Build public documentation
+        env:
+          DOCS_REF: ${{ github.event_name == 'release' && github.event.release.tag_name || github.head_ref || github.ref_name }}
+        run: uv run --project docs --frozen python scripts/build_docs.py
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.policy.outputs.deploy == 'true'
+        with:
+          path: site
+
+  deploy:
+    if: needs.build.outputs.deploy == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      # Recheck after the build in case the first release was published while
+      # a branch build was running. It must not overwrite the released docs.
+      - name: Recheck deployment policy
+        id: policy
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let deploy = context.eventName === 'release';
+            if (context.eventName === 'push') {
+              const releases = await github.paginate(github.rest.repos.listReleases, {
+                ...context.repo, per_page: 100
+              });
+              deploy = !releases.some(release => !release.draft);
+            }
+            core.setOutput('deploy', String(deploy));
+      - uses: actions/configure-pages@v5
+        if: steps.policy.outputs.deploy == 'true'
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+        if: steps.policy.outputs.deploy == 'true'

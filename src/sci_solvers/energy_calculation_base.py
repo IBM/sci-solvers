@@ -357,8 +357,10 @@ class EnergyCalculatorBase(ABC):
         ```
 
         Args:
-            ci_strs_batches: List of ``(strs_a, strs_b)`` int64-array tuples.  You must provide exactly one of `ci_strs_batches` or `bitstring_matrix`
-            bitstring_matrix: List of matrices, expected to be np.ndarray of type bool. You must provide exactly one of `ci_strs_batches` or `bitstring_matrix`
+            ci_strs_batches: List of ``(strs_a, strs_b)`` int64-array tuples.
+                Provide exactly one of this argument or ``bitstring_matrix_batches``.
+            bitstring_matrix_batches: List of boolean NumPy matrices, one per batch.
+                Provide exactly one of this argument or ``ci_strs_batches``.
             sort_ci_strs: Sort and deduplicate each batch's alpha/beta CI strings with
                 ``np.unique`` before solving. Defaults to ``True`` so solvers that require
                 strictly ascending strings (the general-algebra family) work out of the

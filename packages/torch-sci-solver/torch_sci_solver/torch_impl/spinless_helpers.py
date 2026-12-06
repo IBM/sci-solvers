@@ -248,6 +248,36 @@ def dets_to_python_ints(dets: Tensor) -> "np.ndarray":
     return np.array(out, dtype=object)
 
 
+def _strings_to_limb_matrix(strs, n_limbs: int) -> "np.ndarray":
+    """Pack determinant bitmasks into a low-limb-first ``(N, n_limbs)`` int64 matrix.
+
+    A 2-D integer input is treated as an already-packed limb matrix. Otherwise
+    each limb column is extracted with one ``np.fromiter`` pass over the Python
+    ints, which avoids materialising a per-string list of limbs; any
+    spin-orbital width works because the packing is the usual multi-limb layout.
+    """
+    arr = np.asarray(strs)
+    if arr.ndim == 2 and np.issubdtype(arr.dtype, np.integer):
+        return np.ascontiguousarray(arr.astype(np.int64))
+    if arr.dtype.kind in "iu":
+        values = [int(v) for v in arr.reshape(-1)]
+    else:
+        # ``np.asarray`` picks float64 for a Python list mixing values above
+        # the int64 range with ordinary small ints, silently rounding bit-63
+        # strings and dropping their low bits; an object array keeps the exact
+        # ints.
+        values = [int(v) for v in np.asarray(strs, dtype=object).reshape(-1)]
+    mask64 = (1 << 64) - 1
+    out = np.empty((len(values), n_limbs), dtype=np.int64)
+    for k in range(n_limbs):
+        shift = 64 * k
+        column = np.fromiter(
+            ((value >> shift) & mask64 for value in values), dtype=np.uint64, count=len(values)
+        )
+        out[:, k] = column.view(np.int64)
+    return out
+
+
 def spinless_basis_from_array(
     strs,
     n_spinorb: int,
@@ -275,8 +305,7 @@ def spinless_basis_from_array(
         device = torch.device(device)
 
     n_limbs = _n_limbs_for(n_spinorb)
-    rows = [_split_to_limbs(int(x), n_limbs) for x in strs]
-    arr = np.array(rows, dtype=np.int64).reshape(-1, n_limbs)
+    arr = _strings_to_limb_matrix(strs, n_limbs)
     if arr.shape[0] == 0:
         raise ValueError("spinless_basis_from_array: empty determinant list.")
     dets_np = np.unique(arr, axis=0)

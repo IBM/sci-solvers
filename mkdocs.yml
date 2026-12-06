@@ -1,0 +1,116 @@
+site_name: sci-solvers
+site_description: Selected configuration interaction on CPUs and GPUs
+site_url: https://ibm.github.io/sci-solvers/
+repo_name: IBM/sci-solvers
+repo_url: https://github.com/IBM/sci-solvers
+edit_uri: ""
+docs_dir: build/docs-src
+site_dir: site
+
+theme:
+  variant: modern
+  font:
+    text: IBM Plex Sans
+    code: IBM Plex Mono
+  palette:
+    # The first palette is the default, independent of the OS preference.
+    - scheme: default
+      primary: black
+      accent: blue
+      toggle:
+        icon: material/brightness-4
+        name: Switch to dark mode
+    - scheme: slate
+      primary: black
+      accent: blue
+      toggle:
+        icon: material/brightness-7
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - content.code.copy
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+
+plugins:
+  - mkdocstrings:
+      custom_templates: docs/templates
+      handlers:
+        python:
+          paths: [src, packages/torch-sci-solver]
+          options:
+            allow_inspection: false
+            docstring_style: auto
+            docstring_section_style: table
+            filters: ["!^_(?!_call__$)"]
+            inherited_members: true
+            merge_init_into_class: true
+            show_root_heading: false
+            show_signature_annotations: true
+            separate_signature: true
+            signature_crossrefs: true
+            show_symbol_type_heading: true
+            show_source: false
+            members_order: source
+
+nav:
+  - Home: index.md
+  - TorchSCISolver:
+      - Overview and examples: torch-sci-solver.md
+      - Solver options: solvers/torch_sci.md
+      - Distributed solving: distributed_state_vector.md
+  - Solver integrations:
+      - Overview and feature matrix: solvers/index.md
+      - PySCF: solvers/pyscf.md
+      - SBD: solvers/sbd.md
+      - Dice: solvers/dice.md
+      - General-algebra solvers: solvers/general_algebra.md
+      - fulqrum backend: solvers/fulqrum.md
+      - Truncated Davidson: solvers/truncated_davidson.md
+      - External builds: external-solvers.md
+  - API reference:
+      - Package index: api/index.md
+      - sci_solvers:
+          - hamiltonian: api/sci_solvers/hamiltonian.md
+          - eigen_states: api/sci_solvers/eigen_states.md
+          - eigen_problem: api/sci_solvers/eigen_problem.md
+          - energy_calculation_base: api/sci_solvers/energy_calculation_base.md
+          - fulqrum_ramps: api/sci_solvers/fulqrum_ramps.md
+          - energy_solvers:
+              - factory: api/sci_solvers/energy_solvers/factory.md
+              - torch_sci_solver: api/sci_solvers/energy_solvers/torch_sci_solver.md
+              - pyscf_solver: api/sci_solvers/energy_solvers/pyscf_solver.md
+              - sbd_solver: api/sci_solvers/energy_solvers/sbd_solver.md
+              - dice_solver: api/sci_solvers/energy_solvers/dice_solver.md
+              - general_algebra_base: api/sci_solvers/energy_solvers/general_algebra_base.md
+              - truncated_davidson_solver:
+                  - solver: api/sci_solvers/energy_solvers/truncated_davidson_solver/solver.md
+              - general_algebra_solvers:
+                  - arpack: api/sci_solvers/energy_solvers/general_algebra_solvers/arpack.md
+                  - davidson: api/sci_solvers/energy_solvers/general_algebra_solvers/davidson.md
+                  - lobpcg: api/sci_solvers/energy_solvers/general_algebra_solvers/lobpcg.md
+                  - primme: api/sci_solvers/energy_solvers/general_algebra_solvers/primme.md
+                  - slepc: api/sci_solvers/energy_solvers/general_algebra_solvers/slepc.md
+                  - evsl: api/sci_solvers/energy_solvers/general_algebra_solvers/evsl.md
+                  - pyscf_davidson: api/sci_solvers/energy_solvers/general_algebra_solvers/pyscf_davidson.md
+      - torch_sci_solver:
+          - qiskit: api/torch_sci_solver/qiskit.md
+          - shots: api/torch_sci_solver/shots.md
+          - torch_impl:
+              - qiskit_adapter: api/torch_sci_solver/torch_impl/qiskit_adapter.md
+              - pairs: api/torch_sci_solver/torch_impl/pairs.md
+              - spinless_helpers: api/torch_sci_solver/torch_impl/spinless_helpers.md
+              - sbdiag: api/torch_sci_solver/torch_impl/sbdiag.md
+  - Cite this work: references.md
