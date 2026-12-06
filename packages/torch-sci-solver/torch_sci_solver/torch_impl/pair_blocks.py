@@ -549,6 +549,7 @@ def _spin_groups(
     pair_order = torch.argsort(group_of_pair, stable=True)
     pair_counts = torch.bincount(group_of_pair, minlength=n_groups)
     pair_off = torch.cumsum(pair_counts, 0) - pair_counts
+    del group_of_pair
 
     groups: list[_Group] = []
     for g in range(n_groups):
@@ -615,6 +616,8 @@ def _verified_buckets(
     fp2 = torch.zeros(m_axis, dtype=torch.int64, device=device)
     fp1.index_add_(0, inv, vals * _FP_C1)
     fp2.index_add_(0, inv, vals * _FP_C2)
+    # The length-N fingerprint workspace is not needed during exact verification.
+    del inv, vals
     fp = torch.stack((lengths, fp1, fp2), dim=1)
     _unique, inverse = torch.unique(fp, dim=0, return_inverse=True)
     counts = torch.bincount(inverse, minlength=int(_unique.shape[0]))
