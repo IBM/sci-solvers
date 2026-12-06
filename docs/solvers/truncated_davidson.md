@@ -5,6 +5,9 @@ matrix. Each iteration retains the largest CI amplitudes, and RDMs are built on
 the nonzero support. It supports real or complex Hermitian integrals, spatial
 and spinless bases, multiple roots and one batch per call, on CPU or GPU.
 
+The algorithm follows the truncated Davidson scheme of
+[Cotton, 2022, J. Chem. Phys.](https://doi.org/10.1063/5.0115796).
+
 ## Usage
 
 ```python
