@@ -119,11 +119,13 @@ collinear basis whose determinant sectors the Hamiltonian does not couple.
 
 ## Backends
 
-`backend="numba"` is the default and runs on the CPU. `"cpp"` uses an equivalent
-optional C++ extension, built during installation when a compiler is available.
-Requesting it without a built extension raises `ImportError`. The C++ kernels
+`backend="auto"` is the default: it uses the optional C++ extension when it is
+built, otherwise numba on the CPU for TPB/spinless and torch for GDB. `"cpp"`
+uses the C++ extension, built during installation when a compiler is available;
+requesting it without a built extension raises `ImportError`. The C++ kernels
 support real and complex128 integrals, the spatial/spinless paths, and GDB
-pair-list mode.
+pair-list mode. `"numba"` and `"torch"` can be selected explicitly; numba is the
+CPU fallback when the extension is unavailable.
 
 `backend="torch"` runs on `device`, which defaults to `"auto"`: CUDA when a GPU
 is available, otherwise CPU (`"cpu"`/`"cuda"` are honored; `"mps"` is rejected

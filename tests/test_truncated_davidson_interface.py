@@ -18,6 +18,9 @@ import numpy as np
 import pytest
 
 from sci_solvers.energy_solvers.factory import create_solver
+from sci_solvers.energy_solvers.truncated_davidson_solver.truncated_davidson import (
+    cpp_kernels_available,
+)
 
 SETTINGS = {
     "symmetrize_spin": False,
@@ -85,6 +88,31 @@ def test_preflight_reports_batches_and_resolved_engine():
     assert plan["device"] == "cpu"
     assert plan["kernel"] == "torch"
     assert plan["settings"]["max_cycle"] == 9
+
+
+def test_auto_backend_prefers_cpp_then_numba():
+    """``backend="auto"`` uses cpp when built and numba as the CPU fallback."""
+    solver = create_solver("truncated_davidson", symmetrize_spin=False)
+    expected = "cpp" if cpp_kernels_available() else "numba"
+    assert solver.backend == expected
+    assert solver.config["backend"] == expected
+    assert solver.config["backend_requested"] == "auto"
+
+
+def test_auto_backend_uses_torch_for_gdb_fallback_distributed_and_kernels():
+    """GDB falls back to torch without cpp; distributed/custom kernels force torch."""
+    gdb = create_solver("truncated_davidson", symmetrize_spin=False, mode="gdb")
+    assert gdb.backend == ("cpp" if cpp_kernels_available() else "torch")
+
+    distributed = create_solver(
+        "truncated_davidson",
+        symmetrize_spin=False,
+        distributed={"world_size": 2, "backend": "gloo"},
+    )
+    assert distributed.backend == "torch"
+
+    kernel = create_solver("truncated_davidson", symmetrize_spin=False, kernel="triton")
+    assert kernel.backend == "torch"
 
 
 def test_per_call_settings_override_constructor_and_unknown_rejected():

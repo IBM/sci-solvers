@@ -54,6 +54,34 @@ if TYPE_CHECKING:
     import torch
 
 
+def cpp_kernels_available() -> bool:
+    """Whether the optional C++ kernel extension can be imported."""
+    try:
+        from sci_solvers.energy_solvers.truncated_davidson_solver import (  # noqa: PLC0415
+            kernels_cpp_wrapper,  # noqa: F401
+        )
+    except ImportError:
+        return False
+    return True
+
+
+def resolve_backend(backend: str, *, mode: str, distributed: object, kernel: str) -> str:
+    """Resolve ``backend="auto"`` to the fastest available backend for the call.
+
+    The C++ kernels are preferred when the optional extension is built. Without
+    them, TPB/spinless fall back to numba (faster than torch CPU on those paths)
+    and GDB falls back to torch (numba has no pair kernels). Distributed and
+    explicitly selected connection kernels force torch.
+    """
+    if backend != "auto":
+        return backend
+    if (distributed is not None and distributed is not False) or kernel != "auto":
+        return "torch"
+    if cpp_kernels_available():
+        return "cpp"
+    return "torch" if mode == "gdb" else "numba"
+
+
 def _solve_generalized_eigenproblem(
     Hmat: np.ndarray, Smat: np.ndarray, nroots: int = 1, cutoff: float = 1e-7
 ):
@@ -316,7 +344,7 @@ def truncated_davidson(
     seed_indices: np.ndarray | None = None,
     distributed: bool | dict | None = None,
     mode: str = "tpb",
-    backend: str = "numba",
+    backend: str = "auto",
     device: str | torch.device = "auto",
     kernel: str = "auto",
     chunk_size: int = 2_000_000,
@@ -409,8 +437,10 @@ def truncated_davidson(
         The C++ backend returns amplitudes in the spin-block convention; the
         torch backend returns torch-sci's interleaved-Wick pair convention.
     backend : str
-        Kernel backend: ``"numba"`` (default, CPU, real or complex, TPB only),
-        ``"cpp"`` (CPU, real or complex, TPB or GDB pair lists), or ``"torch"``
+        ``"auto"`` (default) selects the C++ kernels when the optional extension
+        is built, otherwise numba for TPB/spinless and torch for GDB. The
+        explicit values are ``"numba"`` (CPU, real or complex, TPB only),
+        ``"cpp"`` (CPU, real or complex, TPB or GDB pair lists), and ``"torch"``
         (sparse GPU/CPU backend, dispatched to
         ``torch_backend.truncated_davidson_torch``).
     device : str or torch.device
@@ -435,24 +465,27 @@ def truncated_davidson(
         dim : na * nb (dense CI vector length).
         history : list of per-iteration diagnostic dicts.
     """
-    if backend not in ("numba", "cpp", "torch"):
-        raise ValueError(f"Unknown backend {backend!r}; expected 'numba', 'cpp' or 'torch'.")
+    if backend not in ("auto", "numba", "cpp", "torch"):
+        raise ValueError(
+            f"Unknown backend {backend!r}; expected 'auto', 'numba', 'cpp' or 'torch'."
+        )
+    if mode not in ("tpb", "gdb"):
+        raise ValueError(f"mode must be 'tpb' or 'gdb', got {mode!r}.")
+    if kernel not in ("auto", "torch", "triton"):
+        raise ValueError(f"kernel must be 'auto', 'torch' or 'triton', got {kernel!r}.")
+    backend = resolve_backend(backend, mode=mode, distributed=distributed, kernel=kernel)
 
     if distributed is not None and backend != "torch":
         raise ValueError(
             f"distributed is only supported with backend='torch'; got backend={backend!r}."
         )
 
-    if mode not in ("tpb", "gdb"):
-        raise ValueError(f"mode must be 'tpb' or 'gdb', got {mode!r}.")
     if mode == "gdb" and backend not in ("cpp", "torch"):
         raise NotImplementedError(
             f"mode='gdb' requires backend='cpp' or 'torch'; got backend={backend!r}. "
             "The numba backend has no pair kernels."
         )
 
-    if kernel not in ("auto", "torch", "triton"):
-        raise ValueError(f"kernel must be 'auto', 'torch' or 'triton', got {kernel!r}.")
     if backend != "torch" and kernel != "auto":
         # Rejected rather than ignored: only the torch backend has selectable
         # connection kernels, so accepting this would silently drop it.

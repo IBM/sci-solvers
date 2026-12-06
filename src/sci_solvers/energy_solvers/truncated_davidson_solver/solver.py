@@ -40,6 +40,7 @@ from sci_solvers.energy_solvers.truncated_davidson_solver.hamiltonian import (
     insert_reference_strings,
 )
 from sci_solvers.energy_solvers.truncated_davidson_solver.truncated_davidson import (
+    resolve_backend,
     truncated_davidson,
 )
 from sci_solvers.hamiltonian import HamiltonianData
@@ -423,7 +424,7 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
         ignore_res: bool | None = True,
         print_every: int = 5,
         add_reference_determinant: bool = True,
-        backend: str = "numba",
+        backend: str = "auto",
         device: "str | torch.device" = "auto",
         kernel: str = "auto",
         distributed: bool | dict | None = None,
@@ -510,13 +511,14 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             flat path, which has no alpha/beta reference to inject and uses the batch verbatim
             (a single-root solve is seeded from its first determinant).
         backend : str
-            Diagonalization backend: ``"numba"`` (default), ``"cpp"`` or
-            ``"torch"``. ``"torch"`` runs the sparse Davidson on ``device`` with
+            ``"auto"`` (default) selects the C++ kernels when the optional
+            extension is built, otherwise numba for TPB/spinless and torch for
+            GDB. Explicit values are ``"numba"``, ``"cpp"`` and ``"torch"``.
+            ``"torch"`` runs the sparse Davidson on ``device`` with
             ``chunk_size``-sized connection chunks; ``"numba"`` and ``"cpp"`` are
             CPU-only and ignore ``device`` / ``chunk_size``. Complex Hermitian
-            integrals are auto-detected on the numba, cpp and torch backends.
-            The cpp backend supports TPB and GDB pair-list bases; numba is TPB
-            only.
+            integrals are auto-detected on all backends. The cpp backend
+            supports TPB and GDB pair-list bases; numba is TPB only.
         device : str or torch.device
             Torch device for ``backend="torch"``: ``"auto"`` (default) selects
             CUDA when available, otherwise CPU; an explicit ``"cpu"``/``"cuda"``
@@ -559,10 +561,14 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             nroots=nroots,
             **kwargs,
         )
-        if backend not in ("numba", "cpp", "torch"):
-            raise ValueError(f"backend must be 'numba', 'cpp' or 'torch', got {backend!r}.")
+        if backend not in ("auto", "numba", "cpp", "torch"):
+            raise ValueError(f"backend must be 'auto', 'numba', 'cpp' or 'torch', got {backend!r}.")
         if kernel not in ("auto", "torch", "triton"):
             raise ValueError(f"kernel must be 'auto', 'torch' or 'triton', got {kernel!r}.")
+        if mode not in ("tpb", "gdb"):
+            raise ValueError(f"mode must be 'tpb' or 'gdb', got {mode!r}.")
+        backend_requested = backend
+        backend = resolve_backend(backend, mode=mode, distributed=distributed, kernel=kernel)
         if backend != "torch" and kernel != "auto":
             # Rejected rather than ignored: only the torch backend has selectable
             # connection kernels, so accepting this would silently drop it.
@@ -574,8 +580,6 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             raise ValueError(
                 f"distributed is only supported with backend='torch'; got backend={backend!r}."
             )
-        if mode not in ("tpb", "gdb"):
-            raise ValueError(f"mode must be 'tpb' or 'gdb', got {mode!r}.")
         if mode == "gdb" and backend not in ("cpp", "torch"):
             raise NotImplementedError(
                 f"mode='gdb' requires backend='cpp' or 'torch'; got "
@@ -598,6 +602,7 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
         self.print_every = print_every
         self.add_reference_determinant = add_reference_determinant
         self.backend = backend
+        self.backend_requested = backend_requested
         self.device = device
         self.kernel = kernel
         self.distributed = distributed
@@ -605,8 +610,8 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
         self.dtype = dtype
         self.chunk_size = chunk_size
 
-        # The torch backend does not touch numba, so skip the JIT warmup there.
-        if self.backend != "torch":
+        # Only the numba backend uses the JIT kernels.
+        if self.backend == "numba":
             _warmup_numba()
 
     def _call_settings(self, **overrides: Any) -> dict[str, Any]:
@@ -688,6 +693,7 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
         return {
             "solver": "truncated_davidson",
             "backend": self.backend,
+            "backend_requested": self.backend_requested,
             "device": str(self.device),
             "kernel": self.kernel,
             "dtype": str(self.dtype),
@@ -729,7 +735,7 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
             "rdm1": True,
             "rdm2": True,
             "sparse": True,
-            "backends": ["numba", "cpp", "torch"],
+            "backends": ["auto", "numba", "cpp", "torch"],
             "gpu": {"torch": True, "numba": False, "cpp": False},
             "distributed": {"cpu": "gloo", "gpu": "nccl"},
             "kernels": ["auto", "torch", "triton"],
