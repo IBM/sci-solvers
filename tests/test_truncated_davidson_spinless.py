@@ -350,6 +350,31 @@ def test_collinear_flat_solver_matches_spatial_solver():
     np.testing.assert_allclose(flat_energies, ref, atol=1e-7)
 
 
+@pytest.mark.parametrize("backend", ["numba", "cpp", "torch"])
+def test_collinear_solver_matches_dense_on_every_backend(backend):
+    """Collinear flat solves agree with the dense flat operator on all backends."""
+    if backend == "cpp":
+        pytest.importorskip(
+            "sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper"
+        )
+    n_half, n_up, n_down, nroots, seed = 3, 2, 1, 3, 1
+    hcore, eri, hcore_so, eri_so, strs_a, strs_b, flat = _collinear_flat_problem(
+        n_half, n_up, n_down, seed
+    )
+    n_particles = n_up + n_down
+    ref = np.sort(np.linalg.eigvalsh(_spinless_dense(hcore_so, eri_so, n_particles, flat)))[:nroots]
+
+    solver = _spinless_solver(
+        nroots,
+        backend=backend,
+        device="cpu" if backend == "torch" else "auto",
+        add_reference_determinant=False,
+    )
+    got = _solve_energies(solver, [flat], hcore_so, eri_so, 2 * n_half, n_particles)
+
+    np.testing.assert_allclose(got, ref, atol=1e-7)
+
+
 def test_collinear_single_root_seeds_from_batch_not_hf():
     """A single-root collinear solve must not be stranded on the out-of-sector HF level.
 

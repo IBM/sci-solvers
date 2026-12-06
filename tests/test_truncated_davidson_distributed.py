@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 import torch
 from pyscf.fci.cistring import make_strings
+from test_truncated_davidson_spinless import _collinear_flat_problem
 
 from sci_solvers.energy_solvers.truncated_davidson_solver import (
     TruncatedDavidsonSolver,
@@ -202,6 +203,47 @@ def test_gloo_spinless_matches_single_process_and_rdm_energy():
     np.testing.assert_allclose(got_state.energy, ref_state.energy, atol=TIGHT_ATOL, rtol=0)
     np.testing.assert_allclose(got_state.rdm1, ref_state.rdm1, atol=1e-8)
     assert np.trace(got_state.rdm1).real == pytest.approx(n_particles, abs=1e-8)
+
+
+def test_gloo_collinear_spinless_matches_single_process():
+    """A collinear flat basis stays correct when the state vector is distributed."""
+    n_half, n_up, n_down, seed = 3, 2, 1, 1
+    _, _, hcore_so, eri_so, _, _, flat = _collinear_flat_problem(n_half, n_up, n_down, seed)
+    n_particles = n_up + n_down
+    ci = (flat, np.zeros(1, dtype=np.int64))
+    kwargs = dict(
+        nroots=2,
+        n_extra_roots=0,
+        eps=1e-9,
+        max_iter=100,
+        delta_max=0.0,
+        delta_min=0.0,
+        add_reference_determinant=False,
+    )
+    ref = torch_backend.truncated_davidson_torch(
+        ci, hcore_so, eri_so, 2 * n_half, (n_particles, 0), device="cpu", **kwargs
+    )
+    got = torch_backend.truncated_davidson_torch(
+        ci, hcore_so, eri_so, 2 * n_half, (n_particles, 0), distributed=GLOO, **kwargs
+    )
+    _compare(ref, got, len(flat))
+
+    single = TruncatedDavidsonSolver(
+        symmetrize_spin=False, nroots=2, eps=1e-9, max_cycle=100, backend="torch", device="cpu"
+    )
+    distributed = TruncatedDavidsonSolver(
+        symmetrize_spin=False, nroots=2, eps=1e-9, max_cycle=100, backend="torch", distributed=GLOO
+    )
+    ref_state = single.sci_solver_callable_eigen_states(
+        [flat], hcore_so, eri_so, 2 * n_half, n_particles, compute_rdm1=True, compute_rdm2=False
+    )[0].states
+    got_state = distributed.sci_solver_callable_eigen_states(
+        [flat], hcore_so, eri_so, 2 * n_half, n_particles, compute_rdm1=True, compute_rdm2=False
+    )[0].states
+    np.testing.assert_allclose(
+        [s.energy for s in got_state], [s.energy for s in ref_state], atol=TIGHT_ATOL, rtol=0
+    )
+    np.testing.assert_allclose(got_state[0].rdm1, ref_state[0].rdm1, atol=1e-8)
 
 
 def test_distributed_sparse_bound_and_replication():
