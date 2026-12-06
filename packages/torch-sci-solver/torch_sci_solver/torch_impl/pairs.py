@@ -820,15 +820,8 @@ def pair_basis_from_arrays(
     # partners for a given α are already contiguous — no explicit groupby.
     m_alpha = unique_alphas_np.shape[0]
     partners_alpha_offsets_np = np.zeros(m_alpha + 1, dtype=np.int64)
-    partners_alpha_pair_idx_np = np.empty(n_pairs, dtype=np.int64)
-    partners_alpha_beta_uid_np = np.empty(n_pairs, dtype=np.int64)
-    _fill_partners_csr(
-        alpha_uid,
-        beta_uid,
-        partners_alpha_offsets_np,
-        partners_alpha_pair_idx_np,
-        partners_alpha_beta_uid_np,
-    )
+    _fill_partners_offsets(alpha_uid, m_alpha, partners_alpha_offsets_np)
+    partners_alpha_pair_idx_np = np.arange(n_pairs, dtype=np.int64)
 
     # Partners CSR keyed by β. Requires sorting by β first — build via argsort.
     m_beta = unique_betas_np.shape[0]
@@ -844,16 +837,19 @@ def pair_basis_from_arrays(
     def strings_out(arr):
         return to_dev(arr if keep_limbs else arr[:, 0])
 
+    # Alpha-partner order is the global pair order; both read-only beta-uid
+    # views can share one device allocation.
+    beta_uid_t = to_dev(beta_uid)
     return PairBasis(
         alpha_of_pair=strings_out(a_limbs),
         beta_of_pair=strings_out(b_limbs),
         unique_alphas=strings_out(unique_alphas_np),
         unique_betas=strings_out(unique_betas_np),
         alpha_uid_of_pair=to_dev(alpha_uid),
-        beta_uid_of_pair=to_dev(beta_uid),
+        beta_uid_of_pair=beta_uid_t,
         partners_of_alpha_offsets=to_dev(partners_alpha_offsets_np),
         partners_of_alpha_pair_idx=to_dev(partners_alpha_pair_idx_np),
-        partners_of_alpha_beta_uid=to_dev(partners_alpha_beta_uid_np),
+        partners_of_alpha_beta_uid=beta_uid_t,
         partners_of_beta_offsets=to_dev(partners_beta_offsets_np),
         partners_of_beta_pair_idx=to_dev(partners_beta_pair_idx_np),
         partners_of_beta_alpha_uid=to_dev(partners_beta_alpha_uid_np),

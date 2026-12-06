@@ -502,18 +502,16 @@ def generate_pair_helpers(
     m_alpha = int(unique_alphas.shape[0])
     p_a_off = pair_basis.partners_of_alpha_offsets.to(device).to(torch.int64)
     p_a_idx = pair_basis.partners_of_alpha_pair_idx.to(device).to(torch.int64)
-    p_a_spec = pair_basis.partners_of_alpha_beta_uid.to(device).to(torch.int64)
     p_b_off = pair_basis.partners_of_beta_offsets.to(device).to(torch.int64)
     p_b_idx = pair_basis.partners_of_beta_pair_idx.to(device).to(torch.int64)
     p_b_spec = pair_basis.partners_of_beta_alpha_uid.to(device).to(torch.int64)
-    a_blk = torch.repeat_interleave(
-        torch.arange(m_alpha, dtype=torch.int64, device=device), p_a_off[1:] - p_a_off[:-1]
-    )
     b_blk = torch.repeat_interleave(
         torch.arange(m_beta, dtype=torch.int64, device=device), p_b_off[1:] - p_b_off[:-1]
     )
-    p_a_key = p_a_spec + a_blk * m_beta
+    # Alpha-partner CSR follows the global lex-sorted pair order exactly.
+    p_a_key = pair_keys
     p_b_key = p_b_spec + b_blk * m_alpha
+    del b_blk
 
     # Electron count per spin, read off the first pair. Every pair carries the
     # same count (enforced upstream by _validate_ci_basis), so any pair works.
