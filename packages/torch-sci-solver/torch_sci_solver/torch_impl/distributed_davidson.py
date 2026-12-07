@@ -3544,17 +3544,18 @@ def _reduced_norm(vector: Tensor, reduce: Callable[[Tensor], Tensor]) -> Tensor:
 
 
 def _cgs2(vector: Tensor, basis: Tensor, reduce: Callable[[Tensor], Tensor]) -> Tensor:
-    """Two-pass block classical Gram-Schmidt against ``basis`` rows.
+    """Two-pass block classical Gram-Schmidt in an owned ``vector`` buffer.
 
     Each pass is one all-reduce of the ``(d,)`` coefficient vector, matching
     ``_davidson_multi``'s unconditional two passes.
     The coefficients are the Hermitian inner products ``<basis_i|vector>``;
     ``basis.conj()`` is a no-op for real dtypes.
+    The caller must supply a private buffer that does not overlap ``basis``.
     """
     for _pass in range(2):
         coefficients = basis.conj() @ vector
         reduce(coefficients)
-        vector = vector - coefficients @ basis
+        vector.sub_(coefficients @ basis)
     return vector
 
 
@@ -4004,12 +4005,14 @@ def _solve_local_core(
         small = (denominator.abs() <= eps_reg).to(dtype)
         denominator = denominator - eps_reg * small
         next_vec = target / denominator
+        del denominator, small
 
         basis = C[:d]
         candidate: Optional[Tensor] = None
         norm_c = torch.zeros((), dtype=dtype, device=device)
         breakdown = True
-        for trial in (next_vec, target):
+        for attempt in range(2):
+            trial = next_vec if attempt == 0 else target.clone()
             norm_pre = _reduced_norm(trial, reduce)
             trial = _cgs2(trial, basis, reduce)
             if project_fn is not None:
@@ -4038,8 +4041,9 @@ def _solve_local_core(
                     break
             continue
 
-        correction = candidate / norm_c.clamp_min(tiny)
-        C[d] = correction
+        torch.div(candidate, norm_c.clamp_min(tiny), out=C[d])
+        correction = C[d]
+        del next_vec, target, trial, candidate, residuals
         HC[d] = apply_op(correction)
         n_matvecs += 1
         column = C[: d + 1].conj() @ HC[d]
@@ -4180,10 +4184,12 @@ def _davidson_single_local(
                 small = (denominator.abs() <= eps_reg).to(dtype)
                 denominator = denominator - eps_reg * small
                 next_vec = residual / denominator
+                del denominator, small
                 basis = C[: ib + 1]
                 candidate: Optional[Tensor] = None
                 breakdown = True
-                for trial in (next_vec, residual):
+                for attempt in range(2):
+                    trial = next_vec if attempt == 0 else residual.clone()
                     norm_pre = _reduced_norm(trial, reduce)
                     trial = _cgs2(trial, basis, reduce)
                     if project_fn is not None:
@@ -4195,7 +4201,8 @@ def _davidson_single_local(
                         break
                 if breakdown or candidate is None:
                     break
-                C[ib + 1] = candidate / norm_c.clamp_min(tiny)
+                torch.div(candidate, norm_c.clamp_min(tiny), out=C[ib + 1])
+                del next_vec, trial, candidate
                 HC[ib + 1] = matvec_local(C[ib + 1])
                 n_matvecs += 1
                 if project_fn is not None:
