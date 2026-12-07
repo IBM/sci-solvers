@@ -46,7 +46,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 import dataclasses
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 import torch
@@ -68,6 +68,16 @@ _VERIFY_ELEMENTS = 1 << 22
 # Keep the existing sort for smaller bases; avoid a GiB-scale pair-label array.
 _PAIR_SORT_LABEL_BYTES = 1 << 30
 _PAIR_INDEX_CHUNK_ELEMENTS = 1 << 20
+
+# Each explicit partner list has one entry per determinant, at eight bytes
+# per int64 entry. Chunk at 2**27 determinants (134,217,728): each full scratch
+# array then costs one GiB, and fingerprinting needs three such arrays;
+# spectator-key construction needs two besides its final output. This is a
+# scratch-memory guard, not a measured speed crossover. Smaller bases keep
+# bulk operations to avoid chunk launches and the host copy of CSR offsets.
+_CSR_SETUP_MIN_BYTES = 1 << 30
+# At most eight MiB per int64 chunk array; several arrays can coexist.
+_CSR_SETUP_CHUNK_ELEMENTS = 1 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -644,6 +654,34 @@ def _fill_group_pair_indices(
     return True
 
 
+def _csr_row_chunks(offsets: Tensor) -> Iterator[tuple[int, int, Tensor]]:
+    """Expand CSR row labels with bounded row and entry counts per chunk.
+
+    Copy only the per-row offsets to the host, then locate each chunk's
+    boundary with two host searches. Entries are expanded by row lengths on
+    their original device, without a binary search for every entry. Long rows
+    span multiple chunks; empty rows are skipped at chunk boundaries.
+    """
+    host_offsets = offsets.detach().cpu().numpy()
+    n_rows = int(offsets.numel()) - 1
+    total = int(host_offsets[-1])
+    start = 0
+    while start < total:
+        first = int(np.searchsorted(host_offsets, start, side="right")) - 1
+        row_limit = min(n_rows, first + _CSR_SETUP_CHUNK_ELEMENTS)
+        stop = min(start + _CSR_SETUP_CHUNK_ELEMENTS, int(host_offsets[row_limit]))
+        last = int(np.searchsorted(host_offsets, stop, side="left"))
+        lengths = offsets[first + 1 : last + 1].clamp(max=stop) - offsets[first:last].clamp(
+            min=start
+        )
+        rows = torch.arange(first, last, dtype=torch.int64, device=offsets.device)
+        expanded = torch.repeat_interleave(rows, lengths, output_size=stop - start)
+        del rows, lengths
+        yield start, stop, expanded
+        del expanded
+        start = stop
+
+
 def _verified_buckets(
     offsets: Tensor,
     partner_uid: Tensor,
@@ -669,14 +707,25 @@ def _verified_buckets(
         unequal partner sets never merge and the decomposition stays exact.
     """
     lengths = (offsets[1:] - offsets[:-1]).to(torch.int64)
-    inv = torch.repeat_interleave(torch.arange(m_axis, dtype=torch.int64, device=device), lengths)
-    vals = partner_uid.to(torch.int64) + 1
-    fp1 = torch.zeros(m_axis, dtype=torch.int64, device=device)
-    fp2 = torch.zeros(m_axis, dtype=torch.int64, device=device)
-    fp1.index_add_(0, inv, vals * _FP_C1)
-    fp2.index_add_(0, inv, vals * _FP_C2)
-    # The length-N fingerprint workspace is not needed during exact verification.
-    del inv, vals
+    if int(partner_uid.numel()) * 8 >= _CSR_SETUP_MIN_BYTES:
+        fp1 = torch.zeros(m_axis, dtype=torch.int64, device=device)
+        fp2 = torch.zeros(m_axis, dtype=torch.int64, device=device)
+        for start, stop, inv in _csr_row_chunks(offsets):
+            vals = partner_uid[start:stop].to(torch.int64) + 1
+            fp1.index_add_(0, inv, vals * _FP_C1)
+            fp2.index_add_(0, inv, vals * _FP_C2)
+            del inv, vals
+    else:
+        inv = torch.repeat_interleave(
+            torch.arange(m_axis, dtype=torch.int64, device=device), lengths
+        )
+        vals = partner_uid.to(torch.int64) + 1
+        fp1 = torch.zeros(m_axis, dtype=torch.int64, device=device)
+        fp2 = torch.zeros(m_axis, dtype=torch.int64, device=device)
+        fp1.index_add_(0, inv, vals * _FP_C1)
+        fp2.index_add_(0, inv, vals * _FP_C2)
+        # The length-N fingerprint workspace is not needed during exact verification.
+        del inv, vals
     fp = torch.stack((lengths, fp1, fp2), dim=1)
     _unique, inverse = torch.unique(fp, dim=0, return_inverse=True)
     counts = torch.bincount(inverse, minlength=int(_unique.shape[0]))

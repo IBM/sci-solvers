@@ -94,6 +94,7 @@ from typing import Iterator
 import torch
 from torch import Tensor
 
+from torch_sci_solver.torch_impl import pair_blocks
 from torch_sci_solver.torch_impl.determinants import _popcount64
 from torch_sci_solver.torch_impl.pair_blocks import PairBlocks, build_pair_blocks
 from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
@@ -505,13 +506,20 @@ def generate_pair_helpers(
     p_b_off = pair_basis.partners_of_beta_offsets.to(device).to(torch.int64)
     p_b_idx = pair_basis.partners_of_beta_pair_idx.to(device).to(torch.int64)
     p_b_spec = pair_basis.partners_of_beta_alpha_uid.to(device).to(torch.int64)
-    b_blk = torch.repeat_interleave(
-        torch.arange(m_beta, dtype=torch.int64, device=device), p_b_off[1:] - p_b_off[:-1]
-    )
     # Alpha-partner CSR follows the global lex-sorted pair order exactly.
     p_a_key = pair_keys
-    p_b_key = p_b_spec + b_blk * m_alpha
-    del b_blk
+    if int(p_b_spec.numel()) * 8 >= pair_blocks._CSR_SETUP_MIN_BYTES:
+        p_b_key = torch.empty_like(p_b_spec)
+        for start, stop, b_blk in pair_blocks._csr_row_chunks(p_b_off):
+            b_blk.mul_(m_alpha)
+            torch.add(p_b_spec[start:stop], b_blk, out=p_b_key[start:stop])
+            del b_blk
+    else:
+        b_blk = torch.repeat_interleave(
+            torch.arange(m_beta, dtype=torch.int64, device=device), p_b_off[1:] - p_b_off[:-1]
+        )
+        p_b_key = p_b_spec + b_blk * m_alpha
+        del b_blk
 
     # Electron count per spin, read off the first pair. Every pair carries the
     # same count (enforced upstream by _validate_ci_basis), so any pair works.

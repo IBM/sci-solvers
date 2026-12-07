@@ -74,9 +74,16 @@ def test_pair_lookup_storage_is_shared(norb: int, block_matvec: str, device: str
     )
 
 
-def test_helper_workspace_is_released_before_block_build(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("bounded", [False, True])
+def test_helper_workspace_is_released_before_block_build(
+    monkeypatch: pytest.MonkeyPatch,
+    bounded: bool,
+) -> None:
     """Partner-key expansion is dead before block construction allocates workspace."""
     basis = _basis()
+    if bounded:
+        monkeypatch.setattr(pair_blocks, "_CSR_SETUP_MIN_BYTES", 0)
+        monkeypatch.setattr(pair_blocks, "_CSR_SETUP_CHUNK_ELEMENTS", 3)
     refs: list[weakref.ReferenceType[torch.Tensor]] = []
     repeat = torch.repeat_interleave
     build = pair_helpers.build_pair_blocks
@@ -96,9 +103,16 @@ def test_helper_workspace_is_released_before_block_build(monkeypatch: pytest.Mon
     assert helpers.blocks is not None
 
 
-def test_fingerprint_workspace_is_released_before_sorting(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("bounded", [False, True])
+def test_fingerprint_workspace_is_released_before_sorting(
+    monkeypatch: pytest.MonkeyPatch,
+    bounded: bool,
+) -> None:
     """Fingerprint row indices are dead before sorting and exact bucket checks."""
     basis = _basis()
+    if bounded:
+        monkeypatch.setattr(pair_blocks, "_CSR_SETUP_MIN_BYTES", 0)
+        monkeypatch.setattr(pair_blocks, "_CSR_SETUP_CHUNK_ELEMENTS", 3)
     refs: list[weakref.ReferenceType[torch.Tensor]] = []
     repeat = torch.repeat_interleave
     unique = torch.unique
