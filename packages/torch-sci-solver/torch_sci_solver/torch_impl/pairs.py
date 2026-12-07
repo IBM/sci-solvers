@@ -1002,24 +1002,3 @@ def _fill_partners_offsets(sorted_uid: np.ndarray, n_unique: int, offsets_out: n
         return
     counts = np.bincount(sorted_uid, minlength=n_unique)
     np.cumsum(counts, out=offsets_out[1:])
-
-
-def _fill_partners_csr(
-    alpha_uid: np.ndarray,
-    beta_uid: np.ndarray,
-    offsets_out: np.ndarray,
-    pair_idx_out: np.ndarray,
-    beta_uid_out: np.ndarray,
-) -> None:
-    """Fill the α-keyed partners CSR from pairs already sorted by α_uid.
-
-    Because ``pair_basis_from_arrays`` sorts pairs lexicographically by
-    ``(α, β)``, both ``alpha_uid`` and (within each α-block) ``beta_uid``
-    are already in ascending order. The pair-idx list per α is simply the
-    contiguous range ``[offsets[a], offsets[a+1])``.
-    """
-    n_pairs = alpha_uid.shape[0]
-    m_alpha = offsets_out.shape[0] - 1
-    _fill_partners_offsets(alpha_uid, m_alpha, offsets_out)
-    pair_idx_out[:] = np.arange(n_pairs, dtype=np.int64)
-    beta_uid_out[:] = beta_uid
