@@ -59,7 +59,7 @@ external-solvers = ["sci_solvers[primme,slepc]"]
 # convention (sbd-eigensolver-python #62, backported in #63), which `SBDSolver`
 # relies on; 1.7.0 and earlier releases return SBD's own convention.
 sbd = ["sbd-eigensolver>=1.7.1"]
-# sbd-gpu: `sbd` plus a torch built on a CUDA 12 runtime (PyTorch cu128 index). The sbd GPU
+# sbd-gpu: `sbd` plus a torch built on a CUDA 12 runtime (PyTorch cu126 index). The sbd GPU
 # backend links CUDA 12 (NVHPC 24.5); with a CUDA-13 torch loaded first it silently returns
 # Energy = 0 (see docs/solvers/sbd.md). Use `uv sync --extra sbd-gpu` on GPU
 # nodes; without it torch comes from PyPI (CUDA 13 today) and `SBDSolver` warns at construction.
@@ -88,7 +88,7 @@ benchmark = ["sci-solvers-benchmark"]
 evsl = []
 
 [build-system]
-requires = ["setuptools>=77", "wheel", "pybind11>=2.12"]
+requires = ["setuptools>=83.0.0", "wheel", "pybind11>=2.12"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
@@ -125,6 +125,7 @@ constraint-dependencies = [
     "pyjwt>=2.13.0",
     "python-levenshtein>=0.25.0", # This is a shim only depending on levenshtein
     "requests>=2.33.0",
+    "setuptools>=83.0.0",
     "urllib3>=2.7.0",
     "virtualenv>=21.14.10",
     "qiskit!=2.6.0",
@@ -134,7 +135,7 @@ name = "PyPI"
 url = "https://pypi.org/simple/"
 priority = "primary"
 
-# PyTorch CUDA 12.8 wheels. `explicit = true`: only packages that name this index in
+# PyTorch CUDA 12.6 wheels. `explicit = true`: only packages that name this index in
 # [tool.uv.sources] use it; here that is torch under the `sbd-gpu` extra only, so default
 # installs are unaffected. Keeps torch on a CUDA 12 runtime for sbd_gpu.
 [[tool.uv.index]]
@@ -143,8 +144,8 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 # petsc4py/slepc4py ship only as sdists whose setup.py reports their dependencies only once
@@ -171,7 +172,7 @@ sci-solvers-benchmark = { workspace = true }
 sci_solvers = { workspace = true }
 torch = [
     { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
-    { index = "pytorch-cu128", extra = "sbd-gpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { index = "pytorch-cu126", extra = "sbd-gpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]
 
 [tool.uv.workspace]
@@ -350,7 +351,7 @@ channels = ["conda-forge"]
 platforms = [
     { name = "linux-64-cuda-13", platform = "linux-64", cuda = "13" },
     "linux-64",
-    "osx-arm64",
+    { name = "osx-arm64-14", platform = "osx-arm64", osx = "14.0" },
 ]
 
 # pixi installs PyPI packages into a conda python, so it needs one; requires-python, capped
@@ -364,13 +365,15 @@ sci_solvers = { path = ".", editable = true }
 torch-sci-solver = { path = "packages/torch-sci-solver", editable = true }
 sci-solvers-benchmark = { path = "benchmark", editable = true }
 qiskit-addon-dice-solver = { git = "https://github.com/Qiskit/qiskit-addon-dice-solver", rev = "58c45f4106396914ce496c09e21dcb2be073dc34" }
+# Security floor: setuptools < 83 has a MANIFEST.in Unicode-normalization advisory.
+setuptools = ">=83.0.0"
 
 # Like [tool.uv] no-build-isolation-package: fulqrum builds in the env, after torch.
 [tool.pixi.pypi-options]
 no-build-isolation = ["fulqrum"]
 
 # macOS: build fulqrum with Apple clang against torch's OpenMP runtime (see clang_omp.sh).
-[tool.pixi.feature.fulqrum.target.osx-arm64.activation.env]
+[tool.pixi.feature.fulqrum.target.osx-arm64-14.activation.env]
 CXX = "$PIXI_PROJECT_ROOT/scripts/energy_solvers/clang_omp.sh"
 
 [tool.pixi.environments]
