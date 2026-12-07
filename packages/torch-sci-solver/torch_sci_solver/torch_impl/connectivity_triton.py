@@ -483,8 +483,18 @@ def union_edges(parent: Tensor, u: Tensor, v: Tensor) -> Tensor:
     return parent
 
 
+def _merge_label_dtype(n: int) -> torch.dtype:
+    """Keep both determinant IDs and the empty-component sentinel ``n`` exact."""
+    return torch.int32 if n <= torch.iinfo(torch.int32).max else torch.int64
+
+
 def merge_forests(parent: Tensor, context: Any) -> Tensor:
-    """Compute the transitive union across ranks with two reusable label buffers."""
+    """Merge ranks exactly with narrow scratch labels and a connected-component exit.
+
+    The caller's int64 parent buffer is retained. The two temporary buffers
+    hold only determinant IDs and sentinel ``n``, so int32 is exact below
+    2**31 determinants and halves their memory and collective payload.
+    """
     if not parent.numel() or context is None or context.world_size <= 1:
         compress(parent)
         return parent
@@ -492,10 +502,14 @@ def merge_forests(parent: Tensor, context: Any) -> Tensor:
 
     reduce_min = all_reduce_fn(context, "min")
     compress(parent)
-    labels = parent.clone()
+    labels = parent.to(dtype=_merge_label_dtype(parent.numel()), copy=True)
     reduce_min(labels)
-    compress(labels)
-    work = torch.empty_like(parent)
+    # Each reduced parent is a witnessed path in some rank's forest. One root
+    # proves the global graph connected even if the local forests were not.
+    if compress(labels) <= 1:
+        parent.copy_(labels)
+        return parent
+    work = torch.empty_like(labels)
     counts = torch.empty(
         triton.cdiv(parent.numel(), _BLOCK), dtype=torch.int64, device=parent.device
     )
@@ -504,7 +518,9 @@ def merge_forests(parent: Tensor, context: Any) -> Tensor:
         _component_min_kernel[(counts.numel(),)](parent, labels, work, parent.numel(), _BLOCK)
         _component_expand_kernel[(counts.numel(),)](parent, work, parent.numel(), _BLOCK)
         reduce_min(work)
-        compress(work)
+        if compress(work) <= 1:
+            parent.copy_(work)
+            return parent
         _different_kernel[(counts.numel(),)](labels, work, counts, parent.numel(), _BLOCK)
         if not int(counts.sum()):
             parent.copy_(work)
@@ -574,7 +590,9 @@ def _ready(strings: Tensor, n_orb: int, n: int, budget: int, context: Any) -> bo
             strings.device
         )
         ranks = 1 if context is None else context.world_size
-        required = (3 if ranks > 1 else 1) * n * 8 + min(budget, _WORKSPACE_BYTES) + (128 << 20)
+        label_bytes = 4 if _merge_label_dtype(n) == torch.int32 else 8
+        forest_bytes = n * (8 + (2 * label_bytes if ranks > 1 else 0))
+        required = forest_bytes + min(budget, _WORKSPACE_BYTES) + (128 << 20)
         ready = free + reusable >= required
     if context is not None and context.world_size > 1:
         from torch_sci_solver.torch_impl.hamiltonian_blocks import all_reduce_fn

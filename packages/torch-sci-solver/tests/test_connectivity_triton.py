@@ -11,9 +11,11 @@ SPDX-License-Identifier: Apache-2.0
 import itertools
 import os
 import weakref
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -60,6 +62,99 @@ def test_optional_native_forest_keeps_cpu_path() -> None:
     """Ordinary CPU calls never require the optional NVIDIA package."""
     if os.environ.get("TRITON_INTERPRET") != "1":
         assert not native.available(torch.tensor([0, 0], dtype=torch.int64))
+
+
+@pytest.mark.parametrize("n", [0, 600_000_000, 1_000_000_000, (1 << 31) - 1, 1 << 31])
+def test_merge_labels_keep_ids_and_sentinel_exact(n: int) -> None:
+    """Narrow labels never overflow the sentinel used for an untouched component."""
+    dtype = native._merge_label_dtype(n)
+    sentinel = torch.tensor(n, dtype=dtype)
+    assert int(sentinel) == n
+    assert dtype == (torch.int32 if n < 1 << 31 else torch.int64)
+
+
+@pytest.mark.parametrize("connected", [False, True])
+@pytest.mark.parametrize("wide_labels", [False, True])
+def test_merge_host_control_preserves_components_and_bounds_scratch(
+    connected: bool, wide_labels: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the real merge control flow with exact Torch kernels and a second rank."""
+    dtype = torch.int64 if wide_labels else torch.int32
+    if wide_labels:
+        monkeypatch.setattr(native, "_merge_label_dtype", lambda n: torch.int64)
+
+    def compress(parent: torch.Tensor) -> int:
+        while True:
+            shortened = parent[parent.to(torch.int64)]
+            if torch.equal(shortened, parent):
+                break
+            parent.copy_(shortened)
+        return int((parent == torch.arange(parent.numel())).sum())
+
+    class Kernel:
+        def __init__(self, function: Callable[..., None]) -> None:
+            self.function = function
+
+        def __getitem__(self, grid: tuple[int, ...]) -> Callable[..., None]:
+            return self.function
+
+    def minimum(
+        parent: torch.Tensor, labels: torch.Tensor, work: torch.Tensor, _n: int, _block: int
+    ) -> None:
+        work.scatter_reduce_(0, parent, labels, reduce="amin", include_self=True)
+
+    def expand(parent: torch.Tensor, work: torch.Tensor, _n: int, _block: int) -> None:
+        work.copy_(work[parent])
+
+    def different(
+        a: torch.Tensor, b: torch.Tensor, counts: torch.Tensor, _n: int, _block: int
+    ) -> None:
+        counts.zero_()
+        counts[0] = (a != b).sum()
+
+    monkeypatch.setattr(
+        native, "triton", SimpleNamespace(cdiv=lambda n, b: (n + b - 1) // b), raising=False
+    )
+    monkeypatch.setattr(native, "compress", compress)
+    monkeypatch.setattr(native, "_fill", lambda output, start, stride: output.fill_(start))
+    for name, function in (
+        ("_component_min_kernel", minimum),
+        ("_component_expand_kernel", expand),
+        ("_different_kernel", different),
+    ):
+        monkeypatch.setattr(native, name, Kernel(function), raising=False)
+    parent = torch.tensor([0, 0, 2, 2] if connected else [0, 1, 2, 2, 4])
+    remote = torch.tensor([0, 1, 1, 3] if connected else [0, 1, 1, 3, 4])
+    previous = None
+
+    def reduce(labels: torch.Tensor) -> torch.Tensor:
+        nonlocal previous
+        assert labels.dtype == dtype
+        if previous is None:
+            remote_labels = remote.to(dtype)
+        else:
+            minima = torch.full_like(labels, labels.numel())
+            minima.scatter_reduce_(0, remote, previous, reduce="amin", include_self=True)
+            remote_labels = minima[remote]
+        labels.copy_(torch.minimum(labels, remote_labels))
+        previous = labels.clone()
+        compress(previous)
+        return labels
+
+    monkeypatch.setattr(hb, "all_reduce_fn", lambda context, op: reduce)
+    allocate = torch.empty_like
+    work_dtypes = []
+
+    def observed(tensor: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        result = allocate(tensor, **kwargs)
+        work_dtypes.append(result.dtype)
+        return result
+
+    monkeypatch.setattr(torch, "empty_like", observed)
+    actual = native.merge_forests(parent, SimpleNamespace(world_size=2))
+    assert actual is parent and actual.dtype == torch.int64
+    assert actual.tolist() == ([0, 0, 0, 0] if connected else [0, 1, 1, 1, 4])
+    assert work_dtypes == ([] if connected else [dtype])
 
 
 @pytest.mark.gpu
@@ -258,7 +353,7 @@ def test_oversized_cross_neighbor_row_defers_before_allocating_forest() -> None:
     assert native.pair_components(helpers) is None
 
 
-def _distributed_worker(rank: int, path: str, cuda: bool) -> None:
+def _distributed_worker(rank: int, path: str, cuda: bool, wide_labels: bool) -> None:
     import torch.distributed as dist
 
     device = torch.device("cuda", rank) if cuda else torch.device("cpu")
@@ -272,6 +367,8 @@ def _distributed_worker(rank: int, path: str, cuda: bool) -> None:
         timeout=timedelta(seconds=90),
     )
     try:
+        if wide_labels:
+            native._merge_label_dtype = lambda n: torch.int64
         context = SimpleNamespace(rank=rank, world_size=4, group=dist.group.WORLD, device=device)
         edges = [([0, 5], [5, 6]), ([2], [6]), ([1], [2]), ([7], [8])][rank]
         parent = torch.arange(10, dtype=torch.int64, device=device)
@@ -280,6 +377,30 @@ def _distributed_worker(rank: int, path: str, cuda: bool) -> None:
         )
         native.merge_forests(parent, context)
         assert parent.tolist() == [0, 0, 0, 3, 4, 0, 0, 7, 7, 9]
+        assert parent.dtype == torch.int64
+        # No rank has a connected local forest, but their union is a chain.
+        parent = torch.arange(9, dtype=torch.int64, device=device)
+        native.union_edges(
+            parent,
+            torch.tensor([2 * rank, 2 * rank + 1], device=device),
+            torch.tensor([2 * rank + 1, 2 * rank + 2], device=device),
+        )
+        assert native.compress(parent) > 1
+        allocate = torch.empty_like
+        work_dtypes = []
+
+        def observed(tensor: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+            result = allocate(tensor, **kwargs)
+            work_dtypes.append(result.dtype)
+            return result
+
+        torch.empty_like = observed
+        try:
+            native.merge_forests(parent, context)
+        finally:
+            torch.empty_like = allocate
+        assert parent.tolist() == [0] * 9 and parent.dtype == torch.int64
+        assert not work_dtypes  # the initial collective already proved connectivity
         basis = pair_basis_from_arrays([7, 11], [7, 11], n_orb=6, device=device)
         helpers = generate_pair_helpers(basis, 6, budget_bytes=(32 << 10) * (rank + 1))
         assert native._workspace(helpers.budget_bytes, basis.device, context) == 32 << 10
@@ -292,14 +413,15 @@ def _distributed_worker(rank: int, path: str, cuda: bool) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="gloo is required")
-def test_distributed_exact_merge_and_collective_checkpoints(tmp_path) -> None:
+@pytest.mark.parametrize("wide_labels", [False, True])
+def test_distributed_exact_merge_and_collective_checkpoints(tmp_path, wide_labels: bool) -> None:
     """Empty rank work and transitive cross-rank bridges cannot cause premature exit or deadlock."""
     _device()
     cuda = os.environ.get("TRITON_INTERPRET") != "1"
     if cuda and (torch.cuda.device_count() < 4 or not torch.distributed.is_nccl_available()):
         pytest.skip("Four NVIDIA devices and NCCL are required")
     torch.multiprocessing.spawn(
-        _distributed_worker, args=(str(tmp_path / "forest"), cuda), nprocs=4
+        _distributed_worker, args=(str(tmp_path / "forest"), cuda, wide_labels), nprocs=4
     )
 
 
