@@ -44,7 +44,7 @@ def test_cuda13_torch_alone_is_a_conflict(tmp_path: Path) -> None:
 
 
 def test_cuda12_torch_is_fine(tmp_path: Path) -> None:
-    """A CUDA-12 torch (cu126/cu128) shares ``libcudart.so.12`` with sbd: no conflict."""
+    """A CUDA-12 torch (e.g. cu126) shares ``libcudart.so.12`` with sbd: no conflict."""
     maps = _maps(tmp_path, f"{_VENV}/cuda_runtime/lib/libcudart.so.12")
     assert _cuda_runtime_conflict(maps) is None
 

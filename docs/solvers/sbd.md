@@ -19,8 +19,9 @@ uv sync --extra sbd
 ```
 
 On an NVIDIA GPU node, use `uv sync --extra sbd-gpu`. This selects a CUDA-12
-PyTorch runtime compatible with the SBD GPU backend; loading CUDA-13 PyTorch first
-can produce incorrect zero energies. GPU compilation requires the NVIDIA HPC SDK.
+PyTorch runtime from the cu126 index, compatible with the SBD GPU backend;
+loading CUDA-13 PyTorch first can produce incorrect zero energies. GPU
+compilation requires the NVIDIA HPC SDK.
 
 ## Usage
 
