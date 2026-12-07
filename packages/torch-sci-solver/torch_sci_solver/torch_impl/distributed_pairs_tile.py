@@ -48,7 +48,7 @@ read from the exchange: those tables are single and double excitations, and
 the ``S^2`` spin-swap source is one α single crossed with one β single. The
 plan is a pure function of the replicated pair decomposition, the partition's
 uid slabs and the destination tile's bounds, so every rank derives the same
-stage lists; the exchange still broadcasts the sorted index lists once, and a
+stage lists; the exchange still sends each sorted request to its owner once, and a
 sender maps a request to positions in its own tile, both as before.
 
 The whole-tile plan is kept as a fallback: ``needed_staging="off"`` forces it
@@ -147,6 +147,9 @@ from torch_sci_solver.torch_impl.pair_tiles import (
     pair_tile_fragments,
 )
 from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
+
+# One send and one receive buffer for the one-time exchange of int64 pair requests.
+_PAIR_REQUEST_CHUNK_BYTES = 16 << 20
 
 # Share of the move-table memory budget reserved for the same-spin channels.
 # The same-spin pass dominates the measured tile-matvec time and a tile rank
@@ -830,8 +833,8 @@ class StagedPairExchange:
 
     Stage 0 is the caller's own tile. Stage ``s`` in ``[1, world_size)`` holds
     the values of the global pair indices in ``needed[s]`` — a sorted list owned
-    by peer ``(rank + s) % world_size``. The constructor broadcasts every rank's
-    per-stage ``needed`` lists once with ``all_gather_object``; each stage then
+    by peer ``(rank + s) % world_size``. The constructor sends each request list
+    directly to its owner in bounded chunks once; each matvec stage then
     sends the values peer ``(rank - s) % world_size`` requested and receives its
     own list, one batched ``isend``/``irecv`` pair per stage. Stage ``s + 1`` is
     posted before stage ``s`` is yielded (double buffering), so communication
@@ -893,43 +896,16 @@ class StagedPairExchange:
         ]
         if len(lists) != self.world_size:
             raise ValueError(f"needed has {len(lists)} stage lists, expected {self.world_size}")
+        chunk = max(1, _PAIR_REQUEST_CHUNK_BYTES // 8)
         for stage, item in enumerate(lists):
-            if item.numel() > 1 and not bool(torch.all(item[1:] > item[:-1])):
-                raise ValueError(f"needed[{stage}] must be strictly increasing")
+            for start in range(1, item.numel(), chunk):
+                stop = min(start + chunk, item.numel())
+                if not bool(torch.all(item[start:stop] > item[start - 1 : stop - 1])):
+                    raise ValueError(f"needed[{stage}] must be strictly increasing")
         self.needed = lists
-
-        if self.world_size > 1:
-            dist = _dist()
-            if not (dist.is_available() and dist.is_initialized()):
-                raise RuntimeError(
-                    "a multi-rank StagedPairExchange needs an initialized process group "
-                    "(torch.distributed.init_process_group)"
-                )
-            # Only stages >= 1 are exchanged; the stage-0 list is this rank's
-            # own tile and is never read from the gather. The index lists ship
-            # as their int64 byte images: pickling one bytes object scales with
-            # the tile size, while pickling a Python int list would build one
-            # object per pair on every rank.
-            all_needed: list[Optional[list[bytes]]] = [None] * self.world_size
-            dist.all_gather_object(
-                all_needed, [item.numpy().tobytes() for item in lists[1:]], group=group
-            )
-        else:
-            all_needed = [[item.numpy().tobytes() for item in lists[1:]]]
-
         self._send_index: dict[int, Optional[Tensor]] = {}
-        for stage in range(1, self.world_size):
-            sender = (self.rank - stage) % self.world_size
-            sender_lists = all_needed[sender]
-            if sender_lists is None:
-                raise RuntimeError("failed to gather every rank's needed pair lists")
-            payload = sender_lists[stage - 1]
-            requested = (
-                torch.frombuffer(bytearray(payload), dtype=torch.int64)
-                if payload
-                else torch.empty(0, dtype=torch.int64)
-            )
-            self._send_index[stage] = self._positions(requested)
+        if self.world_size > 1:
+            self._setup_send_indices(chunk)
         self._max_recv = max(
             (int(item.numel()) for item in lists[1:]),
             default=0,
@@ -945,6 +921,97 @@ class StagedPairExchange:
         self.stage_sizes = tuple(int(item.numel()) for item in lists[1:])
         self._buffers: Optional[list[Tensor]] = None
         self._buffer_key: Optional[tuple[torch.dtype, torch.device]] = None
+
+    def _setup_send_indices(self, chunk: int) -> None:
+        """Exchange only the requests addressed to this rank, with bounded workspace.
+
+        NCCL transfers use two small CUDA buffers; indices and sender positions
+        remain on the CPU. Only the world-size-squared length table is gathered.
+        Ownership errors are reported after all transfers finish on every rank.
+        """
+        dist = _dist()
+        if not (dist.is_available() and dist.is_initialized()):
+            raise RuntimeError(
+                "a multi-rank StagedPairExchange needs an initialized process group "
+                "(torch.distributed.init_process_group)"
+            )
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if dist.get_backend(self.group) == "nccl"
+            else torch.device("cpu")
+        )
+        lengths = torch.tensor([item.numel() for item in self.needed], device=device)
+        gathered = [torch.empty_like(lengths) for _ in range(self.world_size)]
+        dist.all_gather(gathered, lengths, group=self.group)
+        counts = torch.stack(gathered).cpu().tolist()
+        del gathered, lengths
+        buffer_size = min(chunk, max(row[s] for row in counts for s in range(1, self.world_size)))
+        send_buffer = torch.empty(buffer_size, dtype=torch.int64, device=device)
+        recv_buffer = torch.empty_like(send_buffer)
+        bad_request = False
+        for stage in range(1, self.world_size):
+            owner = (self.rank + stage) % self.world_size
+            requester = (self.rank - stage) % self.world_size
+            n_send, n_recv = counts[self.rank][stage], counts[requester][stage]
+            if self.group is not None:
+                owner = dist.get_global_rank(self.group, owner)
+                requester = dist.get_global_rank(self.group, requester)
+            full_tile = n_recv == self.local_index.numel()
+            invalid = n_recv > self.local_index.numel()
+            positions = (
+                None
+                if full_tile or invalid
+                else torch.empty(n_recv, dtype=torch.int64, device="cpu")
+            )
+            # A shared round count keeps asymmetric/empty ranks in the same stage order.
+            for start in range(0, max(row[stage] for row in counts), chunk):
+                send_size = min(chunk, max(0, n_send - start))
+                recv_size = min(chunk, max(0, n_recv - start))
+                ops = []
+                if send_size:
+                    send_buffer[:send_size].copy_(self.needed[stage][start : start + send_size])
+                    ops.append(
+                        dist.P2POp(
+                            dist.isend,
+                            send_buffer[:send_size],
+                            owner,
+                            group=self.group,
+                            tag=self._tag + stage,
+                        )
+                    )
+                if recv_size:
+                    ops.append(
+                        dist.P2POp(
+                            dist.irecv,
+                            recv_buffer[:recv_size],
+                            requester,
+                            group=self.group,
+                            tag=self._tag + stage,
+                        )
+                    )
+                for request in dist.batch_isend_irecv(ops) if ops else []:
+                    request.wait()
+                if recv_size and not invalid:
+                    requested = recv_buffer[:recv_size].cpu()
+                    stop = start + recv_size
+                    if full_tile:
+                        invalid = not torch.equal(requested, self.local_index[start:stop])
+                    else:
+                        try:
+                            mapped = self._positions(requested)
+                        except RuntimeError:
+                            invalid = True
+                        else:
+                            assert mapped is not None and positions is not None
+                            positions[start:stop].copy_(mapped)
+                            del mapped
+                    del requested
+            self._send_index[stage] = positions
+            bad_request |= invalid
+        failed = torch.tensor(int(bad_request), device=device)
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=self.group)
+        if int(failed.item()):
+            raise RuntimeError("a peer requested pair indices this tile does not own")
 
     def _positions(self, requested: Tensor) -> Optional[Tensor]:
         """Positions in this tile of the requested global indices.
