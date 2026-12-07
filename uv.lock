@@ -3403,6 +3403,7 @@ source = { editable = "." }
 dependencies = [
     { name = "jsonargparse" },
     { name = "loguru" },
+    { name = "mpi4py" },
     { name = "numba" },
     { name = "numpy" },
     { name = "psutil" },
@@ -3468,6 +3469,7 @@ requires-dist = [
     { name = "fulqrum", marker = "extra == 'fulqrum'", specifier = ">=0.4.5,<0.5" },
     { name = "jsonargparse" },
     { name = "loguru", specifier = ">=0.7.3" },
+    { name = "mpi4py", specifier = ">=4.0" },
     { name = "numba", specifier = ">=0.66.0" },
     { name = "numpy", specifier = ">=2.3.0" },
     { name = "petsc", marker = "extra == 'slepc'" },
