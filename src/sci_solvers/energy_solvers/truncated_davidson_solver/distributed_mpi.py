@@ -75,7 +75,7 @@ def _import_mpi():
     """Import ``mpi4py.MPI`` or raise the actionable distributed-MPI error."""
     try:
         from mpi4py import MPI  # noqa: PLC0415
-    except ImportError as exc:
+    except (ImportError, RuntimeError, OSError, AttributeError) as exc:
         raise ImportError(
             "distributed={'backend': 'mpi'} requires the mpi4py package and a "
             "working MPI runtime, which are not available in this environment. "
@@ -88,10 +88,10 @@ def _import_mpi():
 
 
 def _mpi_available() -> bool:
-    """Whether ``mpi4py`` can be imported (no MPI runtime is initialized)."""
+    """Whether ``mpi4py`` and its MPI runtime can be imported."""
     try:
         from mpi4py import MPI  # noqa: F401, PLC0415
-    except ImportError:
+    except (ImportError, RuntimeError, OSError, AttributeError):
         return False
     return True
 
@@ -104,10 +104,6 @@ def parse_mpi_config(distributed: bool | dict | str | None) -> tuple[int, int]:
     ``MPI.COMM_WORLD``'s size); any other key is rejected rather than ignored
     because there is no in-process pool to configure.
     """
-    mpi = _import_mpi()
-    comm = mpi.COMM_WORLD
-    rank = int(comm.Get_rank())
-    size = int(comm.Get_size())
     if isinstance(distributed, dict):
         allowed = {"backend", "world_size"}
         unknown = sorted(set(distributed) - allowed)
@@ -116,6 +112,11 @@ def parse_mpi_config(distributed: bool | dict | str | None) -> tuple[int, int]:
                 "distributed MPI accepts only the keys 'backend' and 'world_size'; "
                 f"got unknown key(s) {unknown}."
             )
+    mpi = _import_mpi()
+    comm = mpi.COMM_WORLD
+    rank = int(comm.Get_rank())
+    size = int(comm.Get_size())
+    if isinstance(distributed, dict):
         if "world_size" in distributed and int(distributed["world_size"]) != size:
             raise ValueError(
                 f"distributed requested world_size={distributed['world_size']}, but "

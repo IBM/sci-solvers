@@ -19,6 +19,7 @@ import json
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,9 @@ import pytest
 from pyscf.fci.cistring import make_strings
 
 from sci_solvers.energy_solvers.truncated_davidson_solver import TruncatedDavidsonSolver
+from sci_solvers.energy_solvers.truncated_davidson_solver.distributed_mpi import (
+    _mpi_available,
+)
 from sci_solvers.energy_solvers.truncated_davidson_solver.truncated_davidson import (
     is_mpi_distributed,
     resolve_backend,
@@ -35,10 +39,12 @@ from sci_solvers.energy_solvers.truncated_davidson_solver.truncated_davidson imp
 THIS_FILE = Path(__file__).resolve()
 MPIEXEC = shutil.which("mpiexec") or shutil.which("mpirun")
 HAVE_MPI4PY = importlib.util.find_spec("mpi4py") is not None
+# mpi4py can be installed without a loadable MPI runtime, so probe the import.
+HAVE_MPI = _mpi_available()
 ATOL = 1e-8
 
 _needs_launcher = pytest.mark.skipif(
-    MPIEXEC is None or not HAVE_MPI4PY,
+    MPIEXEC is None or not HAVE_MPI,
     reason="needs mpi4py and an mpiexec/mpirun launcher",
 )
 
@@ -571,17 +577,17 @@ def test_unknown_distributed_requests_raise():
     hcore, eri = _real_integrals(2, seed=1)
     with pytest.raises(ValueError, match="distributed"):
         truncated_davidson(None, hcore, eri, 2, (1, 1), backend="numba", distributed="gloo")
-    if HAVE_MPI4PY:
-        with pytest.raises(ValueError, match="unknown"):
-            truncated_davidson(
-                None,
-                hcore,
-                eri,
-                2,
-                (1, 1),
-                backend="numba",
-                distributed={"backend": "mpi", "tile": True},
-            )
+    with pytest.raises(ValueError, match="unknown"):
+        truncated_davidson(
+            None,
+            hcore,
+            eri,
+            2,
+            (1, 1),
+            backend="numba",
+            distributed={"backend": "mpi", "tile": True},
+        )
+    if HAVE_MPI:
         with pytest.raises(ValueError, match="world_size"):
             truncated_davidson(
                 None,
@@ -594,10 +600,12 @@ def test_unknown_distributed_requests_raise():
             )
 
 
-@pytest.mark.skipif(not HAVE_MPI4PY, reason="needs mpi4py to reach the fallback")
+@pytest.mark.skipif(not HAVE_MPI, reason="needs mpi4py and a loadable MPI runtime")
 def test_mpi_world_size_one_falls_back_to_single_process():
     """A one-rank COMM_WORLD runs the ordinary single-process solve."""
-    if __import__("mpi4py").MPI.COMM_WORLD.Get_size() > 1:
+    from mpi4py import MPI
+
+    if MPI.COMM_WORLD.Get_size() > 1:
         pytest.skip("this process was launched with more than one MPI rank")
     hcore, eri = _real_integrals(3, seed=2)
     strs_a, strs_b = _selected_product(3, 3)
@@ -618,6 +626,24 @@ def test_mpi_import_error_is_actionable(monkeypatch):
     with pytest.raises(ImportError, match="mpi4py") as excinfo:
         truncated_davidson(None, hcore, eri, 2, (1, 1), backend="numba", distributed="mpi")
     assert "mpiexec -n" in str(excinfo.value)
+
+
+def test_mpi_missing_runtime_is_actionable(monkeypatch):
+    """An installed mpi4py without libmpi is reported as an actionable ImportError."""
+    from sci_solvers.energy_solvers.truncated_davidson_solver import distributed_mpi
+
+    fake = types.ModuleType("mpi4py")
+
+    def _load_failure(name):
+        if name == "MPI":
+            raise RuntimeError("cannot load MPI library")
+        raise AttributeError(name)
+
+    fake.__getattr__ = _load_failure
+    monkeypatch.setitem(sys.modules, "mpi4py", fake)
+    assert distributed_mpi._mpi_available() is False
+    with pytest.raises(ImportError, match="mpi4py"):
+        distributed_mpi._import_mpi()
 
 
 @pytest.mark.skipif(not HAVE_MPI4PY, reason="needs mpi4py")
