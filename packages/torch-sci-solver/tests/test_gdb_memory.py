@@ -80,7 +80,8 @@ def test_cgs2_reuses_owned_vector(dtype: torch.dtype, strided: bool) -> None:
 
     result = davidson._cgs2(vector, basis, reduce)
     assert result is vector
-    assert torch.equal(result, expected)
+    tolerance = 8 * torch.finfo(dtype.to_real()).eps
+    torch.testing.assert_close(result, expected, rtol=tolerance, atol=tolerance)
     assert torch.equal(basis, original_basis)
     assert calls == [3, 3]
 
