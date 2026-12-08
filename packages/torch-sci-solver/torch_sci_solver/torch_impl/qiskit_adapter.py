@@ -10283,6 +10283,8 @@ class TorchSCISolver:
                     integrals,
                     chunk_size=self.chunk_size,
                 )
+                # These gathered bitstrings are setup-only; the operator reads the basis.
+                del owned_alpha, owned_beta
                 local_operator = LocalPairTileOperator(
                     hii_local,
                     pair_basis,
@@ -10347,6 +10349,7 @@ class TorchSCISolver:
                     integrals,
                     chunk_size=self.chunk_size,
                 )
+                del local_alpha, local_beta
                 local_operator = LocalPairOperator(
                     hii_local,
                     pair_basis,
@@ -10443,7 +10446,6 @@ class TorchSCISolver:
                         group=dist_ctx.group,
                     )
 
-                owned_alpha, owned_beta = _pair_strings_at(pair_basis, local_bounds.pair_index)
             else:
                 from torch_sci_solver.torch_impl.distributed_pairs import (
                     pair_basis_init_vector_local,
@@ -10462,10 +10464,6 @@ class TorchSCISolver:
                         group=dist_ctx.group,
                     )
 
-                owned_alpha, owned_beta = _pair_strings_at(
-                    pair_basis, torch.arange(row_start, row_stop)
-                )
-
             warm = False
             if warm_start_active:
                 # Row-restricted warm embed: resolve the owned pairs and the
@@ -10476,7 +10474,12 @@ class TorchSCISolver:
                 # present (newly added pairs simply keep their zero here).
                 from torch_sci_solver.torch_impl.probe_pairs import _pair_uid_keys
 
+                owned_alpha, owned_beta = _pair_strings_at(
+                    pair_basis,
+                    local_bounds.pair_index if tiled else torch.arange(row_start, row_stop),
+                )
                 local_keys = _pair_uid_keys(pair_basis, owned_alpha, owned_beta, device=dev)
+                del owned_alpha, owned_beta
                 cached_keys = _pair_uid_keys(
                     pair_basis,
                     probe_state_this.alpha_of_pair,
@@ -11018,8 +11021,6 @@ class TorchSCISolver:
                 hii_local = hii_for_davidson = _gdb_hii_for_dav = None
                 W = blocks = swap = None
                 basis_arrays = ()
-                if tiled:
-                    owned_alpha = owned_beta = None
                 if dev.type == "cuda":
                     # Return the retired solver's unused allocator blocks to
                     # CUDA once at the phase boundary, not between matvecs.

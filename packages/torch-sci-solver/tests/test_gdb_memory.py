@@ -1,0 +1,1033 @@
+"""Memory regressions for Davidson, GDB setup, enumeration inputs and distributed exchange."""
+
+from __future__ import annotations
+
+__copyright__ = """
+(C) Copyright IBM Corp. 2026
+
+SPDX-License-Identifier: Apache-2.0
+"""
+
+import weakref
+from collections.abc import Callable
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+import torch_sci_solver.torch_impl.distributed_pairs_tile as dpt
+from test_distributed_pairs import _init_gloo, _run_spawned
+from test_distributed_solver import _synthetic_h4
+from test_mult_pair_blocks import _complex_integrals, _real_integrals
+from test_pair_blocks import _full_product, _tier_blocks
+from test_pair_setup_memory import _basis as _multilimb_basis
+from torch_sci_solver import make_torch_sci_solver
+from torch_sci_solver.torch_impl import distributed_davidson as davidson
+from torch_sci_solver.torch_impl import (
+    distributed_pairs,
+    distributed_pairs_tile,
+    mult_pairs,
+    pair_blocks,
+    pair_helpers,
+    qiskit_adapter,
+)
+from torch_sci_solver.torch_impl import distributed_solver as solver
+from torch_sci_solver.torch_impl.distributed_davidson import DistributedContext
+from torch_sci_solver.torch_impl.distributed_solver import _prepare_pair_nccl
+from torch_sci_solver.torch_impl.integrals import TorchIntegrals
+from torch_sci_solver.torch_impl.mult_pairs import make_diag_terms_pair_torch, mult_pair_torch
+from torch_sci_solver.torch_impl.pair_helpers import generate_pair_helpers
+from torch_sci_solver.torch_impl.pairs import PairBasis, pair_basis_from_arrays
+
+# Davidson workspaces
+
+DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
+
+
+def _allocating_cgs2(
+    vector: torch.Tensor,
+    basis: torch.Tensor,
+    reduce: Callable,
+) -> torch.Tensor:
+    """Retain the original two-pass arithmetic as an independent reference."""
+    for _ in range(2):
+        coefficients = basis.conj() @ vector
+        reduce(coefficients)
+        vector = vector - coefficients @ basis
+    return vector
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+def test_cgs2_reuses_owned_vector(dtype: torch.dtype, strided: bool) -> None:
+    """Keep both reductions, complex conjugation and basis contents unchanged."""
+    generator = torch.Generator().manual_seed(71)
+    basis = torch.linalg.qr(torch.randn(24, 3, dtype=dtype, generator=generator))[0].mT
+    original_basis = basis.clone()
+    storage = torch.randn(48 if strided else 24, dtype=dtype, generator=generator)
+    vector = storage[::2] if strided else storage
+    expected = _allocating_cgs2(vector.clone(), basis, lambda x: x)
+    calls = []
+
+    def reduce(coefficients: torch.Tensor) -> torch.Tensor:
+        calls.append(coefficients.numel())
+        return coefficients
+
+    result = davidson._cgs2(vector, basis, reduce)
+    assert result is vector
+    assert torch.equal(result, expected)
+    assert torch.equal(basis, original_basis)
+    assert calls == [3, 3]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("path", ["block", "missed_root"])
+def test_owned_corrections_preserve_davidson(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    fallback: bool,
+    path: str,
+) -> None:
+    """Match energies, iteration histories and vectors through fallback and restarts."""
+    generator = torch.Generator().manual_seed(73)
+    n = 24
+    diagonal = torch.linspace(0.1, 1.0, n, dtype=dtype.to_real()) ** 2
+    hamiltonian = torch.diag(diagonal).to(dtype)
+    coupling = 0.025j if dtype.is_complex else 0.025
+    for i in range(n - 1):
+        hamiltonian[i, i + 1] = coupling
+        hamiltonian[i + 1, i] = hamiltonian[i, i + 1].conj()
+    seed = torch.randn(n, dtype=dtype, generator=generator)
+    seed = seed / seed.norm()
+    original_seed = seed.clone()
+    context = davidson.DistributedContext(0, 1, "gloo", torch.device("cpu"))
+    inplace_cgs2 = davidson._cgs2
+    eps = 2e-5 if dtype.to_real() == torch.float32 else 1e-9
+
+    def solve(allocate: bool) -> tuple:
+        calls = 0
+
+        def cgs2(vector: torch.Tensor, basis: torch.Tensor, reduce: Callable) -> torch.Tensor:
+            nonlocal calls
+            calls += 1
+            if fallback and calls % 2 == 1:
+                # Force the preconditioned trial to break down; the residual
+                # fallback must still contain its original values.
+                return torch.zeros_like(vector) if allocate else vector.zero_()
+            return (_allocating_cgs2 if allocate else inplace_cgs2)(vector, basis, reduce)
+
+        monkeypatch.setattr(davidson, "_cgs2", cgs2)
+        if path == "block":
+            return davidson._solve_local_core(
+                diagonal,
+                seed.unsqueeze(0),
+                lambda x: hamiltonian @ x,
+                n_roots=1,
+                block_size=5,
+                max_iters=200,
+                eps=eps,
+                de_tol=None,
+                project_fn=None,
+                reduce=lambda x: x,
+                context=context,
+                verbose=False,
+            )
+        return davidson._davidson_single_local(
+            diagonal,
+            seed,
+            lambda x: hamiltonian @ x,
+            200,
+            5,
+            eps,
+            project_fn=None,
+            reduce=lambda x: x,
+            context=context,
+        )
+
+    reference = solve(True)
+    actual = solve(False)
+    assert actual[2]["converged"] and reference[2]["converged"]
+    assert actual[2]["history"] == reference[2]["history"]
+    assert actual[2]["n_matvecs"] == reference[2]["n_matvecs"]
+    assert torch.equal(torch.as_tensor(actual[0]), torch.as_tensor(reference[0]))
+    assert torch.equal(actual[1], reference[1])
+    assert torch.equal(seed, original_seed)
+    exact = torch.linalg.eigvalsh(hamiltonian)[0]
+    assert abs(float(torch.as_tensor(actual[0]).reshape(-1)[0]) - float(exact)) < eps
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_correction_does_not_modify_borrowed_projector_buffer(dtype: torch.dtype) -> None:
+    """Normalize into the subspace without changing the projector's scratch buffer."""
+    n = 24
+    diagonal = torch.linspace(0.1, 1.0, n, dtype=dtype.to_real()) ** 2
+    hamiltonian = torch.diag(diagonal).to(dtype)
+    for i in range(n - 2):
+        hamiltonian[i, i + 1] = 0.025
+        hamiltonian[i + 1, i] = 0.025
+    seed = torch.ones(n, dtype=dtype)
+    seed[-1] = 0
+    seed /= seed.norm()
+    scratch = torch.empty_like(seed)
+    previous = None
+
+    def project(vector: torch.Tensor) -> torch.Tensor:
+        nonlocal previous
+        if previous is not None:
+            assert torch.equal(scratch, previous)
+        scratch.copy_(vector)
+        scratch[-1] = 0
+        previous = scratch.clone()
+        return scratch
+
+    eps = 2e-5 if dtype.to_real() == torch.float32 else 1e-9
+    energy, _, info = davidson._solve_local_core(
+        diagonal,
+        seed.unsqueeze(0),
+        lambda x: hamiltonian @ x,
+        n_roots=1,
+        block_size=5,
+        max_iters=200,
+        eps=eps,
+        de_tol=None,
+        project_fn=project,
+        reduce=lambda x: x,
+        context=davidson.DistributedContext(0, 1, "gloo", torch.device("cpu")),
+        verbose=False,
+    )
+    assert info["converged"]
+    assert torch.equal(scratch, previous)
+    assert abs(float(energy[0]) - float(torch.linalg.eigvalsh(hamiltonian[:-1, :-1])[0])) < eps
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_cgs2_cuda_peak_memory() -> None:
+    """Verify one full-vector allocation is removed from orthogonalization."""
+    n = 1 << 20
+    basis = torch.randn(3, n, device="cuda") / n**0.5
+    vector = torch.randn(n, device="cuda")
+    expected = _allocating_cgs2(vector, basis, lambda x: x)
+    owned = vector.clone()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    result = _allocating_cgs2(vector, basis, lambda x: x)
+    torch.cuda.synchronize()
+    allocating_peak = torch.cuda.max_memory_allocated()
+    del result
+    torch.cuda.reset_peak_memory_stats()
+    result = davidson._cgs2(owned, basis, lambda x: x)
+    torch.cuda.synchronize()
+    inplace_peak = torch.cuda.max_memory_allocated()
+    assert torch.equal(result, expected)
+    assert allocating_peak - inplace_peak >= vector.numel() * vector.element_size()
+
+
+# Bounded Cartesian block indices
+
+
+def _block_index_basis(layout: str) -> PairBasis:
+    """Cover products, holes, asymmetric axes and exact fingerprint refinement."""
+    if layout == "full":
+        return _full_product(4, 2)
+    if layout == "tier":
+        return _tier_blocks(6, 3, 2)
+    if layout == "subsampled":
+        return _tier_blocks(6, 3, 2, drop_in_beta=0.5)
+    if layout == "multilimb":
+        return _multilimb_basis(70)
+    if layout == "collision":
+        alpha = np.array([3, 5, 6, 9], dtype=np.int64)
+        beta = np.array([10, 12, 17, 18], dtype=np.int64)
+        return pair_basis_from_arrays(
+            alpha[[0, 3, 0, 3, 1, 2, 1, 2]],
+            beta[[0, 0, 2, 2, 1, 1, 3, 3]],
+        )
+    full = _full_product(4, 2)
+    if layout == "skinny":
+        return pair_basis_from_arrays(
+            full.unique_alphas.numpy(),
+            np.full(6, int(full.unique_betas[1]), dtype=np.int64),
+        )
+    keep = np.random.default_rng(3).choice(full.n_pairs, 26, replace=False)
+    return pair_basis_from_arrays(full.alpha_of_pair.numpy()[keep], full.beta_of_pair.numpy()[keep])
+
+
+def _assert_uid_grid(basis: PairBasis, groups: pair_blocks.SpinGroups) -> None:
+    """Check complete coverage and Cartesian ordering independently of string bit width."""
+    indices = torch.cat([group.pair_idx for group in groups.groups])
+    assert torch.equal(torch.sort(indices).values, torch.arange(basis.n_pairs))
+    for group in groups.groups:
+        shape = group.n_rows, group.n_cols
+        assert torch.equal(
+            basis.alpha_uid_of_pair[group.pair_idx].view(shape),
+            group.alpha_uids[:, None].expand(shape),
+        )
+        assert torch.equal(
+            basis.beta_uid_of_pair[group.pair_idx].view(shape),
+            group.beta_uids[None, :].expand(shape),
+        )
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "full",
+        "tier",
+        "subsampled",
+        "irregular",
+        "skinny",
+        "multilimb",
+        "collision",
+    ],
+)
+def test_bounded_block_maps_equal_stable_sort(layout: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every group, uid and pair position matches the original stable sort exactly."""
+    basis = _block_index_basis(layout)
+    reference = pair_blocks.build_pair_blocks(basis, mode="on")
+    assert reference is not None
+    monkeypatch.setattr(pair_blocks, "_PAIR_SORT_LABEL_BYTES", 0)
+    monkeypatch.setattr(pair_blocks, "_PAIR_INDEX_CHUNK_ELEMENTS", 3)
+    bounded = pair_blocks.build_pair_blocks(basis, mode="on")
+    assert bounded is not None
+    assert bounded.stats == reference.stats
+    for got, expected in (
+        (bounded.by_alpha, reference.by_alpha),
+        (bounded.by_beta, reference.by_beta),
+    ):
+        assert torch.equal(got.group_of_string, expected.group_of_string)
+        assert len(got.groups) == len(expected.groups)
+        for left, right in zip(got.groups, expected.groups):
+            assert torch.equal(left.alpha_uids, right.alpha_uids)
+            assert torch.equal(left.beta_uids, right.beta_uids)
+            assert torch.equal(left.pair_idx, right.pair_idx)
+            assert left.pair_idx.is_contiguous()
+        _assert_uid_grid(basis, got)
+
+
+def test_large_path_avoids_pair_sort_and_pair_bincount(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bounded path never sorts or counts one group label per pair."""
+    basis = _block_index_basis("tier")
+    sort, bincount = torch.argsort, torch.bincount
+
+    def checked_sort(value: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        assert value.numel() != basis.n_pairs
+        return sort(value, *args, **kwargs)
+
+    def checked_bincount(value: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        assert value.numel() != basis.n_pairs
+        return bincount(value, *args, **kwargs)
+
+    monkeypatch.setattr(pair_blocks, "_PAIR_SORT_LABEL_BYTES", 0)
+    monkeypatch.setattr(torch, "argsort", checked_sort)
+    monkeypatch.setattr(torch, "bincount", checked_bincount)
+    blocks = pair_blocks.build_pair_blocks(basis, mode="on")
+    assert blocks is not None
+    _assert_uid_grid(basis, blocks.by_alpha)
+    _assert_uid_grid(basis, blocks.by_beta)
+
+
+def test_small_path_keeps_original_sort(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 10M policy stays below the switch; small fixtures use the same two pair sorts."""
+    assert 10_000_000 * 8 < pair_blocks._PAIR_SORT_LABEL_BYTES
+    basis = _block_index_basis("tier")
+    sort = torch.argsort
+    pair_sorts = []
+
+    def counted_sort(value: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if value.numel() == basis.n_pairs:
+            pair_sorts.append(value.numel())
+        return sort(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "argsort", counted_sort)
+    assert pair_blocks.build_pair_blocks(basis, mode="on") is not None
+    assert len(pair_sorts) == 2
+    monkeypatch.setattr(pair_blocks, "_PAIR_SORT_LABEL_BYTES", basis.n_pairs * 8)
+    assert pair_blocks.build_pair_blocks(basis, mode="on") is not None
+    assert len(pair_sorts) == 2
+
+
+def test_chunk_boundary_order_violation_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sorted individual chunks cannot conceal a reversal at their shared boundary."""
+    monkeypatch.setattr(pair_blocks, "_PAIR_INDEX_CHUNK_ELEMENTS", 3)
+    assert not pair_blocks._fill_group_pair_indices(
+        torch.empty(5, dtype=torch.int64),
+        torch.tensor([0]),
+        torch.tensor([0, 5]),
+        torch.tensor([0, 1, 2, 1, 4]),
+        5,
+        "alpha",
+    )
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_bounded_block_matvec_matches_streamed_reference(
+    complex_values: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct block maps reproduce the independent streamed Hamiltonian application."""
+    basis = _block_index_basis("tier")
+    norb = 6
+    integrals = _complex_integrals(norb) if complex_values else _real_integrals(norb)
+    monkeypatch.setattr(pair_blocks, "_PAIR_SORT_LABEL_BYTES", 0)
+    monkeypatch.setattr(pair_blocks, "_PAIR_INDEX_CHUNK_ELEMENTS", 3)
+    bounded = generate_pair_helpers(basis, norb, block_matvec="on", use_triton=False)
+    streamed = generate_pair_helpers(basis, norb, block_matvec="off", use_triton=False)
+    assert bounded.blocks is not None
+    dtype = torch.complex128 if complex_values else torch.float64
+    vector = torch.randn(basis.n_pairs, dtype=dtype, generator=torch.Generator().manual_seed(7))
+    diagonal = make_diag_terms_pair_torch(basis, norb, integrals)
+    expected = mult_pair_torch(diagonal, vector, basis, streamed, norb, integrals)
+    got = mult_pair_torch(diagonal, vector, basis, bounded, norb, integrals)
+    torch.testing.assert_close(got, expected, atol=1e-11, rtol=1e-12)
+
+
+def test_bounded_build_still_honors_table_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct index generation does not bypass the existing decomposition-size cap."""
+    monkeypatch.setattr(pair_blocks, "_PAIR_SORT_LABEL_BYTES", 0)
+    assert pair_blocks.build_pair_blocks(_block_index_basis("tier"), mode="on", byte_cap=1) is None
+
+
+# Adaptive diagonal construction
+
+
+@pytest.mark.parametrize("n_spinorb", [8, 120, 260])
+@pytest.mark.parametrize("free_bytes", [0, 1 << 30, 60 << 30])
+def test_diagonal_batch_fits_free_memory_and_keeps_caller_cap(
+    n_spinorb: int, free_bytes: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tight devices get smaller batches; ample memory retains the original two-million cap."""
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free_bytes, 80 << 30))
+    device = torch.device("cuda")
+    chunk = mult_pairs._diagonal_chunk(2_000_000, n_spinorb, device)
+    estimated_bytes = 40 * n_spinorb + 32 * ((n_spinorb + 63) // 64) + 32
+    assert 1 <= chunk <= 2_000_000
+    if free_bytes:
+        assert chunk * estimated_bytes <= free_bytes // 2
+    if free_bytes == 60 << 30:
+        assert chunk == 2_000_000
+    assert mult_pairs._diagonal_chunk(7, n_spinorb, device) <= 7
+
+
+def test_cpu_diagonal_does_not_query_cuda_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Portable CPU batching retains its original behavior and never initializes CUDA."""
+
+    def forbidden(_device: torch.device) -> None:
+        raise AssertionError("A CPU diagonal must not query CUDA")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", forbidden)
+    assert mult_pairs._diagonal_chunk(123, 120, torch.device("cpu")) == 123
+
+
+@pytest.mark.parametrize("norb", [4, 65])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex128])
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+def test_adaptive_diagonal_keeps_scalar_energies_and_input_buffers(
+    norb: int, dtype: torch.dtype, device_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Short/tail batches match an independent occupied-orbital sum, including wide strings."""
+    if device_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    device = torch.device(device_name)
+    alphas = [3, (1 << (norb - 1)) | 1, (1 << (norb - 1)) | 2]
+    betas = [5, 3, (1 << (norb - 1)) | 1]
+    basis = pair_basis_from_arrays(alphas, betas, n_orb=norb, device=device)
+    n_spinorb = 2 * norb
+    generator = torch.Generator().manual_seed(51)
+    one = torch.randn(n_spinorb, dtype=torch.float64, generator=generator)
+    direct = torch.randn((n_spinorb, n_spinorb), dtype=torch.float64, generator=generator)
+    exchange = torch.randn((n_spinorb, n_spinorb), dtype=torch.float64, generator=generator)
+    # A diagonal uses only these two-index coefficients, not the four-index ERI tensor.
+    integrals = TorchIntegrals(
+        I0=0.25,
+        I1=torch.diag(one).to(device=device, dtype=dtype),
+        I2_eri=torch.empty((0, 0, 0, 0), device=device, dtype=dtype),
+        I1_diag=one.to(device=device, dtype=dtype),
+        I2_direct=direct.to(device=device, dtype=dtype),
+        I2_exchange=exchange.to(device=device, dtype=dtype),
+        n_spinorb=n_spinorb,
+        device=device,
+        dtype=dtype,
+    )
+    expected_by_pair = {}
+    for alpha, beta in zip(alphas, betas, strict=True):
+        occupied = [
+            p for p in range(n_spinorb) if ((alpha if p % 2 == 0 else beta) >> (p // 2)) & 1
+        ]
+        energy = 0.25 + sum(float(one[p]) for p in occupied)
+        energy += sum(
+            float(direct[p, q]) - (float(exchange[p, q]) if p % 2 == q % 2 else 0.0)
+            for p in occupied
+            for q in occupied
+            if p < q
+        )
+        expected_by_pair[alpha, beta] = energy
+    snapshot_a, snapshot_b = basis.alpha_of_pair.clone(), basis.beta_of_pair.clone()
+    if device_name == "cuda":
+        # Simulate enough free memory for exactly two entries, without allocating a large fixture.
+        estimated_bytes = 40 * n_spinorb + 32 * ((n_spinorb + 63) // 64) + 32
+        monkeypatch.setattr(
+            torch.cuda, "mem_get_info", lambda device: (4 * estimated_bytes, 80 << 30)
+        )
+    else:
+        choose_chunk = mult_pairs._diagonal_chunk
+        monkeypatch.setattr(
+            mult_pairs, "_diagonal_chunk", lambda *args: min(2, choose_chunk(*args))
+        )
+    actual = mult_pairs.make_diag_terms_pair_local(
+        basis.alpha_of_pair, basis.beta_of_pair, norb, integrals, chunk_size=100
+    )
+    expected = []
+    for a, b in zip(
+        snapshot_a.cpu().reshape(3, -1).tolist(),
+        snapshot_b.cpu().reshape(3, -1).tolist(),
+        strict=True,
+    ):
+        alpha = sum((word & ((1 << 64) - 1)) << (64 * limb) for limb, word in enumerate(a))
+        beta = sum((word & ((1 << 64) - 1)) << (64 * limb) for limb, word in enumerate(b))
+        expected.append(expected_by_pair[alpha, beta])
+    tolerance = 2e-5 if dtype == torch.float32 else 1e-12
+    torch.testing.assert_close(
+        actual.cpu(), torch.tensor(expected, dtype=actual.dtype), rtol=tolerance, atol=tolerance
+    )
+    torch.testing.assert_close(basis.alpha_of_pair, snapshot_a, rtol=0, atol=0)
+    torch.testing.assert_close(basis.beta_of_pair, snapshot_b, rtol=0, atol=0)
+
+
+# Bounded exchange metadata
+
+_BASE = 1 << 40
+
+
+def _owned(rank: int, world_size: int) -> torch.Tensor:
+    """Use uneven scattered int64 indices, including an empty final tile."""
+    count = 0 if rank == world_size - 1 else 11 + 3 * rank
+    return _BASE + rank + torch.arange(count, dtype=torch.int64) * world_size
+
+
+def _needed(rank: int, world_size: int, mode: str) -> list[torch.Tensor]:
+    """Independently specify full, partial and empty requests for each peer."""
+    result = [_owned(rank, world_size)]
+    for stage in range(1, world_size):
+        owner = (rank + stage) % world_size
+        indices = _owned(owner, world_size)
+        if mode == "empty":
+            indices = indices[:0]
+        elif mode == "mixed":
+            choice = (rank + 2 * stage) % 3
+            if choice == 1:
+                indices = indices[1::2]
+            elif choice == 2:
+                indices = indices[:0]
+        result.append(indices)
+    return result
+
+
+def _metadata_worker(
+    rank: int, world_size: int, backend: str, init_file: str, out_file: str
+) -> None:
+    """Exercise chunk boundaries, exact sender aliases and repeated matvec payloads."""
+    if backend == "nccl":
+        torch.cuda.set_device(rank)
+        dist.init_process_group(
+            backend,
+            init_method=f"file://{init_file}",
+            rank=rank,
+            world_size=world_size,
+            timeout=timedelta(seconds=60),
+        )
+    else:
+        _init_gloo(rank, world_size, init_file)
+    device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
+    try:
+        _prepare_pair_nccl(
+            {"backend": backend, "world_size": world_size, "matvec": "local", "tile": [2, 2]},
+            mode="gdb",
+            rank=rank,
+            dev=device,
+        )
+        local = _owned(rank, world_size)
+        batch = dist.batch_isend_irecv
+        for mode in ("full", "mixed", "empty"):
+            needed = _needed(rank, world_size, mode)
+            transferred = {"send": 0, "recv": 0}
+
+            def checked_batch(ops: list[dist.P2POp]) -> list:
+                for op in ops:
+                    assert op.tensor.dtype == torch.int64
+                    assert op.tensor.numel() <= 3
+                    assert op.tensor.device == device
+                    key = "send" if op.op == dist.isend else "recv"
+                    transferred[key] += op.tensor.numel()
+                return batch(ops)
+
+            with (
+                patch.object(dpt, "_PAIR_REQUEST_CHUNK_BYTES", 24),
+                patch.object(dist, "batch_isend_irecv", checked_batch),
+                patch.object(
+                    dist,
+                    "all_gather_object",
+                    side_effect=AssertionError(
+                        "request metadata must not be gathered as Python objects"
+                    ),
+                ),
+            ):
+                exchange = dpt.StagedPairExchange(
+                    local,
+                    needed,
+                    rank=rank,
+                    world_size=world_size,
+                    tag=100,
+                )
+            assert transferred["send"] == sum(item.numel() for item in needed[1:])
+            incoming = 0
+            for stage in range(1, world_size):
+                requester = (rank - stage) % world_size
+                requested = _needed(requester, world_size, mode)[stage]
+                incoming += requested.numel()
+                positions = exchange._send_index[stage]
+                if torch.equal(requested, local):
+                    assert positions is None
+                else:
+                    assert positions is not None
+                    assert torch.equal(local[positions], requested)
+            assert transferred["recv"] == incoming
+            for dtype in (torch.float32, torch.float64, torch.complex64, torch.complex128):
+                for scale in (1, 2):
+                    x = ((local - _BASE).to(dtype) * scale).to(device)
+                    if dtype.is_complex:
+                        x = x * (1 + 2j)
+                    for stage, got in exchange.stages(x):
+                        expected = (needed[stage] - _BASE).to(dtype) * scale
+                        if dtype.is_complex:
+                            expected = expected * (1 + 2j)
+                        assert torch.equal(got.cpu(), expected), (rank, mode, dtype, stage)
+        if rank == 0:
+            Path(out_file).write_text("ok")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_bounded_metadata_gloo(world_size: int, tmp_path: Path) -> None:
+    """Multiple real ranks preserve sparse routing with only three indices per chunk."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("gloo is required")
+    _run_spawned(_metadata_worker, world_size, ("gloo",), tmp_path, f"metadata{world_size}")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("world_size", [2, 8])
+def test_bounded_metadata_nccl(world_size: int, tmp_path: Path) -> None:
+    """Exercise CUDA staging and exact real/complex payloads on multiple GPUs."""
+    if not (
+        dist.is_available() and dist.is_nccl_available() and torch.cuda.device_count() >= world_size
+    ):
+        pytest.skip(f"{world_size} CUDA GPUs and NCCL are required")
+    _run_spawned(_metadata_worker, world_size, ("nccl",), tmp_path, f"metadata_nccl{world_size}")
+
+
+def _subgroup_worker(rank: int, world_size: int, init_file: str, out_file: str) -> None:
+    """Request owners use group-local ranks even when their global ranks differ."""
+    _init_gloo(rank, world_size, init_file)
+    try:
+        group = dist.new_group(ranks=[1, 3])
+        if rank in (1, 3):
+            group_rank = dist.get_rank(group)
+            local = _owned(group_rank, 2)
+            with patch.object(dpt, "_PAIR_REQUEST_CHUNK_BYTES", 24):
+                exchange = dpt.StagedPairExchange(
+                    local,
+                    _needed(group_rank, 2, "full"),
+                    rank=group_rank,
+                    world_size=2,
+                    group=group,
+                )
+            assert exchange._send_index[1] is None
+        dist.barrier()
+        if rank == 0:
+            Path(out_file).write_text("ok")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_bounded_metadata_noncontiguous_subgroup(tmp_path: Path) -> None:
+    """A two-rank subgroup addresses the correct peers within a four-rank world."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("gloo is required")
+    _run_spawned(_subgroup_worker, 4, (), tmp_path, "metadata_subgroup")
+
+
+def _invalid_worker(rank: int, world_size: int, init_file: str, out_file: str) -> None:
+    """A bad request on one rank is rejected by all peers after draining transfers."""
+    _init_gloo(rank, world_size, init_file)
+    try:
+        local = _owned(rank, world_size)
+        needed = _needed(rank, world_size, "full")
+        if rank == 0:
+            needed[1] = needed[1].clone()
+            needed[1][-1] += world_size
+        with patch.object(dpt, "_PAIR_REQUEST_CHUNK_BYTES", 24):
+            with pytest.raises(RuntimeError, match="does not own"):
+                dpt.StagedPairExchange(local, needed, rank=rank, world_size=world_size)
+        dist.barrier()
+        if rank == 0:
+            Path(out_file).write_text("ok")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_bounded_metadata_rejects_bad_owner_without_hanging(tmp_path: Path) -> None:
+    """An invalid final chunk cannot leave another rank waiting for later requests."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("gloo is required")
+    _run_spawned(_invalid_worker, 3, (), tmp_path, "metadata_invalid")
+
+
+def test_request_order_checked_across_chunk_boundaries() -> None:
+    """A duplicate crossing the chunk boundary still violates strict ordering."""
+    with patch.object(dpt, "_PAIR_REQUEST_CHUNK_BYTES", 24):
+        with pytest.raises(ValueError, match="strictly increasing"):
+            dpt.StagedPairExchange(
+                torch.arange(5), [torch.tensor([0, 1, 2, 3, 3])], rank=0, world_size=1
+            )
+
+
+# Local determinant lifetimes
+
+
+@pytest.mark.parametrize("tiled", [False, True])
+@pytest.mark.parametrize("warm", [False, True])
+def test_local_diagonal_gathers_are_released_before_operator_and_matvec(
+    tiled: bool,
+    warm: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local solves match serial energy and retain bitstrings only during diagonal/warm setup."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("gloo is required")
+    h1, eri, strings = _synthetic_h4()
+    pairs = [(np.repeat(strings, len(strings)), np.tile(strings, len(strings)))]
+    kwargs = dict(
+        device="cpu",
+        mode="gdb",
+        matvec_impl="torch",
+        apply_ab_projection=False,
+        davidson_block_size=8,
+        davidson_tolerance=1e-8,
+        max_davidson_iters=100,
+        verbose=False,
+        gdb_kwargs={"block_matvec": "on"},
+    )
+    reference = make_torch_sci_solver(**kwargs)
+    expected = reference(pairs, h1, eri, 4, (2, 2))[0].states[0].energy
+    call_kwargs = {}
+    if warm:
+        probe = reference(pairs, h1, eri, 4, (2, 2), probe_method="warm_start")[1][0]
+        call_kwargs = {"probe_method": "warm_start", "probe_state": [probe]}
+    solver = make_torch_sci_solver(**kwargs)
+    solver._distributed_ctx = DistributedContext(
+        rank=0,
+        world_size=1,
+        backend="gloo",
+        device=torch.device("cpu"),
+        matvec="local",
+        tile=(1, 1) if tiled else None,
+    )
+    solver._inside_distributed = True
+    refs: list[weakref.ReferenceType[torch.Tensor]] = []
+    started = False
+    gather = qiskit_adapter._pair_strings_at
+    run = solver._run_davidson_distributed_local
+    module = distributed_pairs_tile if tiled else distributed_pairs
+    name = "LocalPairTileOperator" if tiled else "LocalPairOperator"
+    operator = getattr(module, name)
+
+    def watched_gather(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        result = gather(*args, **kwargs)
+        if not started:
+            refs.extend(weakref.ref(value) for value in result)
+        return result
+
+    def checked_operator(*args: Any, **kwargs: Any) -> Any:
+        assert len(refs) == 2 and all(ref() is None for ref in refs)
+        return operator(*args, **kwargs)
+
+    def checked_run(*args: Any, **kwargs: Any) -> Any:
+        nonlocal started
+        assert len(refs) == (4 if warm else 2) and all(ref() is None for ref in refs)
+        started = True
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(qiskit_adapter, "_pair_strings_at", watched_gather)
+    monkeypatch.setattr(module, name, checked_operator)
+    monkeypatch.setattr(solver, "_run_davidson_distributed_local", checked_run)
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
+    try:
+        actual = solver(pairs, h1, eri, 4, (2, 2), **call_kwargs)[0].states[0].energy
+        assert started and actual == pytest.approx(expected, abs=1e-8)
+    finally:
+        dist.destroy_process_group()
+
+
+# Early NCCL peer connections
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_peer_startup_covers_each_sender_and_receiver_with_scalar_buffers(
+    world_size: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every cyclic peer is warmed and waited on; warmup needs no determinant-sized payload."""
+    cfg = {"backend": "nccl", "world_size": world_size, "matvec": "local", "tile": [2, 4]}
+    batches: list[list[dist.P2POp]] = []
+    waited: list[bool] = []
+
+    class Request:
+        def wait(self) -> None:
+            waited.append(True)
+
+    def batch(ops: list[dist.P2POp]) -> list[Request]:
+        assert all(op.tensor.numel() == 1 and op.tensor.dtype == torch.int64 for op in ops)
+        batches.append(ops)
+        return [Request() for _ in ops]
+
+    monkeypatch.setattr(dist, "batch_isend_irecv", batch)
+    monkeypatch.setattr(
+        dist,
+        "P2POp",
+        lambda op, tensor, peer: SimpleNamespace(op=op, tensor=tensor, peer=peer),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
+    for rank in range(world_size):
+        batches.clear()
+        waited.clear()
+        solver._prepare_pair_nccl(cfg, mode="gdb", rank=rank, dev=torch.device("cpu"))
+        assert len(batches) == world_size - 1 and len(waited) == 2 * (world_size - 1)
+        for stage, ops in enumerate(batches, start=1):
+            assert ops[0].op == dist.isend and ops[0].peer == (rank + stage) % world_size
+            assert ops[1].op == dist.irecv and ops[1].peer == (rank - stage) % world_size
+
+
+@pytest.mark.parametrize(
+    "mode,override",
+    [
+        ("tpb", {}),
+        ("gdb", {"backend": "gloo"}),
+        ("gdb", {"world_size": 1}),
+        ("gdb", {"matvec": "replicated"}),
+        ("gdb", {"tile": None}),
+    ],
+)
+def test_other_paths_do_not_initialize_peer_buffers(
+    mode: str,
+    override: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-GPU and portable solvers do not create CUDA contexts or extra exchanges."""
+    cfg = {"backend": "nccl", "world_size": 8, "matvec": "local", "tile": [2, 4]} | override
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("This solver needs no NCCL warmup")
+
+    monkeypatch.setattr(torch, "zeros", forbidden)
+    monkeypatch.setattr(torch.cuda, "synchronize", forbidden)
+    solver._prepare_pair_nccl(cfg, mode=mode, rank=0, dev=torch.device("cpu"))
+
+
+# Bounded CSR setup
+
+DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(
+            not torch.cuda.is_available(),
+            reason="CUDA is unavailable",
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("chunk", [1, 3, 7])
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [],
+        [0, 0, 0],
+        [1, 1, 1, 1],
+        [0, 11, 0, 2, 0, 13, 0],
+        [1, *([0] * 30), 1],
+        [2, 0, 1, 3, 0, 0, 9, 1],
+    ],
+)
+def test_csr_row_chunks_match_full_expansion(
+    lengths: list[int],
+    chunk: int,
+    device: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover empty rows and long rows while bounding both labels and row metadata."""
+    counts = torch.tensor(lengths, dtype=torch.int64, device=device)
+    offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+    expected = torch.repeat_interleave(torch.arange(len(lengths), device=device), counts)
+    monkeypatch.setattr(pair_blocks, "_CSR_SETUP_CHUNK_ELEMENTS", chunk)
+    repeat = torch.repeat_interleave
+
+    def bounded_repeat(rows: torch.Tensor, repeats: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        assert rows.numel() <= chunk and repeats.numel() <= chunk
+        assert kwargs["output_size"] <= chunk
+        return repeat(rows, repeats, **kwargs)
+
+    monkeypatch.setattr(torch, "repeat_interleave", bounded_repeat)
+    parts = []
+    previous = 0
+    for start, stop, labels in pair_blocks._csr_row_chunks(offsets):
+        assert start == previous and 0 < stop - start <= chunk
+        assert labels.dtype == torch.int64 and labels.device == offsets.device
+        assert torch.equal(labels, expected[start:stop])
+        parts.append(labels)
+        previous = stop
+    assert previous == expected.numel()
+    actual = torch.cat(parts) if parts else expected.new_empty(0)
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("chunk", [1, 3, 7])
+@pytest.mark.parametrize("empty", [False, True])
+def test_chunked_fingerprints_and_collision_refinement(
+    device: str,
+    chunk: int,
+    empty: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserve integer fingerprints and split unequal partner sets with identical sums."""
+    lists = (
+        [[] for _ in range(4)]
+        if empty
+        else [
+            [],
+            [0, 3],
+            [1, 2],
+            [0, 3],
+            list(range(29)),
+            list(range(29)),
+            [],
+            [0, 3],
+        ]
+    )
+    lengths = torch.tensor([len(row) for row in lists], dtype=torch.int64, device=device)
+    offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
+    partners = torch.tensor(
+        [value for row in lists for value in row], device=device, dtype=torch.int64
+    )
+    captured = []
+    unique = torch.unique
+
+    def observe_unique(value: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        if value.dim() == 2 and value.shape[1] == 3:
+            captured.append(value.clone())
+        return unique(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "unique", observe_unique)
+    reference = pair_blocks._verified_buckets(offsets, partners, len(lists), offsets.device)
+    monkeypatch.setattr(pair_blocks, "_CSR_SETUP_MIN_BYTES", 0)
+    monkeypatch.setattr(pair_blocks, "_CSR_SETUP_CHUNK_ELEMENTS", chunk)
+    actual = pair_blocks._verified_buckets(offsets, partners, len(lists), offsets.device)
+    assert reference is not None and actual is not None
+    assert len(captured) == 2 and torch.equal(captured[0], captured[1])
+    assert torch.equal(actual[0], reference[0]) and torch.equal(actual[1], reference[1])
+    if not empty:
+        labels = actual[0]
+        assert labels[1] == labels[3] == labels[7]
+        assert labels[1] != labels[2]
+        assert labels[4] == labels[5]
+        assert labels[0] == labels[6]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("norb", [4, 8, 70])
+def test_chunked_spectator_keys_preserve_basis_and_blocks(
+    device: str,
+    norb: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Match exact CSR key order, shared alpha lookup and all Cartesian pair maps."""
+    basis = _full_product(4, 2) if norb == 4 else _multilimb_basis(norb)
+    if device == "cuda":
+        from torch_sci_solver.torch_impl.pairs import pair_basis_from_arrays
+
+        basis = pair_basis_from_arrays(
+            basis.alpha_of_pair.numpy(),
+            basis.beta_of_pair.numpy(),
+            n_orb=norb,
+            device=device,
+        )
+    alpha_uid = basis.alpha_uid_of_pair.clone()
+    beta_uid = basis.beta_uid_of_pair.clone()
+    beta_partners = basis.partners_of_beta_alpha_uid.clone()
+    reference = pair_helpers.generate_pair_helpers(basis, norb, block_matvec="on", use_triton=False)
+    monkeypatch.setattr(pair_blocks, "_CSR_SETUP_MIN_BYTES", 0)
+    monkeypatch.setattr(pair_blocks, "_CSR_SETUP_CHUNK_ELEMENTS", 3)
+    actual = pair_helpers.generate_pair_helpers(basis, norb, block_matvec="on", use_triton=False)
+    assert torch.equal(actual.partners_b_spectator_key, reference.partners_b_spectator_key)
+    order = basis.partners_of_beta_pair_idx
+    expected = beta_uid[order] * basis.n_unique_alphas + alpha_uid[order]
+    assert torch.equal(actual.partners_b_spectator_key, expected)
+    assert actual.partners_a_spectator_key is actual.pair_keys
+    assert torch.equal(basis.partners_of_beta_alpha_uid, beta_partners)
+    assert torch.equal(basis.alpha_uid_of_pair, alpha_uid)
+    assert torch.equal(basis.beta_uid_of_pair, beta_uid)
+    assert actual.blocks is not None and reference.blocks is not None
+    for left, right in [
+        (actual.blocks.by_alpha, reference.blocks.by_alpha),
+        (actual.blocks.by_beta, reference.blocks.by_beta),
+    ]:
+        assert torch.equal(left.group_of_string, right.group_of_string)
+        for got, want in zip(left.groups, right.groups, strict=True):
+            assert torch.equal(got.alpha_uids, want.alpha_uids)
+            assert torch.equal(got.beta_uids, want.beta_uids)
+            assert torch.equal(got.pair_idx, want.pair_idx)
+
+
+def test_small_setup_retains_original_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ordinary 10M bases stay below the switch and never copy CSR offsets to the host."""
+    assert 10_000_000 * 8 < pair_blocks._CSR_SETUP_MIN_BYTES
+
+    def unexpected_chunks(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Small basis should retain full expansion")
+
+    monkeypatch.setattr(pair_blocks, "_csr_row_chunks", unexpected_chunks)
+    assert (
+        pair_helpers.generate_pair_helpers(_multilimb_basis(), 8, block_matvec="on").blocks
+        is not None
+    )
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_chunked_setup_matvec_matches_streamed(
+    complex_values: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the independent streamed matvec after both setup paths are chunked."""
+    basis = _tier_blocks(6, 3, 2)
+    integrals = _complex_integrals(6) if complex_values else _real_integrals(6)
+    reference = pair_helpers.generate_pair_helpers(basis, 6, block_matvec="off", use_triton=False)
+    monkeypatch.setattr(pair_blocks, "_CSR_SETUP_MIN_BYTES", 0)
+    monkeypatch.setattr(pair_blocks, "_CSR_SETUP_CHUNK_ELEMENTS", 7)
+    actual = pair_helpers.generate_pair_helpers(basis, 6, block_matvec="on", use_triton=False)
+    dtype = torch.complex128 if complex_values else torch.float64
+    vector = torch.tensor(np.random.default_rng(7).normal(size=basis.n_pairs), dtype=dtype)
+    if complex_values:
+        vector += 1j * torch.tensor(np.random.default_rng(9).normal(size=basis.n_pairs))
+    diagonal = make_diag_terms_pair_torch(basis, 6, integrals)
+    got = mult_pair_torch(diagonal, vector, basis, actual, 6, integrals)
+    want = mult_pair_torch(diagonal, vector, basis, reference, 6, integrals)
+    torch.testing.assert_close(got, want, atol=1e-11, rtol=1e-12)

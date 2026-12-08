@@ -38,6 +38,57 @@ def test_optional_discovery_preserves_cpu_import() -> None:
 
 
 @pytest.mark.parametrize(
+    "case", ["slice", "permuted", "sparse", "negative", "strided", "unordered-values", "duplicates"]
+)
+def test_large_target_views_preserve_actual_values_and_alias_only_exact_slices(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An endpoint span alone cannot prove that an arbitrary UID list is a slice."""
+    unique = torch.arange(12, dtype=torch.int64) * 3 - 10
+    target = {
+        "slice": torch.tensor([2, 3, 4, 5]),
+        "permuted": torch.tensor([2, 4, 3, 5]),
+        "sparse": torch.tensor([2, 4, 6, 8]),
+        "negative": torch.tensor([-4, -3, -2, -1]),
+        "strided": torch.arange(12)[::2],
+        "unordered-values": torch.tensor([2, 3, 4, 5]),
+        "duplicates": torch.tensor([2, 2, 4, 5]),
+    }[case]
+    if case == "unordered-values":
+        unique[3], unique[4] = unique[4].clone(), unique[3].clone()
+    monkeypatch.setattr(moves, "_SORT_TARGET_MIN_BYTES", 0)
+
+    def ordered_values(values: torch.Tensor, indices: torch.Tensor | None = None) -> bool:
+        if indices is not None:
+            values = values[indices]
+        return bool((values[1:] > values[:-1]).all())
+
+    monkeypatch.setattr(moves, "_targets_are_sorted", ordered_values)
+    actual, ordered, indexed = moves._target_values(unique, target)
+    if indexed:
+        assert actual is unique
+        actual = actual[target]
+    torch.testing.assert_close(actual, unique[target], rtol=0, atol=0)
+    assert ordered == bool((actual[1:] > actual[:-1]).all())
+    aliases = actual.untyped_storage().data_ptr() == unique.untyped_storage().data_ptr()
+    assert aliases == (not indexed and case in ("slice", "unordered-values"))
+    assert indexed == (case in ("sparse", "negative", "strided"))
+
+
+def test_small_target_tables_keep_the_original_gather_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Small bases incur no new GPU ordering checks."""
+
+    def forbidden(_strings: torch.Tensor) -> bool:
+        raise AssertionError("Small target tables must keep their original path")
+
+    unique = torch.arange(10, dtype=torch.int64)
+    monkeypatch.setattr(moves, "_targets_are_sorted", forbidden)
+    actual, ordered, indexed = moves._target_values(unique, torch.arange(2, 6))
+    assert not ordered and not indexed
+    assert actual.untyped_storage().data_ptr() != unique.untyped_storage().data_ptr()
+
+
+@pytest.mark.parametrize(
     "module", ["mult_pair_moves_triton", "connectivity_triton", "connectivity"]
 )
 def test_optional_kernels_handle_broken_triton_import(
@@ -150,6 +201,89 @@ def test_discovery_matches_portable_moves(
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("norb", [8, 64, 130])
+@pytest.mark.parametrize("order", [1, 2])
+@pytest.mark.parametrize("pairwise", [False, True])
+@pytest.mark.parametrize("contiguous", [False, True])
+@pytest.mark.parametrize("negative_indices", [False, True])
+def test_ordered_targets_skip_sort_and_keep_exact_move_order(
+    norb: int,
+    order: int,
+    pairwise: bool,
+    contiguous: bool,
+    negative_indices: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sorted target values need neither a sorted copy nor a target permutation."""
+    device = _device()
+    unique, source, _ = _fixture(norb, device)
+    _, uid_order = blocks._sort_strings(unique)
+    target = uid_order[::2]  # noncontiguous subset, with nonidentity global uids
+    if contiguous:
+        unique = unique[uid_order]
+        target = torch.arange(1, unique.shape[0] - 1, dtype=torch.int64, device=device)
+    if negative_indices:
+        target = target - unique.shape[0]
+    monkeypatch.setattr(moves, "_SORT_TARGET_MIN_BYTES", 0)
+    dst, ordered, indexed = moves._target_values(unique, target)
+    assert ordered and indexed == (not contiguous or negative_indices)
+    assert dst.untyped_storage().data_ptr() == unique.untyped_storage().data_ptr()
+    if indexed:
+        assert dst is unique
+    assert moves._targets_are_sorted(unique[target])
+    original = moves._layout
+
+    def layout(n_orb: int, particles: int, excitation_order: int, n_dst: int) -> tuple:
+        n_per, _, rows = original(n_orb, particles, excitation_order, n_dst)
+        return n_per, pairwise, rows
+
+    def forbidden_sort(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("An ordered target table must not allocate sorting scratch")
+
+    monkeypatch.setattr(moves, "_layout", layout)
+    monkeypatch.setattr(moves, "_sort_strings", forbidden_sort)
+    _compare(unique, source, target, norb, order, 1, monkeypatch)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("limbs", [1, 2])
+def test_indexed_order_proof_rejects_duplicates_and_out_of_range_uids(limbs: int) -> None:
+    """Strict indexed membership checks strided/tail tiles without dereferencing invalid UIDs."""
+    device = _device()
+    n = 2 * moves._BLOCK + 5
+    unique = torch.arange(n, dtype=torch.int64, device=device) - n // 2
+    if limbs == 2:
+        unique = torch.stack([torch.zeros_like(unique), unique], dim=1)
+    selected = torch.arange(n, device=device)[::2]
+    assert moves._targets_are_sorted(unique, selected)
+    assert moves._targets_are_sorted(unique, selected - n)
+    assert not moves._targets_are_sorted(unique, selected.flip(0))
+    for invalid in (0, n, -n - 1):
+        bad = selected.clone()
+        bad[-1] = invalid
+        assert not moves._targets_are_sorted(unique, bad)
+    assert not moves._targets_are_sorted(unique, torch.tensor([n], device=device))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("limbs", [1, 2])
+def test_strict_target_order_proof_keeps_duplicates_and_tile_boundaries(limbs: int) -> None:
+    """Check actual signed lexicographic values, including equal rows across tiles."""
+    device = _device()
+    if limbs == 1:
+        values = torch.arange(513, dtype=torch.int64, device=device) - 300
+    else:
+        rows = torch.arange(513, dtype=torch.int64, device=device)
+        values = torch.stack((rows // 3 - 100, rows % 3 - 1), dim=1)
+    assert moves._targets_are_sorted(values)
+    assert not moves._targets_are_sorted(values.flip(0))
+    values[256] = values[255]  # duplicate at a tile boundary must retain the old tie behavior
+    assert not moves._targets_are_sorted(values)
+    assert moves._targets_are_sorted(values[:0])
+    assert moves._targets_are_sorted(values[:1])
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("order", [1, 2])
 def test_discovery_handles_empty_and_duplicate_targets(
     order: int,
@@ -157,6 +291,7 @@ def test_discovery_handles_empty_and_duplicate_targets(
 ) -> None:
     """Empty/full sectors return no moves; duplicate target values use the first sorted match."""
     device = _device()
+    monkeypatch.setattr(moves, "_SORT_TARGET_MIN_BYTES", 0)
     unique, source, target = _fixture(8, device)
     target = torch.cat((target, target[:4]))
     _compare(unique, source, target, 8, order, 0, monkeypatch)
