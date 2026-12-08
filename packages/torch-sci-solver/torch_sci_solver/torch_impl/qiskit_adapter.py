@@ -57,6 +57,7 @@ import atexit
 import contextlib
 import dataclasses
 import inspect
+import logging
 import multiprocessing
 import os
 import pathlib
@@ -104,6 +105,8 @@ if TYPE_CHECKING:
     from torch_sci_solver.torch_impl.hamiltonian_blocks import DiagonalBlocks
     from torch_sci_solver.torch_impl.integrals import TorchIntegrals
     from torch_sci_solver.torch_impl.probe_spinless import TorchSpinlessSCIState
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _as_integrals_array(x: np.ndarray) -> np.ndarray:
@@ -1172,9 +1175,17 @@ class _ScatteredIndexLayout:
 
 @dataclass(frozen=True)
 class SCIResultWithConvergence(SCIResult):
-    """SCIResultWithConvergence."""
+    """SCIResultWithConvergence.
+
+    Attributes:
+        state: The inner eigensolver's convergence signal.
+        spinless_collinear_pair: ``True`` when this root was solved by routing a
+            collinear flat-spinless basis through the GDB pair engine, ``False``
+            on the flat spinless path, and ``None`` for other modes.
+    """
 
     state: str | None = None
+    spinless_collinear_pair: bool | None = None
 
 
 _PAIR_SWAP_LOOKUP_CHUNK = 1 << 22  # pairs per searchsorted probe (~64 MB query)
@@ -4954,7 +4965,7 @@ class TorchSCISolver:
                     "spin_sq": None if spin_sq is None else float(spin_sq),
                     "ab_projection": bool(self.apply_ab_projection),
                     "start": "cold",
-                    "rdm_path": ("full_1_and_2" if self.compute_full_rdm else "occupancies_only"),
+                    "rdm_path": "full_1_and_2" if self.compute_full_rdm else "occupancies_only",
                     "rdm_accumulation": self._rdm_plan_entry(
                         n_full=3 * int(norb) ** 4,
                         can_partition=plan["path"] == "local" and plan["tile_grid"] is not None,
@@ -11319,6 +11330,11 @@ class TorchSCISolver:
         basis. It returns ``None`` when any precondition fails, so the caller keeps
         the unchanged flat path.
 
+        Caller ``init_vectors`` and full-RDM requests are routed too: the warm
+        vector is re-expressed in pair order with the same sign bridge, and the
+        flat 1-/2-RDM is built from the converted eigenvector (serially, or with
+        the distributed output partition).
+
         The pair engine's deduplicated same-spin enumeration and Triton block
         kernels are the reason for the route; the bridge module documents the
         interleaved/block sign conversion.
@@ -11331,13 +11347,16 @@ class TorchSCISolver:
             MemmapAmplitudes,
             _materialize_array,
         )
-        from torch_sci_solver.torch_impl.pairs import pair_basis_from_arrays
         from torch_sci_solver.torch_impl.probe_spinless import _embed_eigvec_spinless
-        from torch_sci_solver.torch_impl.rdm_spinless import spinless_rdm1_diag_torch
+        from torch_sci_solver.torch_impl.rdm_spinless import (
+            spinless_rdm1_diag_torch,
+            spinless_rdm12_torch,
+        )
         from torch_sci_solver.torch_impl.spinless_helpers import (
             SpinlessSCIState,
             _split_to_limbs,
             dets_to_python_ints,
+            generate_spinless_helpers,
         )
         from torch_sci_solver.torch_impl.spinless_pair_bridge import (
             collinear_split,
@@ -11349,27 +11368,45 @@ class TorchSCISolver:
             permute_block_to_interleaved,
         )
 
-        if self._spinless_collinear != "auto":
-            return None
-        # The first cut keeps the flat path for full-RDM and spin-squared
-        # requests (the pair finish builds spatial-shaped RDMs), for MPS (its
-        # fp32 refinement rebuilds spatial integrals), and for caller init
-        # vectors (their flat ordering is not re-mapped here).
-        if dev.type == "mps" or self.compute_full_rdm or self.compute_spin_squared:
-            return None
-        if init_vector is not None:
-            return None
         dist_ctx = self._distributed_ctx
-        if dist_ctx is not None and getattr(dist_ctx, "tile", None) not in (None, "auto"):
-            # An explicit spinless tile grid is not a pair tile grid; keep flat.
+
+        def _log(message: str) -> None:
+            if dist_ctx is None or int(getattr(dist_ctx, "rank", 0)) == 0:
+                _LOGGER.info("[sci_solver:spinless] subspace %d: %s", int(sub_idx), message)
+
+        def _fallback(reason: str) -> None:
+            _log(f"flat path (N={int(basis.dim)}): {reason}")
             return None
+
+        if self._spinless_collinear != "auto":
+            return _fallback(f"route disabled (_spinless_collinear={self._spinless_collinear!r})")
+        # MPS keeps the flat path: its fp32 energy refinement rebuilds spatial
+        # integrals. The spinless path already rejects compute_spin_squared
+        # before this call; the check is a defensive guard. An explicit
+        # distributed tile is a flat-layout grid, not a pair grid.
+        if dev.type == "mps":
+            return _fallback("MPS device")
+        if self.compute_spin_squared:
+            return _fallback("compute_spin_squared requested")
+        if dist_ctx is not None and getattr(dist_ctx, "tile", None) not in (None, "auto"):
+            return _fallback("explicit distributed tile")
 
         split_info = collinear_split(basis.dets, norb, n_particles=n_particles)
         if split_info is None:
-            return None
+            return _fallback("no fixed up/down split")
         split = split_info.split
         if not self._spinless_spin_conserving(one_body_tensor, two_body_tensor, split):
-            return None
+            return _fallback("Hamiltonian does not conserve up/down counts")
+
+        # Log before the integral permutation and the solve, so a rank that later
+        # crashes still leaves the route decision in the log.
+        want_full_rdm = bool(self.compute_full_rdm)
+        _log(
+            f"collinear pair route (N={int(basis.dim)}, split={split}, "
+            f"up={split_info.n_up}, down={split_info.n_down}, "
+            f"warm={probe_state is not None or init_vector is not None}, "
+            f"full_rdm={want_full_rdm})"
+        )
 
         alpha, beta = flat_to_pair_arrays(basis.dets, split)
         cache_key = (
@@ -11387,6 +11424,17 @@ class TorchSCISolver:
             self._spinless_pair_integrals_cache = (*cache_key, pair_integrals)
         a_arr, b_arr = pair_basis_strings(alpha, beta, split)
 
+        n_limbs = int(basis.dets.shape[1])
+
+        def _flat_to_basis(vec: torch.Tensor) -> torch.Tensor:
+            """Re-index a vector in ``solve_strs`` order onto ``basis.dets``."""
+            caller_rows = np.array(
+                [_split_to_limbs(int(x), n_limbs) for x in solve_strs], dtype=np.int64
+            ).reshape(-1, n_limbs)
+            k = _first_index(caller_rows, basis.dets, device=dev)
+            return _gather_or_zero(vec, k)
+
+        tiny = torch.finfo(self.dtype.to_real() if self.dtype.is_complex else self.dtype).tiny
         pair_init = None
         if probe_state is not None:
             W = _embed_eigvec_spinless(
@@ -11398,26 +11446,57 @@ class TorchSCISolver:
                 dtype=self.dtype,
             )
             if float(torch.linalg.norm(W).item()) > 0.0:
-                n_limbs = int(basis.dets.shape[1])
-                caller_rows = np.array(
-                    [_split_to_limbs(int(x), n_limbs) for x in solve_strs], dtype=np.int64
-                ).reshape(-1, n_limbs)
-                k = _first_index(caller_rows, basis.dets, device=dev)
-                W_basis = _gather_or_zero(W, k)
-                norm = torch.linalg.norm(W_basis).clamp_min(torch.finfo(self.dtype).tiny)
-                pair_basis = pair_basis_from_arrays(a_arr, b_arr, n_orb=split, device=dev)
-                pair_init = flat_to_pair_vector(
-                    W_basis / norm,
-                    pair_basis.alpha_of_pair,
-                    pair_basis.beta_of_pair,
-                    basis.dets,
-                    split,
+                W_basis = _flat_to_basis(W)
+                norm = torch.linalg.norm(W_basis).clamp_min(tiny)
+                pair_init = (
+                    flat_to_pair_vector(W_basis / norm, alpha, beta, basis.dets, split)
+                    .detach()
+                    .cpu()
+                    .numpy()
                 )
+        elif init_vector is not None:
+            vec = _validate_init_vector(
+                init_vector,
+                len(solve_strs),
+                dtype=self.dtype,
+                sub_idx=sub_idx,
+                n_roots=self.n_roots,
+            )
+            if vec.ndim == 1:
+                pair_init = (
+                    flat_to_pair_vector(
+                        _flat_to_basis(torch.as_tensor(vec, dtype=self.dtype, device=dev)),
+                        alpha,
+                        beta,
+                        basis.dets,
+                        split,
+                    )
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
+            else:
+                rows = [
+                    flat_to_pair_vector(
+                        _flat_to_basis(torch.as_tensor(row, dtype=self.dtype, device=dev)),
+                        alpha,
+                        beta,
+                        basis.dets,
+                        split,
+                    )
+                    for row in vec
+                ]
+                pair_init = torch.stack(rows).detach().cpu().numpy()
 
         # The flat path has no alpha/beta split, so an alpha<->beta projection is
         # meaningless here; the pair engine would otherwise apply it by default.
+        # Full-RDM requests are built from the converted flat vector afterwards,
+        # so the pair solve must not take its own replicated RDM path or force
+        # the replicated distributed fallback.
         saved_projection = self.apply_ab_projection
+        saved_full_rdm = self.compute_full_rdm
         self.apply_ab_projection = False
+        self.compute_full_rdm = False
         try:
             eigen_states, _pair_output, perf = self._solve_one_subspace_pair(
                 sub_idx=sub_idx,
@@ -11447,8 +11526,14 @@ class TorchSCISolver:
             )
         finally:
             self.apply_ab_projection = saved_projection
+            self.compute_full_rdm = saved_full_rdm
 
         flat_ci_strs = dets_to_python_ints(basis.dets)
+        helpers = (
+            generate_spinless_helpers(basis, budget_bytes=self.memory_budget_bytes)
+            if want_full_rdm and dist_ctx is None
+            else None
+        )
         converted: List[SCIResultWithConvergence] = []
         for sci_result in eigen_states.states:
             amplitudes = sci_result.sci_state.amplitudes
@@ -11466,6 +11551,14 @@ class TorchSCISolver:
             )
             eigvec = torch.as_tensor(flat_amp, device=dev).to(self.dtype)
             occupancies = (spinless_rdm1_diag_torch(basis, eigvec).cpu().numpy(),)
+            rdm1_np = None
+            rdm2_np = None
+            if helpers is not None:
+                dm1_t, dm2_t = spinless_rdm12_torch(
+                    basis, helpers, eigvec, chunk_size=self.chunk_size
+                )
+                rdm1_np = dm1_t.cpu().numpy()
+                rdm2_np = dm2_t.cpu().numpy()
             spin_state = SpinlessSCIState(
                 amplitudes=flat_amp,
                 ci_strs=flat_ci_strs,
@@ -11477,11 +11570,21 @@ class TorchSCISolver:
                     energy=float(sci_result.energy),
                     sci_state=spin_state,
                     orbital_occupancies=occupancies,
-                    rdm1=None,
-                    rdm2=None,
+                    rdm1=rdm1_np,
+                    rdm2=rdm2_np,
                     state=getattr(sci_result, "state", "converged"),
+                    spinless_collinear_pair=True,
                 )
             )
+        if want_full_rdm and dist_ctx is not None:
+            # All ranks enter this branch (the flag is constructor-level), not
+            # only the rank that holds the converted result.
+            flat_vector = converted[0].sci_state.amplitudes if converted else None
+            rdm1_np, rdm2_np = self._spinless_collinear_rdm_distributed(
+                basis, flat_vector, context=dist_ctx, device=dev
+            )
+            if converted and (rdm1_np is not None or rdm2_np is not None):
+                converted[0] = dataclasses.replace(converted[0], rdm1=rdm1_np, rdm2=rdm2_np)
         converted_states = EigenStates(states=converted)
 
         output_state = None
@@ -11498,6 +11601,100 @@ class TorchSCISolver:
         perf["spinless_collinear_pair"] = True
         self._spinless_collinear_routes += 1
         return converted_states, output_state, perf
+
+    def _spinless_collinear_rdm_distributed(
+        self,
+        basis: Any,
+        flat_vector: "Optional[np.ndarray]",
+        *,
+        context: Any,
+        device: torch.device,
+    ) -> "tuple[Optional[np.ndarray], Optional[np.ndarray]]":
+        """Build a routed collinear root's flat 1-/2-RDM across the ranks.
+
+        Every rank calls this, including ranks whose converted result is empty;
+        the rank-0 ``present`` flag and the flat eigenvector are broadcast, then
+        each rank owns one contiguous amplitude block for the output-partitioned
+        builder. This is the same memory policy as the flat distributed spinless
+        path: the partitioned branch never materializes the full ``B``/Gram on
+        any rank, while the small-output replicated branch builds it on rank 0
+        as before.
+
+        Args:
+            basis: the global flat determinant list.
+            flat_vector: ``(basis.dim,)`` flat amplitudes on rank 0, ``None`` on
+                the other ranks.
+            context: the distributed context of this solve.
+            device: device holding the broadcast vector.
+
+        Returns:
+            ``(rdm1, rdm2)`` numpy arrays on rank 0, ``(None, None)`` elsewhere.
+        """
+        import torch.distributed as dist
+
+        from torch_sci_solver.torch_impl.distributed_davidson import partition_vector
+        from torch_sci_solver.torch_impl.distributed_spinless_rdm import (
+            PartitionedRDM,
+            _broadcast_result,
+            _root_global,
+            can_partition_spinless_rdm,
+            spinless_rdm12_distributed,
+        )
+        from torch_sci_solver.torch_impl.rdm_spinless import spinless_rdm12_torch
+        from torch_sci_solver.torch_impl.spinless_helpers import (
+            generate_spinless_helpers,
+        )
+
+        rank = int(context.rank)
+        world_size = int(context.world_size)
+        group = context.group
+        root = _root_global(group)
+        present = torch.tensor(
+            [1 if flat_vector is not None else 0], dtype=torch.int64, device=device
+        )
+        dist.broadcast(present, src=root, group=group)
+        if int(present.item()) == 0:
+            return None, None
+
+        full = torch.zeros(int(basis.dim), dtype=self.dtype, device=device)
+        if rank == 0:
+            full.copy_(torch.as_tensor(flat_vector, dtype=self.dtype, device=device))
+        _broadcast_result(full, root, group)
+        helpers = generate_spinless_helpers(basis, budget_bytes=self.memory_budget_bytes)
+        nmo = int(basis.n_spinorb)
+        can_partition = can_partition_spinless_rdm(basis, world_size=world_size, dtype=self.dtype)
+        path = self._rdm_accumulation_path(
+            n_full=nmo**4,
+            can_partition=can_partition,
+            world_size=world_size,
+            dtype=self.dtype,
+        )
+        with self._stats_lock:
+            self.stats["rdm_accumulation"] = path
+        if path == "partitioned":
+            bounds = partition_vector(int(basis.dim), world_size, rank)
+            x_local = full[bounds.start : bounds.stop].contiguous()
+            owned_index = torch.arange(bounds.start, bounds.stop, dtype=torch.int64, device=device)
+            part1, part2 = spinless_rdm12_distributed(
+                basis,
+                helpers,
+                x_local,
+                owned_index,
+                group=group,
+                chunk_size=self.chunk_size,
+                replicate=False,
+            )
+            assert isinstance(part1, PartitionedRDM) and isinstance(part2, PartitionedRDM)
+            full1 = part1.gather_to_root(group=group)
+            full2 = part2.gather_to_root(group=group)
+            if rank != 0:
+                return None, None
+            assert full1 is not None and full2 is not None
+            return full1.cpu().numpy(), full2.cpu().numpy()
+        if rank != 0:
+            return None, None
+        dm1_t, dm2_t = spinless_rdm12_torch(basis, helpers, full, chunk_size=self.chunk_size)
+        return dm1_t.cpu().numpy(), dm2_t.cpu().numpy()
 
     def _solve_spinless(
         self,
@@ -11958,6 +12155,7 @@ class TorchSCISolver:
                         rdm1=rdm1_np,
                         rdm2=rdm2_np,
                         state="converged" if info["converged"] else "not_converged",
+                        spinless_collinear_pair=False,
                     )
                 )
                 if self.verbose:
@@ -12391,6 +12589,7 @@ class TorchSCISolver:
                         rdm1=rdm1_np if root_idx == 0 else None,
                         rdm2=rdm2_np if root_idx == 0 else None,
                         state="converged" if info["converged"] else "not_converged",
+                        spinless_collinear_pair=False,
                     )
                 )
                 if self.verbose:
