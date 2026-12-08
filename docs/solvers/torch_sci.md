@@ -44,7 +44,7 @@ one ground-state result per batch; energies are electronic.
 | `max_davidson_iters` | Maximum Davidson restart cycles. |
 | `dtype` | Hamiltonian arithmetic; default `torch.float64`. |
 | `davidson_dtype` | Davidson storage; defaults to the arithmetic dtype. |
-| `compute_full_rdm` | Build full RDMs; default `False`. |
+| `compute_full_rdm` | Build full 1- and 2-RDMs; default `False`. |
 | `compute_spin_squared` | Measure ground-state S². |
 
 ## TPB vs GDB
@@ -148,15 +148,29 @@ the pair engine's interleaved layout, and a per-determinant sign bridges the two
 Slater-determinant conventions. This inherits the pair engine's deduplicated
 same-spin excitation enumeration (once per unique string, not once per
 determinant) and its Triton block kernels, which the flat enumerator does not
-use.
+use. Distributed solves take the same route: the converted pair list normally goes to
+the pair engine's owner-computes layout, and the decision line is emitted on rank 0.
 
-The gate is conservative and silent on failure, so a genuinely spinless
-(SOC / spin-flip) or non-collinear problem keeps the flat path unchanged. The
-route is also skipped for `compute_full_rdm` and `compute_spin_squared` requests
-and for caller `init_vectors` in this release; those fall back to the flat
-engine. An internal per-process override (`solver._spinless_collinear = "off"`,
-used by the tests and the A/B benchmark) forces the flat path; it is not part of
-the public API. The bridge lives in
+The gate is conservative, so a genuinely spinless (SOC / spin-flip) or non-collinear
+problem keeps the flat path unchanged. Warm starts are routed too: a caller
+`init_vectors` entry (including a `(k, N)` multi-root entry) and a cached
+`probe_state` vector are re-expressed in pair order with the same sign bridge before the
+pair solve, so warm-start convergence keeps the pair kernels. Full-RDM requests also
+route: the flat 1-/2-RDM is built from the converted eigenvector, serially or with the
+distributed output-partitioned builder, so the pair solve itself never switches to the
+replicated RDM path. MPS (whose fp32 energy refinement rebuilds spatial integrals) and an
+explicit distributed tile spec still fall back to the flat engine.
+
+The decision is no longer silent: every solve logs one INFO line per subspace naming
+either the pair route or the flat fallback reason, and each routed
+`SCIResult` carries `spinless_collinear_pair=True` (`False` on the flat path). The line
+goes to the `torch_sci_solver.torch_impl.qiskit_adapter` stdlib logger (rank 0 in a
+distributed solve), so enable INFO logging on that logger to see it; the result flag is
+always available. The occupancy diagonal is chunked over determinants, so its memory no
+longer scales with the basis size; the full-RDM tensor sizes (`nmo**4` and the
+connected-set `B`) are unchanged. An internal per-process override
+(`solver._spinless_collinear = "off"`, used by the tests and the A/B benchmark) forces
+the flat path; it is not part of the public API. The bridge lives in
 `torch_sci_solver.torch_impl.spinless_pair_bridge`.
 
 ## Warm start from a previous state (`init_vectors`)
