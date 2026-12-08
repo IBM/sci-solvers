@@ -289,8 +289,8 @@ def pair_replicated_bytes(pair_helpers: PairHelpers) -> int:
 
     A GDB solve keeps the pair basis and its helpers on every rank whichever
     layout is chosen: the explicit basis' per-pair strings, uids and partners
-    CSR, plus the helpers' derived per-pair keys and partner tables (nine
-    length-``N`` int64 arrays), and for a structural basis the unique-string
+    CSR, plus the helpers' derived per-pair keys and integer partner tables,
+    and for a structural basis the unique-string
     arrays and block-id tables. The estimate reads only tensor metadata, so it
     allocates nothing; shared tensor objects are counted once.
 
@@ -386,14 +386,17 @@ def pair_tile_partition(
 ) -> TilePartition:
     """Tile the pair basis' uid axes, cutting each axis by pair count.
 
-    The cuts follow the weighted boundaries of ``partition_tiles`` over the
-    weights of :func:`pair_axis_weights`. Balancing pair counts keeps the
-    owned row/column counts, and hence the dominant per-rank matvec work,
+    The cuts follow the pair-count prefix sums of :func:`pair_axis_weights`.
+    Balancing pair counts keeps the owned row/column counts, and hence the dominant per-rank work,
     close to uniform, but the per-row candidate cost is block-density
     dependent, so the cut is an approximation rather than an exact work
-    model. The per-slab row cap of the weighted cut still applies, so a very
-    concentrated weight distribution is balanced only as far as that cap
-    allows.
+    model. Slabs may contain very different numbers of unique strings: a
+    string with many partners consumes more vector memory than one with few.
+    Capping the string count would force too many pairs onto a dense slab.
+    Each cut chooses the nearer pair-count prefix, with no string-count cap;
+    an indivisible heavily populated string can still limit balance.
+    With verified Cartesian groups, retain the existing cuts unless the new
+    cuts reduce the largest exact tile, including correlations between axes.
 
     Args:
         pair_helpers: Helpers for the basis being partitioned.
@@ -407,16 +410,73 @@ def pair_tile_partition(
         partition is returned instead of guessing.
     """
     row_weights, col_weights = pair_axis_weights(pair_helpers)
-    if row_weights is None or col_weights is None:
-        row_weights = col_weights = None
-    return partition_tiles(
+    partition = partition_tiles(
         int(pair_helpers.m_alpha),
         int(pair_helpers.m_beta),
         int(world_size),
         grid=grid,
-        row_weights=row_weights,
-        col_weights=col_weights,
+        row_weights=row_weights if col_weights is not None else None,
+        col_weights=col_weights if row_weights is not None else None,
     )
+    if row_weights is None or col_weights is None:
+        return partition
+    candidate = TilePartition.from_boundaries(
+        partition.n_rows,
+        partition.n_cols,
+        _pair_axis_boundaries(row_weights, partition.grid.p_alpha),
+        _pair_axis_boundaries(col_weights, partition.grid.p_beta),
+    )
+    if (
+        candidate.grid.alpha_bounds == partition.grid.alpha_bounds
+        and candidate.grid.beta_bounds == partition.grid.beta_bounds
+    ):
+        return partition
+    if pair_helpers.blocks is not None:
+        # Balanced axis totals need not balance a sparse joint pair set.
+        # Only change ownership when the largest exact tile becomes smaller;
+        # count Cartesian intersections without building per-pair labels.
+        groups = pair_helpers.blocks.by_beta
+        if _pair_max_tile_size(groups, candidate) >= _pair_max_tile_size(groups, partition):
+            return partition
+    return candidate
+
+
+def _pair_max_tile_size(groups: SpinGroups, partition: TilePartition) -> int:
+    """Count exact Cartesian intersections using only per-string arrays and grid-sized scratch."""
+    device = groups.group_of_string.device
+    counts = torch.zeros(partition.world_size, dtype=torch.int64, device=device)
+    row_cuts = [start for start, _ in partition.grid.alpha_bounds] + [partition.n_rows]
+    col_cuts = [start for start, _ in partition.grid.beta_bounds] + [partition.n_cols]
+    for group in groups.groups:
+        rows = torch.tensor(row_cuts, dtype=group.alpha_uids.dtype, device=device)
+        cols = torch.tensor(col_cuts, dtype=group.beta_uids.dtype, device=device)
+        row_positions = torch.searchsorted(group.alpha_uids, rows)
+        col_positions = torch.searchsorted(group.beta_uids, cols)
+        row_counts = row_positions[1:] - row_positions[:-1]
+        col_counts = col_positions[1:] - col_positions[:-1]
+        counts.add_((row_counts[:, None] * col_counts[None, :]).reshape(-1))
+    return int(counts.max())
+
+
+def _pair_axis_boundaries(weights: Tensor, parts: int) -> list[int]:
+    """Cut at the nearest pair-count prefix without materializing per-pair labels."""
+    count = weights.numel()
+    if parts == 1:
+        return [0, count]
+    cost = weights.detach().to(device="cpu", dtype=torch.float64)
+    prefix = torch.cat((torch.zeros(1, dtype=torch.float64), cost.cumsum(0)))
+    total = float(prefix[-1])
+    if total == 0:
+        return [part * count // parts for part in range(parts)] + [count]
+    cuts = [0]
+    for part in range(1, parts):
+        target = total * part / parts
+        right = int(torch.searchsorted(prefix, target))
+        left = max(0, right - 1)
+        cut = left if target - float(prefix[left]) <= float(prefix[right]) - target else right
+        cuts.append(cut)
+    cuts.append(count)
+    return cuts
 
 
 @dataclass(frozen=True)

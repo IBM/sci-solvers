@@ -805,6 +805,7 @@ def _needed_stage_plan(
             )
             .detach()
             .cpu()
+            .to(torch.int64)
             for rect in beta_rects[stage]
         ] + [
             _rect_pair_index(
@@ -816,6 +817,7 @@ def _needed_stage_plan(
             )
             .detach()
             .cpu()
+            .to(torch.int64)
             for rect in alpha_rects[stage]
         ]
         needed.append(
@@ -1379,6 +1381,7 @@ class LocalPairTileOperator:
                         )
                         .detach()
                         .cpu()
+                        .to(torch.int64)
                         for rect in self._beta_rects[stage]
                     ]
                     needed = (

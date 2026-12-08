@@ -1259,8 +1259,8 @@ def _pair_ab_swap_permutation(
         # uid order, so the swapped partner is the uid key (β_uid, α_uid)
         # found by one searchsorted over the scalar key α_uid·M_β + β_uid.
         m_b = int(pair_basis.n_unique_betas)
-        uid_a = pair_basis.alpha_uid_of_pair.to(torch.int64).cpu().numpy()
-        uid_b = pair_basis.beta_uid_of_pair.to(torch.int64).cpu().numpy()
+        uid_a = pair_basis.alpha_uid_of_pair.cpu().to(torch.int64).numpy()
+        uid_b = pair_basis.beta_uid_of_pair.cpu().to(torch.int64).numpy()
         key_np = uid_a * m_b + uid_b
         for lo in range(0, n, chunk):
             hi = min(lo + chunk, n)

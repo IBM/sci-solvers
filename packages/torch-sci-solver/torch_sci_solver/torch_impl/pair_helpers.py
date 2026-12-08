@@ -97,7 +97,11 @@ from torch import Tensor
 from torch_sci_solver.torch_impl import pair_blocks
 from torch_sci_solver.torch_impl.determinants import _popcount64
 from torch_sci_solver.torch_impl.pair_blocks import PairBlocks, build_pair_blocks
-from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
+from torch_sci_solver.torch_impl.pairs import (
+    PairBasis,
+    StructuralPairBasis,
+    _pair_keys_from_uids,
+)
 
 # Peak bytes per enumeration chunk. Chunk sizes are derived from this and the
 # per-pair candidate count, so peak memory is flat in basis size.
@@ -484,14 +488,14 @@ def generate_pair_helpers(
     unique_betas = pair_basis.unique_betas.to(device)
     alpha_of_pair = pair_basis.alpha_of_pair.to(device)
     beta_of_pair = pair_basis.beta_of_pair.to(device)
-    alpha_uid = pair_basis.alpha_uid_of_pair.to(device).to(torch.int64)
-    beta_uid = pair_basis.beta_uid_of_pair.to(device).to(torch.int64)
+    alpha_uid = pair_basis.alpha_uid_of_pair.to(device)
+    beta_uid = pair_basis.beta_uid_of_pair.to(device)
     m_beta = int(unique_betas.shape[0])
 
     # pair_keys[k] = α_uid[k] * m_beta + β_uid[k]. Pairs are lex-sorted by
     # (α_uid, β_uid), so this is monotonically non-decreasing and
     # torch.searchsorted lookups are exact.
-    pair_keys = alpha_uid * m_beta + beta_uid
+    pair_keys = _pair_keys_from_uids(alpha_uid, beta_uid, m_beta)
 
     # Partners CSR, moved onto ``device`` for the deduplicated same-spin
     # enumerator. Its spectator uids are pre-offset by
@@ -501,15 +505,15 @@ def generate_pair_helpers(
     # row's block. Both strides are bounded by the unique-string counts, so the
     # product stays far below int64 range (see _stream_same_spin_dedup).
     m_alpha = int(unique_alphas.shape[0])
-    p_a_off = pair_basis.partners_of_alpha_offsets.to(device).to(torch.int64)
-    p_a_idx = pair_basis.partners_of_alpha_pair_idx.to(device).to(torch.int64)
-    p_b_off = pair_basis.partners_of_beta_offsets.to(device).to(torch.int64)
-    p_b_idx = pair_basis.partners_of_beta_pair_idx.to(device).to(torch.int64)
-    p_b_spec = pair_basis.partners_of_beta_alpha_uid.to(device).to(torch.int64)
+    p_a_off = pair_basis.partners_of_alpha_offsets.to(device)
+    p_a_idx = pair_basis.partners_of_alpha_pair_idx.to(device)
+    p_b_off = pair_basis.partners_of_beta_offsets.to(device)
+    p_b_idx = pair_basis.partners_of_beta_pair_idx.to(device)
+    p_b_spec = pair_basis.partners_of_beta_alpha_uid.to(device)
     # Alpha-partner CSR follows the global lex-sorted pair order exactly.
     p_a_key = pair_keys
     if int(p_b_spec.numel()) * 8 >= pair_blocks._CSR_SETUP_MIN_BYTES:
-        p_b_key = torch.empty_like(p_b_spec)
+        p_b_key = torch.empty(p_b_spec.shape, dtype=torch.int64, device=device)
         for start, stop, b_blk in pair_blocks._csr_row_chunks(p_b_off):
             b_blk.mul_(m_alpha)
             torch.add(p_b_spec[start:stop], b_blk, out=p_b_key[start:stop])
@@ -1242,8 +1246,8 @@ def _stream_same_spin_dedup(
                 continue
             e_ok = e[ok]
             out = {
-                "k_bra": partners_pair_idx[bra_at[ok]],
-                "k_ket": partners_pair_idx[found_at[ok]],
+                "k_bra": partners_pair_idx[bra_at[ok]].to(torch.int64),
+                "k_ket": partners_pair_idx[found_at[ok]].to(torch.int64),
                 # ket -> bra labels: the swap of the bra -> ket enumeration.
                 "cr0": 2 * an0[e_ok] + spin_offset,
                 "an0": 2 * cr0[e_ok] + spin_offset,

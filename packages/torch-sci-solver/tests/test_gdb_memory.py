@@ -26,6 +26,8 @@ from test_distributed_solver import _synthetic_h4
 from test_mult_pair_blocks import _complex_integrals, _real_integrals
 from test_pair_blocks import _full_product, _tier_blocks
 from test_pair_setup_memory import _basis as _multilimb_basis
+from test_pair_tiled_postprocess import _check as _check_observables
+from test_pair_tiled_postprocess import _reference as _reference_observables
 from torch_sci_solver import make_torch_sci_solver
 from torch_sci_solver.torch_impl import distributed_davidson as davidson
 from torch_sci_solver.torch_impl import (
@@ -35,6 +37,7 @@ from torch_sci_solver.torch_impl import (
     pair_blocks,
     pair_helpers,
     pair_tiles,
+    pairs,
     qiskit_adapter,
 )
 from torch_sci_solver.torch_impl import distributed_solver as solver
@@ -46,6 +49,245 @@ from torch_sci_solver.torch_impl.mult_pairs import make_diag_terms_pair_torch, m
 from torch_sci_solver.torch_impl.pair_helpers import generate_pair_helpers
 from torch_sci_solver.torch_impl.pair_tiles import PairTileBounds, pair_tile_bounds
 from torch_sci_solver.torch_impl.pairs import PairBasis, pair_basis_from_arrays
+
+# Compact persistent metadata and pair-count ownership
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (10_000_000, torch.int64),
+        (16_777_215, torch.int64),
+        (16_777_216, torch.int32),
+        (2**31 - 1, torch.int32),
+        (2**31, torch.int64),
+    ],
+)
+def test_pair_index_storage_bounds(count: int, expected: torch.dtype) -> None:
+    """Keep small bases unchanged and include the terminal CSR offset in the range guard."""
+    assert pairs._pair_index_dtype(count) == expected
+
+
+def test_compact_uids_keep_large_pair_keys_exact(monkeypatch: pytest.MonkeyPatch) -> None:
+    """UID products above int32 remain exact across bounded key-construction chunks."""
+    monkeypatch.setattr(pairs, "_PAIR_KEY_CHUNK_ELEMENTS", 2)
+    alpha = torch.tensor([0, 50_000, 100_000, 2**31 - 2], dtype=torch.int32)
+    beta = torch.tensor([0, 30_000, 40_000, 2**31 - 2], dtype=torch.int32)
+    expected = alpha.to(torch.int64) * (2**31 - 1) + beta
+    actual = pairs._pair_keys_from_uids(alpha, beta, 2**31 - 1)
+    assert actual.dtype == torch.int64
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("layout", ["tier", "irregular", "multilimb", "collision"])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_compact_pair_tables_preserve_values_and_sharing(
+    monkeypatch: pytest.MonkeyPatch, layout: str, bounded: bool
+) -> None:
+    """Halve index storage without narrowing occupations, keys or streamed table payloads."""
+    reference = _block_index_basis(layout)
+    monkeypatch.setattr(pairs, "_PAIR_INDEX_MIN_BYTES", 0)
+    monkeypatch.setattr(pairs, "_PAIR_KEY_CHUNK_ELEMENTS", 3)
+    if bounded:
+        monkeypatch.setattr(pair_blocks, "_PAIR_SORT_LABEL_BYTES", 0)
+        monkeypatch.setattr(pair_blocks, "_CSR_SETUP_MIN_BYTES", 0)
+        monkeypatch.setattr(pair_blocks, "_CSR_SETUP_CHUNK_ELEMENTS", 3)
+        monkeypatch.setattr(pair_blocks, "_PAIR_INDEX_CHUNK_ELEMENTS", 3)
+    compact = _block_index_basis(layout)
+    for name in (
+        "alpha_uid_of_pair",
+        "beta_uid_of_pair",
+        "partners_of_alpha_offsets",
+        "partners_of_beta_offsets",
+        "partners_of_alpha_pair_idx",
+        "partners_of_beta_pair_idx",
+        "partners_of_alpha_beta_uid",
+        "partners_of_beta_alpha_uid",
+    ):
+        actual, original = getattr(compact, name), getattr(reference, name)
+        assert actual.dtype == torch.int32
+        assert actual.element_size() * 2 == original.element_size()
+        assert torch.equal(actual, original)
+    for name in ("alpha_of_pair", "beta_of_pair", "unique_alphas", "unique_betas"):
+        assert getattr(compact, name).dtype == torch.int64
+        assert torch.equal(getattr(compact, name), getattr(reference, name))
+    assert compact.partners_of_alpha_beta_uid is compact.beta_uid_of_pair
+    norb = 70 if layout == "multilimb" else 6
+    helpers = generate_pair_helpers(compact, norb, block_matvec="on", use_triton=False)
+    original_helpers = generate_pair_helpers(reference, norb, block_matvec="on", use_triton=False)
+    assert helpers.alpha_uid_of_pair is compact.alpha_uid_of_pair
+    assert helpers.partners_a_pair_idx is compact.partners_of_alpha_pair_idx
+    assert helpers.partners_a_spectator_key is helpers.pair_keys
+    assert helpers.pair_keys.dtype == torch.int64
+    assert torch.equal(helpers.pair_keys, original_helpers.pair_keys)
+    assert torch.equal(helpers.partners_b_spectator_key, original_helpers.partners_b_spectator_key)
+    assert helpers.blocks is not None and original_helpers.blocks is not None
+    assert helpers.blocks.stats["block_bytes"] < original_helpers.blocks.stats["block_bytes"]
+    for axis in ("by_alpha", "by_beta"):
+        for actual, original in zip(
+            getattr(helpers.blocks, axis).groups,
+            getattr(original_helpers.blocks, axis).groups,
+            strict=True,
+        ):
+            assert actual.pair_idx.dtype == torch.int32
+            assert torch.equal(actual.pair_idx, original.pair_idx)
+    if layout != "multilimb":
+        for method in ("asingles", "adoubles", "bsingles", "bdoubles", "ab_doubles"):
+            for chunk in getattr(helpers, method)():
+                assert all(value.dtype == torch.int64 for value in chunk.values())
+
+
+def test_pair_count_cuts_ignore_unique_string_cap() -> None:
+    """Two dense strings need different slabs even when most strings have few partners."""
+    weights = torch.tensor([100, 100, 1, 1, 1, 1, 1, 1], dtype=torch.float64)
+    capped = davidson.partition_tiles(8, 1, 2, grid=(2, 1), row_weights=weights)
+    cut = capped.grid.alpha_bounds[0][1]
+    previous_peak = max(float(weights[:cut].sum()), float(weights[cut:].sum()))
+    cuts = pair_tiles._pair_axis_boundaries(weights, 2)
+    current_peak = max(float(weights[a:b].sum()) for a, b in zip(cuts, cuts[1:]))
+    assert cuts == [0, 1, 8]
+    assert current_peak == 106 and previous_peak == 201
+    assert pair_tiles._pair_axis_boundaries(torch.zeros(3), 4) == [0, 0, 1, 2, 3]
+    assert pair_tiles._pair_axis_boundaries(torch.ones(1), 4) == [0, 0, 0, 1, 1]
+
+
+@pytest.mark.parametrize("layout", ["tier", "irregular", "multilimb", "collision"])
+def test_pair_partition_counts_exact_ownership_without_pair_labels(layout: str) -> None:
+    """Cartesian intersection counts match brute ownership and never increase the largest tile."""
+    basis = _block_index_basis(layout)
+    helpers = generate_pair_helpers(basis, 70 if layout == "multilimb" else 6, block_matvec="on")
+    rows, cols = pair_tiles.pair_axis_weights(helpers)
+    legacy = davidson.partition_tiles(
+        helpers.m_alpha, helpers.m_beta, 8, grid=(2, 4), row_weights=rows, col_weights=cols
+    )
+    current = pair_tiles.pair_tile_partition(helpers, 8, grid=(2, 4))
+    for partition in (legacy, current):
+        expected = max(pair_tile_bounds(partition, basis, rank).local_size for rank in range(8))
+        assert pair_tiles._pair_max_tile_size(helpers.blocks.by_beta, partition) == expected
+    assert pair_tiles._pair_max_tile_size(helpers.blocks.by_beta, current) <= (
+        pair_tiles._pair_max_tile_size(helpers.blocks.by_beta, legacy)
+    )
+
+
+def test_pair_partition_rejects_worse_joint_ownership() -> None:
+    """Better axis margins must not enlarge a correlated pair tile from four to five entries."""
+    strings = np.array([3, 5, 9, 6, 10, 12])
+    basis = pair_basis_from_arrays(
+        strings[[0, 0, 0, 0, 1, 2, 2, 2, 3, 3, 3, 4]],
+        strings[[0, 3, 4, 5, 2, 1, 3, 5, 0, 1, 3, 5]],
+    )
+    helpers = generate_pair_helpers(basis, 4, block_matvec="on")
+    rows, cols = pair_tiles.pair_axis_weights(helpers)
+    legacy = davidson.partition_tiles(
+        helpers.m_alpha, helpers.m_beta, 4, grid=(2, 2), row_weights=rows, col_weights=cols
+    )
+    candidate = davidson.TilePartition.from_boundaries(
+        helpers.m_alpha,
+        helpers.m_beta,
+        pair_tiles._pair_axis_boundaries(rows, 2),
+        pair_tiles._pair_axis_boundaries(cols, 2),
+    )
+    assert pair_tiles._pair_max_tile_size(helpers.blocks.by_beta, legacy) == 4
+    assert pair_tiles._pair_max_tile_size(helpers.blocks.by_beta, candidate) == 5
+    chosen = pair_tiles.pair_tile_partition(helpers, 4, grid=(2, 2))
+    assert chosen.grid == legacy.grid
+
+
+def _compact_tile_worker(
+    rank: int, world_size: int, complex_values: bool, init_file: str, out_file: str
+) -> None:
+    """Exercise compact metadata and uncapped ownership with real staged collectives."""
+    pairs._PAIR_INDEX_MIN_BYTES = 0
+    pair_blocks._PAIR_SORT_LABEL_BYTES = 0
+    _init_gloo(rank, world_size, init_file)
+    try:
+        basis = _block_index_basis("tier")
+        helpers = generate_pair_helpers(basis, 6, block_matvec="on", use_triton=False)
+        integrals = _complex_integrals(6) if complex_values else _real_integrals(6)
+        dtype = torch.complex128 if complex_values else torch.float64
+        vector = torch.randn(
+            basis.n_pairs, dtype=dtype, generator=torch.Generator().manual_seed(97)
+        )
+        diagonal = make_diag_terms_pair_torch(basis, 6, integrals)
+        expected = mult_pair_torch(diagonal, vector, basis, helpers, 6, integrals)
+        partition = pair_tiles.pair_tile_partition(helpers, world_size, grid=(2, 2))
+        bounds = pair_tile_bounds(partition, basis, rank)
+        operator = dpt.LocalPairTileOperator(
+            diagonal[bounds.pair_index],
+            basis,
+            helpers,
+            6,
+            integrals,
+            bounds,
+            partition,
+            rank=rank,
+            world_size=world_size,
+        )
+        torch.testing.assert_close(
+            operator(vector[bounds.pair_index]), expected[bounds.pair_index], rtol=1e-12, atol=1e-11
+        )
+        assert all(stage.dtype == torch.int64 for stage in operator._needed_stages)
+        assert all(
+            a.data_ptr() == b.data_ptr()
+            for a, b in zip(operator._needed_stages, operator._exchange.needed, strict=True)
+        )
+        reference = _reference_observables(basis, helpers, 6, vector)
+        _check_observables(operator, bounds, vector, reference, helpers, f"compact rank={rank}")
+        if rank == 0:
+            Path(out_file).write_text("ok")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_compact_tiled_matvec_and_observables_gloo(tmp_path: Path, complex_values: bool) -> None:
+    """Four-rank real and complex Hamiltonians preserve matvecs, RDMs and spin diagnostics."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("Gloo is unavailable")
+    _run_spawned(_compact_tile_worker, 4, (complex_values,), tmp_path, "compact_tile")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_compact_cuda_matvec_and_connectivity(
+    monkeypatch: pytest.MonkeyPatch, complex_values: bool
+) -> None:
+    """Native move discovery and exact pair connectivity accept compact UID and CSR tables."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    pytest.importorskip("triton")
+    from test_connectivity_triton import _oracle
+    from torch_sci_solver.torch_impl import connectivity_triton
+
+    reference = _block_index_basis("tier")
+    cpu_integrals = _complex_integrals(6) if complex_values else _real_integrals(6)
+    cpu_helpers = generate_pair_helpers(reference, 6, block_matvec="off", use_triton=False)
+    dtype = torch.complex128 if complex_values else torch.float64
+    vector = torch.randn(
+        reference.n_pairs, dtype=dtype, generator=torch.Generator().manual_seed(37)
+    )
+    diagonal = make_diag_terms_pair_torch(reference, 6, cpu_integrals)
+    expected = mult_pair_torch(diagonal, vector, reference, cpu_helpers, 6, cpu_integrals)
+    monkeypatch.setattr(pairs, "_PAIR_INDEX_MIN_BYTES", 0)
+    monkeypatch.setattr(pair_blocks, "_PAIR_SORT_LABEL_BYTES", 0)
+    basis = pair_basis_from_arrays(
+        reference.alpha_of_pair.numpy(), reference.beta_of_pair.numpy(), n_orb=6, device="cuda"
+    )
+    helpers = generate_pair_helpers(basis, 6, block_matvec="on", budget_bytes=1 << 20)
+    integrals = (
+        _complex_integrals(6, device="cuda")
+        if complex_values
+        else _real_integrals(6, device="cuda")
+    )
+    actual = mult_pair_torch(
+        diagonal.cuda(), vector.cuda(), basis, helpers, 6, integrals, triton_matvec=True
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-11, atol=1e-10)
+    parent = connectivity_triton.pair_components(helpers)
+    assert parent is not None
+    expected_forest = _oracle((reference.alpha_of_pair.tolist(), reference.beta_of_pair.tolist()))
+    assert parent.cpu().tolist() == expected_forest
+
 
 # Davidson workspaces
 

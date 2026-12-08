@@ -280,7 +280,7 @@ if _HAVE_TRITON:
         tile = FIRST + tl.program_id(0).to(tl.int64)
         row = tile // TILES
         candidate = tile % TILES * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-        uid = tl.load(Sources + row)
+        uid = tl.load(Sources + row).to(tl.int64)
         active = candidate < WORK
         if PAIRWISE:
             active &= candidate > uid
@@ -349,8 +349,8 @@ if _HAVE_TRITON:
         move = _upper_bound(Prefix, flat, MOVES)
         u = tl.load(U + move, active, other=0)
         v = tl.load(V + move, active, other=0)
-        u0 = tl.load(Offsets + u, active, other=0)
-        v0 = tl.load(Offsets + v, active, other=0)
+        u0 = tl.load(Offsets + u, active, other=0).to(tl.int64)
+        v0 = tl.load(Offsets + v, active, other=0).to(tl.int64)
         nu = tl.load(Offsets + u + 1, active, other=0) - u0
         nv = tl.load(Offsets + v + 1, active, other=0) - v0
         smaller = nu <= nv
@@ -395,7 +395,7 @@ if _HAVE_TRITON:
         tile = tl.program_id(0).to(tl.int64)
         row = tile // TILES
         candidate = tile % TILES * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-        uid = tl.load(Sources + row)
+        uid = tl.load(Sources + row).to(tl.int64)
         target, found = _lookup_move(
             U, Positions, row, uid, candidate, candidate < WORK, N, NP, NORB, LIMBS, 1, PAIRWISE
         )

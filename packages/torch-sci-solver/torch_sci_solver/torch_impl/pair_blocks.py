@@ -340,10 +340,12 @@ def build_pair_blocks(
                 return None
 
     n = int(pair_basis.n_pairs)
-    est_bytes = 2 * n * 8  # the two pair_idx maps, int64
+    est_bytes = 0
     for groups in (by_beta, by_alpha):
         for g in groups.groups:
-            est_bytes += (int(g.alpha_uids.numel()) + int(g.beta_uids.numel())) * 8
+            est_bytes += int(g.pair_idx.numel()) * g.pair_idx.element_size()
+            est_bytes += int(g.alpha_uids.numel()) * g.alpha_uids.element_size()
+            est_bytes += int(g.beta_uids.numel()) * g.beta_uids.element_size()
     if byte_cap is not None and est_bytes > int(byte_cap):
         return None
 
@@ -564,11 +566,13 @@ def _spin_groups(
         # Equal partner sets have equal row lengths. Count pairs over strings,
         # rather than materialising one bucket label per pair.
         pair_counts = torch.zeros(n_groups, dtype=torch.int64, device=device)
-        pair_counts.scatter_add_(0, inverse, offsets[1:] - offsets[:-1])
+        pair_counts.scatter_add_(0, inverse, (offsets[1:] - offsets[:-1]).to(torch.int64))
         if int(pair_counts.sum()) != int(pair_basis.n_pairs):
             return None
         pair_off = torch.cumsum(pair_counts, 0) - pair_counts
-        pair_order = torch.empty(int(pair_basis.n_pairs), dtype=torch.int64, device=device)
+        pair_order = torch.empty(
+            int(pair_basis.n_pairs), dtype=axis_uid_of_pair.dtype, device=device
+        )
         csr_pair_idx = (
             pair_basis.partners_of_beta_pair_idx
             if axis == "beta"
@@ -576,7 +580,7 @@ def _spin_groups(
         )
     else:
         group_of_pair = inverse[axis_uid_of_pair]
-        pair_order = torch.argsort(group_of_pair, stable=True)
+        pair_order = torch.argsort(group_of_pair, stable=True).to(axis_uid_of_pair.dtype)
         pair_counts = torch.bincount(group_of_pair, minlength=n_groups)
         pair_off = torch.cumsum(pair_counts, 0) - pair_counts
         del group_of_pair
