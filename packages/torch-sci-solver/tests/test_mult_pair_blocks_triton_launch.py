@@ -212,3 +212,30 @@ def test_move_element_factor_keeps_complex_in_batched_order(dtype: torch.dtype) 
     assert not torch.allclose(got, want.conj(), atol=1e-8, rtol=0.0), (
         "the swapped creation/annihilation order would conjugate a complex element"
     )
+
+
+def test_narrowed_davidson_dtype_is_promotable() -> None:
+    """``davidson_dtype`` narrows the input; it is promoted, never rejected."""
+    assert mpt._promotes_to(torch.float32, torch.float64)
+    assert mpt._promotes_to(torch.complex64, torch.complex128)
+    assert mpt._promotes_to(torch.float64, torch.float64)
+    # A wider input would change the output dtype, and a real/complex mix
+    # cannot share the kernel's single arithmetic flag.
+    assert not mpt._promotes_to(torch.float64, torch.float32)
+    assert not mpt._promotes_to(torch.complex128, torch.complex64)
+    assert not mpt._promotes_to(torch.float64, torch.complex128)
+    assert not mpt._promotes_to(torch.int64, torch.float64)
+
+
+def test_promote_davidson_input_casts_only_narrow_same_kind_inputs() -> None:
+    """The pass-entry promotion upcasts a narrowed input and keeps values."""
+    x = _complex(6, torch.complex64)
+    wide = mpt.promote_davidson_input(x, torch.complex128)
+    assert wide.dtype == torch.complex128
+    torch.testing.assert_close(wide, x.to(torch.complex128), atol=0.0, rtol=0.0)
+    assert mpt.promote_davidson_input(x, torch.complex64) is x
+    # A wider or real/complex-mismatched input is left for the launcher to
+    # reject with the original dtypes.
+    assert mpt.promote_davidson_input(wide, torch.complex64) is wide
+    real = torch.zeros(6, dtype=torch.float64)
+    assert mpt.promote_davidson_input(real, torch.complex128) is real

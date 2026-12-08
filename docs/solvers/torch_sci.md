@@ -96,7 +96,9 @@ checkpointing, memory budgets and measured capacity.
 Set `dtype=torch.float32` and `davidson_dtype=torch.float32` for full FP32.
 Set `dtype=torch.float64` and `davidson_dtype=torch.float32` to retain FP64
 Hamiltonian arithmetic with smaller Davidson storage. Complex Hermitian integrals
-require `complex128` or `complex64`; non-Hermitian inputs are rejected.
+require `complex128` or `complex64`; non-Hermitian inputs are rejected. A narrowed
+Davidson dtype is promoted to the Hamiltonian dtype at the Triton block-kernel
+boundary, so mixed-precision solves keep those kernels.
 
 `davidson_fp32_shift="hf"` shifts the operator to reduce FP32 cancellation.
 `davidson_fp32_energy="ritz"` reports the shifted Ritz value; `"rq64"` evaluates an
