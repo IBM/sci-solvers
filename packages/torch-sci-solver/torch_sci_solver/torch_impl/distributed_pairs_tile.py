@@ -115,11 +115,12 @@ from torch import Tensor
 
 from torch_sci_solver.torch_impl.davidson import SEED_NOISE_SCALE
 from torch_sci_solver.torch_impl.distributed_davidson import (
+    _SEED_CHUNK_MIN_BYTES,
     GlobalSum,
     TilePartition,
     _check_local_block,
     _dist,
-    hash_uniform,
+    _local_seed_noise,
 )
 from torch_sci_solver.torch_impl.integrals import TorchIntegrals
 from torch_sci_solver.torch_impl.mult_pair_blocks import (
@@ -1128,6 +1129,10 @@ class StagedPairExchange:
                 requests, _sends, recv = pending.pop(stage)
                 for request in requests:
                     request.wait()
+                    del request
+                # Completed sends need not overlap the next stage's payload;
+                # drop the work handles too, since they may retain its storage.
+                del requests, _sends
                 # Post the next stage before yielding this one so it overlaps
                 # the caller's kernels; its parity differs from this stage's.
                 if stage + 1 < self.world_size:
@@ -1482,6 +1487,9 @@ class LocalPairTileOperator:
                     memo=self._ab_move_cache,
                     memo_key=("ab", dest, beta_rect.group),
                 )
+            # The view also owns the rectangle; release both before gathering
+            # the next rectangle's amplitudes and lookup workspace.
+            del values_2d, values
 
         for alpha_rect in self._alpha_rects[stage]:
             if not alpha_rect.beta_dests:
@@ -1511,6 +1519,7 @@ class LocalPairTileOperator:
                     memo_key=("ss", dest, alpha_rect.group),
                     triton_matvec=self._triton_matvec,
                 )
+            del values_2d, values
 
     def __call__(self, x_local: Tensor) -> Tensor:
         """Return this rank's owned output block ``H @ x``.
@@ -1524,11 +1533,10 @@ class LocalPairTileOperator:
         _check_local_block(x_local, self.N_local, "x_local")
         if profile_enabled():
             reset_block_profile()
-        y = self._hii_local * x_local
         # The slab kernels accumulate in the operator's precision (the diagonal
         # and integral dtype), so a narrow (fp32/complex64) subspace input must
         # not force these buffers down to its own dtype.
-        out_dtype = y.dtype
+        out_dtype = torch.result_type(self._hii_local, x_local)
         y_alpha = [
             torch.zeros(frag.n_rows * frag.n_cols, dtype=out_dtype, device=x_local.device)
             for frag in self._alpha_frags
@@ -1539,6 +1547,9 @@ class LocalPairTileOperator:
         ]
         for stage, buffer in self._exchange.stages(x_local):
             self._apply_stage(stage, buffer, x_local, y_alpha, y_beta)
+        # Keep the diagonal output out of the staged gather/kernel peak while
+        # preserving diagonal-first accumulation into the final result.
+        y = self._hii_local * x_local
         for frag, out in zip(self._alpha_frags, y_alpha):
             y.index_add_(0, self.bounds.local_of_global(frag.pair_index), out)
         for frag, out in zip(self._beta_frags, y_beta):
@@ -1775,12 +1786,16 @@ def pair_tile_init_vector_local(
 
     if isinstance(device, str):
         device = torch.device(device)
-    global_index = bounds.pair_index.detach().to(device=device, dtype=torch.int64).reshape(-1)
-    local = SEED_NOISE_SCALE * hash_uniform(global_index, salt=0).to(dtype)
+    bounded = bounds.local_size * 8 > _SEED_CHUNK_MIN_BYTES
+    global_index = bounds.pair_index.detach().reshape(-1)
+    if not bounded:
+        global_index = global_index.to(device=device, dtype=torch.int64)
+    local = _local_seed_noise(global_index, device=device, dtype=dtype, scale=SEED_NOISE_SCALE)
     probe = torch.tensor([int(seed_index)], dtype=torch.int64, device=global_index.device)
     position = int(torch.searchsorted(global_index, probe).item())
     if position < bounds.local_size and int(global_index[position]) == int(seed_index):
         local[int(bounds.local_of_global(probe.to(bounds.pair_index.device)).item())] += 1.0
 
     norm_sq = GlobalSum(group).all_reduce(torch.vdot(local, local).real)
-    return local / torch.sqrt(norm_sq.clamp_min(0.0))
+    norm = torch.sqrt(norm_sq.clamp_min(0.0))
+    return local.div_(norm) if bounded else local / norm

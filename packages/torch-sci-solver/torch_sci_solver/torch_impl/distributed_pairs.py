@@ -76,12 +76,13 @@ from torch import Tensor
 
 from torch_sci_solver.torch_impl.davidson import SEED_NOISE_SCALE
 from torch_sci_solver.torch_impl.distributed_davidson import (
+    _SEED_CHUNK_MIN_BYTES,
     FlatGather,
     GlobalSum,
     RankBounds,
     _check_local_block,
     _dist,
-    hash_uniform,
+    _local_seed_noise,
 )
 from torch_sci_solver.torch_impl.integrals import TorchIntegrals
 from torch_sci_solver.torch_impl.mult_pair_blocks import (
@@ -447,10 +448,12 @@ def pair_basis_init_vector_local(
 
     if isinstance(device, str):
         device = torch.device(device)
-    index = torch.arange(bounds.start, bounds.stop, dtype=torch.int64, device=device)
-    local = SEED_NOISE_SCALE * hash_uniform(index, salt=0).to(dtype)
+    local = _local_seed_noise(
+        range(bounds.start, bounds.stop), device=device, dtype=dtype, scale=SEED_NOISE_SCALE
+    )
     if bounds.owns(int(seed_index)):
         local[int(seed_index) - bounds.start] += 1.0
 
     norm_sq = GlobalSum(group).all_reduce(torch.vdot(local, local).real)
-    return local / torch.sqrt(norm_sq.clamp_min(0.0))
+    norm = torch.sqrt(norm_sq.clamp_min(0.0))
+    return local.div_(norm) if bounds.local_size * 8 > _SEED_CHUNK_MIN_BYTES else local / norm

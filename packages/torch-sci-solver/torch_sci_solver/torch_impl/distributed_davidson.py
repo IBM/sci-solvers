@@ -3279,6 +3279,53 @@ def hash_uniform(indices: Tensor, *, salt: int = 0) -> Tensor:
     return bits * (2.0**-52) - 1.0
 
 
+# One int64 index per local determinant: keep the original path through 128 MiB
+# (16,777,216 entries). Larger seeds use 8 MiB index chunks, so the hash's several
+# integer/float64 temporaries do not grow with the determinant count.
+_SEED_CHUNK_MIN_BYTES = 128 << 20
+_SEED_CHUNK_ENTRIES = 1 << 20
+
+
+def _local_seed_noise(
+    indices: Tensor | range,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    salt: int = 0,
+    scale: float = 1.0,
+) -> Tensor:
+    """Hash local global indices into the final dtype with bounded large-seed scratch.
+
+    Tensor indices stay on their caller's device until each chunk is needed;
+    contiguous partitions supply a range so no full int64 index vector is built.
+    Hashing, casting and scaling retain the original elementwise arithmetic.
+    """
+    count = indices.numel() if isinstance(indices, Tensor) else len(indices)
+
+    def index_chunk(start: int, stop: int) -> Tensor:
+        if isinstance(indices, Tensor):
+            return indices[start:stop].to(device=device, dtype=torch.int64)
+        return torch.arange(
+            indices.start + start * indices.step,
+            indices.start + stop * indices.step,
+            indices.step,
+            dtype=torch.int64,
+            device=device,
+        )
+
+    def noise(start: int, stop: int) -> Tensor:
+        values = hash_uniform(index_chunk(start, stop), salt=salt).to(dtype)
+        return scale * values if scale != 1.0 else values
+
+    if count * 8 <= _SEED_CHUNK_MIN_BYTES:
+        return noise(0, count)
+    result = torch.empty(count, dtype=dtype, device=device)
+    for start in range(0, count, _SEED_CHUNK_ENTRIES):
+        stop = min(start + _SEED_CHUNK_ENTRIES, count)
+        result[start:stop].copy_(noise(start, stop))
+    return result
+
+
 @dataclass(frozen=True)
 class _RowIndexLayout:
     """Flat contiguous-block layout: wraps a one-column :class:`RowPartition`.
@@ -3681,8 +3728,8 @@ def _make_local_seed_block(
             )
             if position < local_size and int(global_index_of_local[position]) == global_index:
                 candidate[position] = 1.0
-            noise = hash_uniform(global_index_of_local, salt=seed_salt).to(
-                device=device, dtype=dtype
+            noise = _local_seed_noise(
+                global_index_of_local, salt=seed_salt, device=device, dtype=dtype
             )
             noise_norm = _reduced_norm(noise, reduce)
             if float(noise_norm) > 0:
@@ -4301,8 +4348,8 @@ def _missed_root_local(
         return vector - Q.T @ coefficients
 
     global_index_of_local = layout.global_indices(context.rank).to(device=device)
-    noise = hash_uniform(global_index_of_local, salt=seed_salt + 1 + attempt).to(
-        device=device, dtype=dtype
+    noise = _local_seed_noise(
+        global_index_of_local, salt=seed_salt + 1 + attempt, device=device, dtype=dtype
     )
     noise = deflate(noise)
     noise = noise / _reduced_norm(noise, reduce).clamp_min(tiny)

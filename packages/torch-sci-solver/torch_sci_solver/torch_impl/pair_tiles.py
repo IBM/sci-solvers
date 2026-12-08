@@ -51,6 +51,34 @@ from torch_sci_solver.torch_impl.pair_blocks import SpinGroups, group_rect_indic
 from torch_sci_solver.torch_impl.pair_helpers import PairHelpers
 from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
 
+# Each lookup position is int64: keep the existing check through 128 MiB
+# (16,777,216 lookups). Larger checks gather at most 8 MiB of pair IDs at once.
+_PAIR_LOOKUP_MIN_BYTES = 128 << 20
+_PAIR_LOOKUP_CHUNK_ELEMENTS = 1 << 20
+
+
+def _bounded_pair_membership(pair_index: Tensor, index: Tensor, local: Tensor) -> bool:
+    """Validate existing search positions with bounded gathers and one scalar check."""
+    if not local.numel():
+        return True
+    if not pair_index.numel():
+        return False
+    positions = local.reshape(-1)
+    flat_index = index.reshape(-1) if index.ndim <= 1 or index.is_contiguous() else None
+    invalid = torch.zeros((), dtype=torch.bool, device=local.device)
+    for start in range(0, positions.numel(), _PAIR_LOOKUP_CHUNK_ELEMENTS):
+        stop = min(start + _PAIR_LOOKUP_CHUNK_ELEMENTS, positions.numel())
+        part = positions[start:stop]
+        if flat_index is not None:
+            expected = flat_index[start:stop]
+        else:
+            # Read a noncontiguous query by flat indices without copying the whole tensor.
+            expected = torch.take(index, torch.arange(start, stop, device=index.device))
+        found = pair_index[part.clamp_max(pair_index.numel() - 1)]
+        invalid.logical_or_(((part >= pair_index.numel()) | (found != expected)).any())
+        del part, expected, found
+    return not bool(invalid)
+
 
 @dataclass(frozen=True)
 class PairTileBounds:
@@ -114,6 +142,10 @@ class PairTileBounds:
         """
         index = torch.as_tensor(global_idx, dtype=torch.int64)
         local = torch.searchsorted(self.pair_index, index)
+        if local.numel() * local.element_size() > _PAIR_LOOKUP_MIN_BYTES:
+            if not _bounded_pair_membership(self.pair_index, index, local):
+                raise ValueError("global pair index outside this tile")
+            return local
         if bool((local >= self.local_size).any()):
             raise ValueError("global pair index outside this tile")
         found = self.pair_index[local]
