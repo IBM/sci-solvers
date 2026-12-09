@@ -39,6 +39,7 @@ import torch
 pytest.importorskip("triton")
 
 import torch_sci_solver.torch_impl.distributed_pairs_tile as dpt  # noqa: E402
+import torch_sci_solver.torch_impl.mult_pair_blocks_triton as mpt  # noqa: E402
 from test_pair_blocks import _full_product, _strings, _tier_blocks  # noqa: E402
 from torch_sci_solver.sbd_ref.integrals import setup_integrals_from_pyscf_h1_eri  # noqa: E402
 from torch_sci_solver.torch_impl.distributed_davidson import partition_tiles  # noqa: E402
@@ -260,6 +261,46 @@ def test_same_spin_blocks_triton_matches_batched(basis_name, dtype) -> None:
     _assert_parity(got, expected, dtype, f"1-D {basis_name}")
 
 
+@pytest.mark.parametrize(
+    ("ham_dtype", "vec_dtype"),
+    [(torch.float64, torch.float32), (torch.complex128, torch.complex64)],
+    ids=["f64v32", "c128v64"],
+)
+def test_same_spin_blocks_promotes_a_narrow_davidson_vector(
+    ham_dtype, vec_dtype, monkeypatch
+) -> None:
+    """A ``davidson_dtype``-narrowed input matches the batched kernels.
+
+    The Hamiltonian (output and ERI) stays in the arithmetic dtype while only
+    the Davidson vector is narrowed. The batched kernels promote implicitly;
+    the Triton kernel must promote the input at the boundary instead of
+    rejecting the call. The pass promotes once, so every slice launch sees the
+    output dtype.
+    """
+    device = _cuda()
+    basis, norb = _basis("full_product", device)
+    integrals = _integrals_for(norb, device, ham_dtype)
+    helpers = _helpers(basis, norb, device)
+    x = _rand_vector(basis.n_pairs, vec_dtype, device)
+
+    seen: list[torch.dtype] = []
+    original = mpt.apply_same_spin_doubles
+
+    def _record_dtype(out, T, *args, **kwargs):
+        seen.append(T.dtype)
+        return original(out, T, *args, **kwargs)
+
+    monkeypatch.setattr(mpt, "apply_same_spin_doubles", _record_dtype)
+
+    expected = torch.zeros(basis.n_pairs, dtype=ham_dtype, device=device)
+    got = torch.zeros_like(expected)
+    assert same_spin_doubles_available(got, x, integrals)
+    add_same_spin_blocks(expected, x, helpers, integrals)
+    add_same_spin_blocks(got, x, helpers, integrals, triton_matvec=True)
+    _assert_parity(got, expected, ham_dtype, f"narrow {vec_dtype} -> {ham_dtype}")
+    assert seen and set(seen) == {ham_dtype}, seen
+
+
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_IDS)
 @pytest.mark.parametrize("basis_name", ["full_product", "tier", "structural"])
 def test_same_spin_blocks_local_triton_matches_batched(basis_name, dtype) -> None:
@@ -418,6 +459,10 @@ def test_complex_request_is_available(dtype) -> None:
     integrals = _complex_integrals(4, device, dtype)
     x = _randc(16, dtype, device)
     assert same_spin_doubles_available(torch.zeros_like(x), x, integrals)
+    if dtype == torch.complex128:
+        # davidson_dtype=float32 stores the vector as complex64 while the
+        # Hamiltonian stays complex128; the input is promoted at launch.
+        assert same_spin_doubles_available(torch.zeros_like(x), x.to(torch.complex64), integrals)
     # A real operand in the triple cannot share the kernel's single flag.
     real_out = torch.zeros(16, dtype=torch.float64, device=device)
     assert not same_spin_doubles_available(real_out, x, integrals)
