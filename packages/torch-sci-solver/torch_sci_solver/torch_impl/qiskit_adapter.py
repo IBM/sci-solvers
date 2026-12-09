@@ -61,6 +61,7 @@ import multiprocessing
 import os
 import pathlib
 import queue
+import re
 import threading
 import time as _time
 import warnings
@@ -99,6 +100,12 @@ from torch_sci_solver.torch_impl.rdm import (
     make_two_rdm_torch,
 )
 from torch_sci_solver.torch_impl.sbdiag import _to_int64_python
+
+# For large workloads, we alter the Tensor allocation policy.
+# Thresholds given per determinant volume per GPU rank (500M / 2B on 8x NVIDIA A100).
+_EXPANDABLE_SEGMENTS_THRESHOLDS = {"gdb": 62_500_000, "tpb": 250_000_000}
+_CUDA_ALLOCATOR_SETTINGS_LOCK = threading.Lock()
+_CUDA_ALLOCATOR_LOGGED = False
 
 if TYPE_CHECKING:
     from torch_sci_solver.torch_impl.hamiltonian_blocks import DiagonalBlocks
@@ -831,10 +838,7 @@ def _pair_key_tensor(alpha: Any, beta: Any, *, width: int, device: torch.device)
     Returns:
         ``(N, 2 * width)`` int64 key rows on ``device``.
     """
-    from torch_sci_solver.torch_impl.probe_pairs import (
-        _pair_string_rows,
-        _pair_string_width,
-    )
+    from torch_sci_solver.torch_impl.probe_pairs import _pair_string_rows, _pair_string_width
 
     resolved = max(int(width), _pair_string_width(alpha), _pair_string_width(beta))
     if resolved != int(width):
@@ -1815,6 +1819,15 @@ def _run_task_in_worker(
     shipped CPU bundle, resets the stand-in's stats so the delta is clean, runs
     the unchanged ``_solve_one_subspace``, and captures the stats it accumulated.
     """
+    # Fresh stats must precede the allocator hook so its resolved configuration
+    # reaches the parent along with this independent GPU worker's result.
+    solver.stats = {k: 0.0 for k in _ACCUM_STATS_KEYS}
+    solver.stats["n_subspaces"] = 0
+    solver.stats["spin_squared"] = []
+    solver.stats["spin_sq_final"] = None
+    solver.stats["n_calls"] = task.call_idx  # for TORCH_SCI_DUMP_DIR filenames
+    solver._configure_cuda_allocator_for_call([(task.strings_a, task.strings_b)])
+
     # --- device integrals, cached per fingerprint (LRU-1, mirrors the parent) ---
     integ = integ_cache.get(task.fp) if task.fp is not None else None
     t_integ = 0.0
@@ -1850,13 +1863,6 @@ def _run_task_in_worker(
             integ_cache.clear()  # LRU-1
             integ_cache[task.fp] = integ
 
-    # --- fresh stats so we can diff exactly this subspace's contribution ---
-    solver.stats = {k: 0.0 for k in _ACCUM_STATS_KEYS}
-    solver.stats["n_subspaces"] = 0
-    solver.stats["spin_squared"] = []
-    solver.stats["spin_sq_final"] = None
-    solver.stats["n_calls"] = task.call_idx  # for TORCH_SCI_DUMP_DIR filenames
-
     with _deterministic_algorithms(bool(getattr(solver, "deterministic", False))):
         sci_result, output_state, perf = solver._solve_one_subspace(
             sub_idx=task.sub_idx,
@@ -1891,6 +1897,8 @@ def _run_task_in_worker(
     delta["n_subspaces"] = 1
     delta["spin_squared"] = list(solver.stats.get("spin_squared", []))
     delta["spin_sq_final"] = solver.stats.get("spin_sq_final")
+    if "cuda_allocator_config" in solver.stats:
+        delta["cuda_allocator_config"] = solver.stats["cuda_allocator_config"]
     return _Result(
         sub_idx=task.sub_idx,
         ok=True,
@@ -2180,9 +2188,7 @@ def _use_memmap_hand_back(n_bytes: int, mode: "Optional[str]", threshold: "Optio
     if mode == "memmap":
         return True
     if threshold is None:
-        from torch_sci_solver.torch_impl.distributed_solver import (
-            DISTRIBUTED_HAND_BACK_SMALL_BYTES,
-        )
+        from torch_sci_solver.torch_impl.distributed_solver import DISTRIBUTED_HAND_BACK_SMALL_BYTES
 
         threshold = DISTRIBUTED_HAND_BACK_SMALL_BYTES
     return int(n_bytes) > int(threshold)
@@ -2432,9 +2438,7 @@ class _PairTiledPenalizedOperator:
     """
 
     def __init__(self, operator: Any, lam: float, target: float) -> None:
-        from torch_sci_solver.torch_impl.pair_tiled_postprocess import (
-            pair_tiled_s2_apply,
-        )
+        from torch_sci_solver.torch_impl.pair_tiled_postprocess import pair_tiled_s2_apply
 
         self._operator = operator
         self._apply_s2 = pair_tiled_s2_apply
@@ -3369,9 +3373,7 @@ class TorchSCISolver:
         # Opt-in distributed solve. Parse/validate here so a bad config fails at
         # construction, not on the first call. ``_distributed_config is None``
         # (disabled, or world_size <= 1) keeps every existing path untouched.
-        from torch_sci_solver.torch_impl.distributed_solver import (
-            parse_distributed_config,
-        )
+        from torch_sci_solver.torch_impl.distributed_solver import parse_distributed_config
 
         cuda_device_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
         self.distributed = distributed
@@ -3576,9 +3578,13 @@ class TorchSCISolver:
         Returns:
             ``{"requested": {...}, "resolved": {...}}``.
         """
+        resolved = _jsonable(self._resolved_config)
+        # Spawned ranks report runtime allocator settings through their stats.
+        if "cuda_allocator_config" in self.stats:
+            resolved["cuda_allocator_config"] = self.stats["cuda_allocator_config"]
         return {
             "requested": _jsonable(self._requested_config),
-            "resolved": _jsonable(self._resolved_config),
+            "resolved": resolved,
         }
 
     def _effective_budget_cap(self, runtime_cap: "Optional[int]" = None) -> "Optional[int]":
@@ -3635,9 +3641,7 @@ class TorchSCISolver:
         Returns:
             The byte bound passed to the RDM builders' ``should_replicate``.
         """
-        from torch_sci_solver.torch_impl.distributed_rdm import (
-            DEFAULT_MAX_REPLICATED_BYTES,
-        )
+        from torch_sci_solver.torch_impl.distributed_rdm import DEFAULT_MAX_REPLICATED_BYTES
 
         explicit = self._effective_budget_cap(runtime_budget)
         if explicit is None:
@@ -3927,9 +3931,7 @@ class TorchSCISolver:
             ``nelec``, not a ``mode=`` value), ``"accepted_call_kwargs"`` and
             the configured ``"unknown_call_kwargs"`` policy.
         """
-        from torch_sci_solver.torch_impl.mult_entries_triton import (
-            TRITON_ENTRY_PASS_BACKENDS,
-        )
+        from torch_sci_solver.torch_impl.mult_entries_triton import TRITON_ENTRY_PASS_BACKENDS
         from torch_sci_solver.torch_impl.mult_triton import TRITON_PASS_BACKENDS
         from torch_sci_solver.torch_impl.probe_spinless import (
             SPINLESS_COMPUTE_SPIN_SQUARED_LIMITATION,
@@ -4109,10 +4111,7 @@ class TorchSCISolver:
         cfg = self._distributed_config
         if cfg is None:
             return None, self.matvec_impl
-        from torch_sci_solver.torch_impl.distributed_solver import (
-            _rank_device,
-            _worker_matvec_impl,
-        )
+        from torch_sci_solver.torch_impl.distributed_solver import _rank_device, _worker_matvec_impl
 
         dev = _rank_device(cfg, 0)
         matvec = _worker_matvec_impl(
@@ -4601,9 +4600,7 @@ class TorchSCISolver:
         postprocess = spin_sq is not None or self.compute_full_rdm or self.compute_spin_squared
         budget = self._effective_budget_cap(None if cfg is None else cfg.get("budget_bytes"))
         if budget is None:
-            from torch_sci_solver.torch_impl.distributed_davidson import (
-                _device_memory_budget,
-            )
+            from torch_sci_solver.torch_impl.distributed_davidson import _device_memory_budget
             from torch_sci_solver.torch_impl.distributed_solver import _rank_device
 
             budget = _device_memory_budget(_rank_device(cfg, 0))
@@ -6628,9 +6625,7 @@ class TorchSCISolver:
         """
         import torch.distributed as dist
 
-        from torch_sci_solver.torch_impl.distributed_davidson import (
-            davidson_distributed_local,
-        )
+        from torch_sci_solver.torch_impl.distributed_davidson import davidson_distributed_local
 
         check = self._missed_root_check(warm)
         dav_dtype = self.davidson_dtype or self.dtype
@@ -6921,10 +6916,7 @@ class TorchSCISolver:
             total_hand_back_bytes,
             write_row_memmaps,
         )
-        from torch_sci_solver.torch_impl.rdm import (
-            _inter_to_block_signs,
-            make_one_rdm_diag_torch,
-        )
+        from torch_sci_solver.torch_impl.rdm import _inter_to_block_signs, make_one_rdm_diag_torch
 
         M_a = len(adets)
         M_b = len(bdets)
@@ -6980,9 +6972,7 @@ class TorchSCISolver:
             # The owner-computes path never holds the full vector; the tiled
             # diagnostic reuses the operator's staged exchanges and reduces
             # the partial cross term with one all-reduce.
-            from torch_sci_solver.torch_impl.tiled_postprocess import (
-                tiled_spin_squared,
-            )
+            from torch_sci_solver.torch_impl.tiled_postprocess import tiled_spin_squared
 
             if penalty_s2 is not None:
                 # The penalty strip already ran the same expectation.
@@ -7068,9 +7058,7 @@ class TorchSCISolver:
                 blocks["eigvec_inter"] = all_eigvecs[0].to(work_dtype)
                 shapes["eigvec_inter"] = (N,)
             if tiled:
-                from torch_sci_solver.torch_impl.distributed_solver import (
-                    write_tile_memmaps,
-                )
+                from torch_sci_solver.torch_impl.distributed_solver import write_tile_memmaps
 
                 markers = write_tile_memmaps(
                     blocks,
@@ -7631,6 +7619,97 @@ class TorchSCISolver:
         perf["peak_gpu_allocated_gib"] = torch.cuda.max_memory_allocated(dev) / 1024**3
         perf["peak_gpu_reserved_gib"] = torch.cuda.max_memory_reserved(dev) / 1024**3
 
+    def _maybe_enable_expandable_segments(self, dimension: int, *, world_size: int = 1) -> None:
+        """Reduce fragmentation for large per-GPU subspaces, preserving caller settings.
+
+        ``dimension`` is global; ``world_size`` counts ranks partitioning the
+        work, or one for a replicated solve / independent batch worker. The
+        ceiling average is a cheap size trigger, not a peak-memory estimate:
+        tile imbalance, replicated buffers, dtype and root count still matter.
+        Enable before large setup allocations, and retain the process-wide
+        setting for later calls. Existing CUDA/NCCL initialization is allowed.
+        """
+        global _CUDA_ALLOCATOR_LOGGED
+
+        if self.device.type != "cuda":
+            return
+        local_dimension = -(-int(dimension) // int(world_size))
+        threshold = _EXPANDABLE_SEGMENTS_THRESHOLDS[self.mode]
+        if local_dimension < threshold:
+            return
+
+        try:
+            with _CUDA_ALLOCATOR_SETTINGS_LOCK:
+                backend = torch.cuda.memory.get_allocator_backend()
+                if backend != "native":
+                    # cudaMallocAsync ignores this native-only option.
+                    config = f"backend:{backend}"
+                else:
+                    getter = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+                    if getter is not None:
+                        config = getter()
+                    else:
+                        # PyTorch 2.3+ exposes the last runtime configuration in
+                        # snapshots, including settings changed after import.
+                        config = torch.cuda.memory._snapshot()["allocator_settings"][
+                            "PYTORCH_CUDA_ALLOC_CONF"
+                        ]
+                    explicit = re.search(
+                        r"(?:^|,)\s*expandable_segments\s*:\s*(True|False)\s*(?=,|$)", config
+                    )
+                    if explicit is None:
+                        # The setter resets omitted split/rounding/GC options.
+                        # Append to the full runtime config to preserve them.
+                        config = config.rstrip(" ,")
+                        config += ("," if config else "") + "expandable_segments:True"
+                        setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+                        if setter is None:
+                            setter = torch.cuda.memory._set_allocator_settings
+                        setter(config)
+                        if not _CUDA_ALLOCATOR_LOGGED:
+                            print(
+                                "  [sci_solver] enabled expandable CUDA allocator segments "
+                                f"for {self.mode.upper()}: approximately {local_dimension:,} "
+                                f"determinants/GPU (threshold {threshold:,}); "
+                                "applies to future allocations throughout this process.",
+                                flush=True,
+                            )
+                            _CUDA_ALLOCATOR_LOGGED = True
+                    # An explicit False is respected; an existing True needs
+                    # no setter call, even when another solver enabled it.
+        except RuntimeError as exc:
+            warnings.warn(
+                "large CUDA SCI solve could not configure expandable segments; "
+                f"continuing with the existing allocator ({exc}).",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            return
+        self.stats["cuda_allocator_config"] = config
+        self._resolved_config["cuda_allocator_config"] = config
+
+    def _configure_cuda_allocator_for_call(self, ci_strings: Any) -> None:
+        """Apply the per-GPU allocation policy before a rank's large setup buffers."""
+        if self.device.type != "cuda":
+            return
+        context = self._distributed_ctx
+        world_size = context.world_size if context is not None and context.matvec == "local" else 1
+        specs = self.gdb_kwargs.get("structural_blocks") if self.mode == "gdb" else None
+        for sub_idx, (strings_a, strings_b) in enumerate(ci_strings):
+            spec = specs[sub_idx] if specs is not None and sub_idx < len(specs) else None
+            try:
+                if spec is not None:
+                    dimension = sum(len(a) * len(b) for a, b in spec)
+                else:
+                    dimension = len(strings_a)
+                    if self.mode == "tpb":
+                        dimension *= len(strings_b)
+            except TypeError:
+                # Structural block axes may be unsized iterables. The exact
+                # dimension is checked again after the small block basis build.
+                continue
+            self._maybe_enable_expandable_segments(dimension, world_size=world_size)
+
     def __call__(
         self,
         ci_strings,
@@ -7809,6 +7888,11 @@ class TorchSCISolver:
                 spin_sq=spin_sq,
                 **kwargs,
             )
+
+        # The launching parent stays off CUDA; spawned ranks and independent
+        # batch workers configure their own process before large allocations.
+        if len(self.devices) == 1:
+            self._configure_cuda_allocator_for_call(ci_strings)
 
         # spin_sq=None: no penalty, code path bit-identical to v0.10.18.
         # spin_sq=<float>: augmented Davidson on H' = H + λ·(S² − spin_sq).
@@ -8189,6 +8273,9 @@ class TorchSCISolver:
                 self.stats["spin_squared"].extend(d.get("spin_squared", []))
                 if d.get("spin_sq_final") is not None:
                     self.stats["spin_sq_final"] = d["spin_sq_final"]
+                if "cuda_allocator_config" in d:
+                    self.stats["cuda_allocator_config"] = d["cuda_allocator_config"]
+                    self._resolved_config["cuda_allocator_config"] = d["cuda_allocator_config"]
 
         # --- aggregate per-call summary ---
         # One entry per sci_solver call, holding both per-subspace details
@@ -8673,9 +8760,7 @@ class TorchSCISolver:
         tile_spec = getattr(dist_ctx, "tile", None) if dist_ctx is not None else None
         tile_grid = None
         if tile_spec == "auto":
-            from torch_sci_solver.torch_impl.distributed_davidson import (
-                resolve_auto_tile_grid,
-            )
+            from torch_sci_solver.torch_impl.distributed_davidson import resolve_auto_tile_grid
 
             tile_grid = resolve_auto_tile_grid(
                 world_size=dist_ctx.world_size,
@@ -8730,6 +8815,9 @@ class TorchSCISolver:
                 else _auto_block_cap
             )
         )
+        self._maybe_enable_expandable_segments(
+            N, world_size=dist_ctx.world_size if local_tpb else 1
+        )
         local_partition = None
         local_bounds = None
         local_operator = None
@@ -8766,9 +8854,7 @@ class TorchSCISolver:
                 grid = tuple(int(p) for p in tile_spec)
             tiled = grid is not None or tile_spec == "force"
             if tiled:
-                from torch_sci_solver.torch_impl.distributed_davidson import (
-                    partition_tiles,
-                )
+                from torch_sci_solver.torch_impl.distributed_davidson import partition_tiles
 
                 local_partition = partition_tiles(
                     M_a,
@@ -9137,9 +9223,7 @@ class TorchSCISolver:
         hii_for_davidson = hii_local if local_tpb else hii  # default: bare H diagonal
         _local_op_for_dav = local_operator
         if tiled_penalty:
-            from torch_sci_solver.torch_impl.tiled_postprocess import (
-                tiled_s2_diagonal,
-            )
+            from torch_sci_solver.torch_impl.tiled_postprocess import tiled_s2_diagonal
 
             hii_for_davidson = hii_local + call_spin_lambda * (
                 tiled_s2_diagonal(local_operator) - float(spin_sq_target)
@@ -9659,10 +9743,7 @@ class TorchSCISolver:
         # --- ⟨S²⟩ diagnostic (optional, ground state only) ---
         s2_value = None
         if self.compute_spin_squared:
-            from torch_sci_solver.torch_impl.rdm import (
-                make_two_rdm_ab_torch,
-                s_squared_from_rdm,
-            )
+            from torch_sci_solver.torch_impl.rdm import make_two_rdm_ab_torch, s_squared_from_rdm
 
             t0 = _time.perf_counter()
             Gab_s = make_two_rdm_ab_torch(
@@ -9711,10 +9792,7 @@ class TorchSCISolver:
                 spin_lambda=call_spin_lambda,
             )
 
-            from torch_sci_solver.torch_impl.mult import (
-                MATVEC_PROFILE,
-                _matvec_profile_format,
-            )
+            from torch_sci_solver.torch_impl.mult import MATVEC_PROFILE, _matvec_profile_format
 
             if MATVEC_PROFILE:
                 verbose_lines.append("               [matvec profile, last matvec only]")
@@ -9826,10 +9904,7 @@ class TorchSCISolver:
             mult_pair_torch,
         )
         from torch_sci_solver.torch_impl.pair_helpers import generate_pair_helpers
-        from torch_sci_solver.torch_impl.pairs import (
-            PairSCIState,
-            pair_basis_from_arrays,
-        )
+        from torch_sci_solver.torch_impl.pairs import PairSCIState, pair_basis_from_arrays
         from torch_sci_solver.torch_impl.probe_pairs import (
             TorchPairSCIState,
             _augment_pair_with_hf,
@@ -9874,6 +9949,10 @@ class TorchSCISolver:
                 structural_spec, n_orb=int(norb), device=dev
             )
             n_pairs = pair_basis.n_pairs
+            self._maybe_enable_expandable_segments(
+                n_pairs,
+                world_size=_dist_ctx.world_size if _dist_ctx.matvec == "local" else 1,
+            )
             if init_vector is not None:
                 # A structural init vector is indexed by structural pair (block
                 # by block, α-major within a block): the order of the amplitudes
@@ -10155,6 +10234,9 @@ class TorchSCISolver:
                 )
             )
         )
+        self._maybe_enable_expandable_segments(
+            n_pairs, world_size=dist_ctx.world_size if local_gdb else 1
+        )
         # The penalty runs on the owner-computes path in one of two layouts:
         # on the pair tile when a grid reached that operator, otherwise on the
         # 1-D streamed block (explicit pair bases only; a structural basis
@@ -10226,6 +10308,36 @@ class TorchSCISolver:
                 "tables, but this basis has no block decomposition (block_matvec "
                 "is off or was gated out by its size/byte caps). Pass "
                 "gdb_kwargs={'block_matvec': 'on'} or drop the cache budget."
+            )
+
+        # A caller-supplied warm vector is CPU-backed in the workflow path. It
+        # must be copied at its full caller dimension before it can be gathered
+        # into this rank's canonical GDB rows, so it raises the device-memory
+        # peak even when the Davidson state itself is owner-computes and local.
+        # Keep that otherwise surprising cost visible on the user console.
+        if init_vector is not None and dev.type == "cuda":
+            source_n = int(init_vector.shape[-1])
+            source_bytes = source_n * int(self.dtype.itemsize)
+            scope = "every rank" if local_gdb else "the solver device"
+            warnings.warn(
+                "GDB warm start via init_vectors remaps a full caller-order vector into "
+                f"canonical pair order. This temporarily materializes one additional {self.dtype} "
+                f"device vector of length N={source_n:,} (about {source_bytes / 2**30:.2f} GiB) "
+                f"on {scope}; it increases peak GPU memory on CUDA before the local Davidson "
+                "start is formed.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        elif warm_start_active and dev.type == "cuda":
+            cached_n = len(probe_state_this.alpha_of_pair)
+            warnings.warn(
+                "GDB warm start via probe_state merges the cached pair basis with the input "
+                f"basis (cached N={cached_n:,}, solve N={n_pairs:,}). All N-scaled solver "
+                "allocations use the merged size; distributed embedding also needs temporary "
+                "device lookup buffers proportional to the cached basis, so peak GPU memory "
+                "can exceed a cold solve.",
+                RuntimeWarning,
+                stacklevel=2,
             )
         local_bounds = None
         local_partition = None
@@ -10510,6 +10622,12 @@ class TorchSCISolver:
                 else:
                     W = W / _warm_norm
                     warm = True
+                # The lookups only construct W. Keeping them in this enclosing
+                # frame would retain global cached-basis buffers through all
+                # Davidson iterations on every GPU.
+                del local_keys, cached_keys, src, have
+                if n_cached:
+                    del order, sorted_keys, pos, clipped
             elif init_vector is not None:
                 if structural_spec is not None:
                     # Indexed by structural pair: the owned entries are the
@@ -10794,9 +10912,7 @@ class TorchSCISolver:
         _gdb_s2_op = None
         if gdb_tiled_penalty:
             assert hii_local is not None and local_operator is not None
-            from torch_sci_solver.torch_impl.pair_tiled_postprocess import (
-                pair_tiled_s2_diagonal,
-            )
+            from torch_sci_solver.torch_impl.pair_tiled_postprocess import pair_tiled_s2_diagonal
 
             _gdb_hii_for_dav = hii_local + call_spin_lambda * (
                 pair_tiled_s2_diagonal(local_operator) - float(spin_sq_target)
@@ -10814,9 +10930,7 @@ class TorchSCISolver:
             # The same flat sweep serves the penalty and the <S^2> diagnostic;
             # only the penalty augments the diagonal and the operator.
             assert hii_local is not None and local_operator is not None
-            from torch_sci_solver.torch_impl.pair_tiled_postprocess import (
-                PairLocalSpinSquared,
-            )
+            from torch_sci_solver.torch_impl.pair_tiled_postprocess import PairLocalSpinSquared
 
             _t0_pen = _time.perf_counter()
             _gdb_s2_op = PairLocalSpinSquared(
@@ -11768,9 +11882,7 @@ class TorchSCISolver:
                 # "auto" is a policy, not a promise to tile: the 1-D operator
                 # enumerates only the owned rows and is faster at equal size, so
                 # a grid is used only when the gathered input would not fit.
-                from torch_sci_solver.torch_impl.spinless_tiles import (
-                    resolve_auto_spinless_tiling,
-                )
+                from torch_sci_solver.torch_impl.spinless_tiles import resolve_auto_spinless_tiling
 
                 if not resolve_auto_spinless_tiling(
                     world_size=_ctx.world_size,
