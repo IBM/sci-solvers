@@ -163,6 +163,22 @@ def test_spinless_rdm1_diag_matches_full_rdm_diagonal(
     )
 
 
+@pytest.mark.parametrize("chunk_size", [1, 3, 1000])
+def test_spinless_rdm1_diag_chunking_matches_default(chunk_size: int) -> None:
+    """Chunking the determinant axis leaves the occupancy diagonal unchanged."""
+    nmo, n, seed = 14, 4, 5
+    hcore, eri = _random_complex_hermitian_spinorbital_integrals(nmo, seed)
+    strs = np.asarray(cistring.make_strings(range(nmo), n))
+    _e0, C_ref = _dense_ground_state(hcore, eri, n, strs)
+    basis = spinless_basis_from_array(strs, nmo, n, device="cpu")
+    order = np.argsort(strs.astype(np.int64))
+    C_t = torch.tensor(C_ref[order], dtype=torch.complex128, device="cpu")
+
+    default = spinless_rdm1_diag_torch(basis, C_t)
+    chunked = spinless_rdm1_diag_torch(basis, C_t, chunk_size=chunk_size)
+    torch.testing.assert_close(chunked, default, atol=1e-12, rtol=0)
+
+
 @pytest.mark.parametrize("nmo,n,seed", SYSTEMS)
 @pytest.mark.parametrize("device", DEVICE_PARAMS)
 def test_spinless_energy_from_rdm_matches_dense_ground_energy(

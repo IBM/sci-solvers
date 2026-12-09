@@ -727,6 +727,29 @@ def add_ab_blocks_local(
     )
 
 
+def _promote_same_spin_input(T: Tensor, out_dtype: torch.dtype, triton_matvec: bool) -> Tensor:
+    """Promote a ``davidson_dtype``-narrowed input once per same-spin pass.
+
+    The Triton same-spin kernel takes one arithmetic dtype shared with the
+    output and ERI, so a narrowed input must be promoted. Promoting at the pass
+    entry casts the buffer once per matvec instead of once per survivor slice.
+
+    Args:
+        T: input buffer the pass reads.
+        out_dtype: arithmetic dtype of the output block.
+        triton_matvec: whether the pass routes slices to the Triton kernel.
+
+    Returns:
+        ``T``, promoted when Triton is used and the dtype promotes, else
+        unchanged.
+    """
+    if not triton_matvec:
+        return T
+    from torch_sci_solver.torch_impl.mult_pair_blocks_triton import promote_davidson_input
+
+    return promote_davidson_input(T, out_dtype)
+
+
 def add_same_spin_blocks(
     Wb: Tensor,
     T: Tensor,
@@ -759,6 +782,7 @@ def add_same_spin_blocks(
     Raises:
         ValueError: ``pair_helpers.blocks`` is ``None``.
     """
+    T = _promote_same_spin_input(T, Wb.dtype, triton_matvec)
     if pair_helpers.structural is not None:
         _timed(
             "same_spin_s",
@@ -822,6 +846,7 @@ def add_same_spin_blocks_local(
     Raises:
         ValueError: ``pair_helpers.blocks`` is ``None``.
     """
+    T_full = _promote_same_spin_input(T_full, Wb.dtype, triton_matvec)
     if pair_helpers.structural is not None:
         _timed(
             "same_spin_s",
@@ -1495,6 +1520,7 @@ def add_same_spin_fragment(
 
     adets = unique_alphas[alpha_uids[frag.row_start : frag.row_stop]]
     bdets = unique_betas[beta_uids[frag.col_start : frag.col_stop]]
+    T = _promote_same_spin_input(T, Wb.dtype, triton_matvec)
     out = Wb.new_zeros(frag.n_rows * frag.n_cols)
 
     if axis == "beta":
@@ -1751,6 +1777,7 @@ def add_same_spin_slab(
     if frag.n_rows == 0 or frag.n_cols == 0:
         return
 
+    T = _promote_same_spin_input(T, Wb.dtype, triton_matvec)
     device = Wb.device
     unique_alphas = pair_helpers.unique_alphas.to(device)
     unique_betas = pair_helpers.unique_betas.to(device)

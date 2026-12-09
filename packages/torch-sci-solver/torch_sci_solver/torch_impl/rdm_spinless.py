@@ -34,6 +34,11 @@ from torch_sci_solver.torch_impl.spinless_helpers import SpinlessBasis, Spinless
 
 DEFAULT_CHUNK_SIZE = 2_000_000
 
+# Elements of one ``(chunk_rows, nmo)`` occupancy block in
+# :func:`spinless_rdm1_diag_torch`. Bounds the transient to ~32 MiB of float64
+# even when the determinant count is in the tens of millions.
+_RDM1_DIAG_CHUNK_ELEMS = 1 << 22
+
 
 def _singles_sign_and_indices(
     basis: SpinlessBasis, t: dict[str, Tensor]
@@ -148,7 +153,9 @@ def build_b_tensor_spinless(
     return B
 
 
-def spinless_rdm1_diag_torch(basis: SpinlessBasis, amplitudes: Tensor) -> Tensor:
+def spinless_rdm1_diag_torch(
+    basis: SpinlessBasis, amplitudes: Tensor, *, chunk_size: int | None = None
+) -> Tensor:
     """Diagonal of the flat spin-orbital 1-RDM: occupancy per spin-orbital.
 
     ``dm1[p,p] = sum_K |C_K|^2 * occ(K, p)`` — the same occupation-number
@@ -160,9 +167,16 @@ def spinless_rdm1_diag_torch(basis: SpinlessBasis, amplitudes: Tensor) -> Tensor
     away. Use :func:`spinless_rdm12_torch` when the full 1-/2-RDM (not just
     the diagonal) is actually needed.
 
+    The determinant axis is processed in slabs, so the ``(chunk, nmo)``
+    occupation tensor never scales with ``basis.dim`` (the unconditional
+    ``(dim, nmo)`` allocation was ~10.6 GiB at 142 spin-orbitals and 10M
+    determinants).
+
     Args:
         basis: the flat determinant list.
         amplitudes: ``(dim,)`` CI amplitude vector ``C``.
+        chunk_size: determinant rows per slab. ``None`` uses a fixed element
+            budget (about 32 MiB of scratch at float64).
 
     Returns:
         ``(nmo,)`` real tensor of orbital occupancies.
@@ -173,16 +187,26 @@ def spinless_rdm1_diag_torch(basis: SpinlessBasis, amplitudes: Tensor) -> Tensor
 
     # |C|^2, not C^2 — occupation numbers are real even for complex C.
     real_dtype = dtype.to_real() if dtype.is_complex else dtype
-    C2 = amplitudes.abs().pow(2)
-
     p_range = torch.arange(nmo, dtype=torch.int64, device=device)
     n_limbs = basis.dets.shape[-1]
-    occ = getocc_batch(
-        basis.dets.unsqueeze(-2).expand(basis.dim, nmo, n_limbs),
-        None,
-        p_range.expand(basis.dim, nmo),
-    ).to(real_dtype)  # (dim, nmo)
-    return occ.T @ C2
+    dim = int(basis.dim)
+    rows = (
+        max(1, _RDM1_DIAG_CHUNK_ELEMS // max(1, nmo))
+        if chunk_size is None
+        else max(1, int(chunk_size))
+    )
+    out = torch.zeros(nmo, dtype=real_dtype, device=device)
+    for start in range(0, dim, rows):
+        stop = min(start + rows, dim)
+        dets = basis.dets[start:stop]
+        c2 = amplitudes[start:stop].abs().pow(2)
+        occ = getocc_batch(
+            dets.unsqueeze(-2).expand(stop - start, nmo, n_limbs),
+            None,
+            p_range.expand(stop - start, nmo),
+        ).to(real_dtype)  # (chunk, nmo)
+        out = out + occ.T @ c2
+    return out
 
 
 def spinless_rdm12_torch(
