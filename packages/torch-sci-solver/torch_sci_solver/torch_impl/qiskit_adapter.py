@@ -102,7 +102,10 @@ from torch_sci_solver.torch_impl.rdm import (
 from torch_sci_solver.torch_impl.sbdiag import _to_int64_python
 
 # For large workloads, we alter the Tensor allocation policy.
-# Thresholds given per determinant volume per GPU rank (500M / 2B on 8x NVIDIA A100).
+# Smaller devices enable the fragmentation policy sooner.
+# Per-rank reference thresholds for an 80 GiB GPU: 500M GDB / 2B TPB on 8 A100.
+# This is an approximation, no OOM guardrail.
+_EXPANDABLE_SEGMENTS_REFERENCE_BYTES = 80 << 30
 _EXPANDABLE_SEGMENTS_THRESHOLDS = {"gdb": 62_500_000, "tpb": 250_000_000}
 _CUDA_ALLOCATOR_SETTINGS_LOCK = threading.Lock()
 _CUDA_ALLOCATOR_LOGGED = False
@@ -7626,6 +7629,8 @@ class TorchSCISolver:
         work, or one for a replicated solve / independent batch worker. The
         ceiling average is a cheap size trigger, not a peak-memory estimate:
         tile imbalance, replicated buffers, dtype and root count still matter.
+        The trigger scales with total GPU memory relative to an 80 GiB device;
+        using total rather than free memory keeps it independent of live tensors.
         Enable before large setup allocations, and retain the process-wide
         setting for later calls. Existing CUDA/NCCL initialization is allowed.
         """
@@ -7634,11 +7639,16 @@ class TorchSCISolver:
         if self.device.type != "cuda":
             return
         local_dimension = -(-int(dimension) // int(world_size))
-        threshold = _EXPANDABLE_SEGMENTS_THRESHOLDS[self.mode]
-        if local_dimension < threshold:
-            return
-
         try:
+            total_memory = int(torch.cuda.get_device_properties(self.device).total_memory)
+            reference_bytes = _EXPANDABLE_SEGMENTS_REFERENCE_BYTES
+            threshold = max(
+                1,
+                (_EXPANDABLE_SEGMENTS_THRESHOLDS[self.mode] * total_memory + reference_bytes - 1)
+                // reference_bytes,
+            )
+            if local_dimension < threshold:
+                return
             with _CUDA_ALLOCATOR_SETTINGS_LOCK:
                 backend = torch.cuda.memory.get_allocator_backend()
                 if backend != "native":
@@ -7670,7 +7680,8 @@ class TorchSCISolver:
                             print(
                                 "  [sci_solver] enabled expandable CUDA allocator segments "
                                 f"for {self.mode.upper()}: approximately {local_dimension:,} "
-                                f"determinants/GPU (threshold {threshold:,}); "
+                                f"determinants/GPU ({total_memory / 2**30:.1f} GiB total, "
+                                f"threshold {threshold:,}); "
                                 "applies to future allocations throughout this process.",
                                 flush=True,
                             )
