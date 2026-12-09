@@ -978,8 +978,9 @@ def _metadata_worker(
                         x = x * (1 + 2j)
                     for serial in (False, True):
                         exchange._buffers = None
-                        with patch.object(exchange, "_single_buffer_required",
-                                          return_value=serial and rank == 0):
+                        with patch.object(
+                            exchange, "_single_buffer_required", return_value=serial and rank == 0
+                        ):
                             for stage, got in exchange.stages(x):
                                 expected = (needed[stage] - _BASE).to(dtype) * scale
                                 if dtype.is_complex:
@@ -1768,8 +1769,7 @@ def test_stage_sends_release_after_wait_before_next_post(
         if close_after != 0:
             expected += [("wait", 1), ("consume", 1)]
             if close_after != 1:
-                expected += [("post", 2), ("consume", 2),
-                             ("post", 3), ("wait", 3), ("consume", 3)]
+                expected += [("post", 2), ("consume", 2), ("post", 3), ("wait", 3), ("consume", 3)]
         else:
             expected += [("wait", 1)]
         assert events == expected
@@ -1821,9 +1821,10 @@ def test_exchange_receive_capacities_and_common_schedule(
     assert [b.numel() for b in exchange._buffers] == (
         [11 * width] if peer_pressure else [11 * width, 5 * width]
     )
-    assert sum(b.numel() * b.element_size() for b in exchange._buffers) == (
-        11 if peer_pressure else 16
-    ) * reference.element_size()
+    assert (
+        sum(b.numel() * b.element_size() for b in exchange._buffers)
+        == (11 if peer_pressure else 16) * reference.element_size()
+    )
     exchange._ensure_buffers(reference)
     assert len(calls) == 1
 
@@ -1881,12 +1882,20 @@ def test_ab_slab_releases_previous_chunk_before_next_factors(
     expected = torch.zeros_like(vector)
     got = torch.zeros_like(vector)
     kwargs = dict(
-        src_row_offset=0, src_row_stop=group.n_rows,
-        src_col_offset=0, src_col_stop=group.n_cols,
+        src_row_offset=0,
+        src_row_stop=group.n_rows,
+        src_col_offset=0,
+        src_col_stop=group.n_cols,
     )
     mult_pair_blocks.add_ab_slab(
-        expected, vector, helpers, integrals, helpers.blocks.by_beta, frag,
-        chunk_size=3, **kwargs,
+        expected,
+        vector,
+        helpers,
+        integrals,
+        helpers.blocks.by_beta,
+        frag,
+        chunk_size=3,
+        **kwargs,
     )
     refs: list[weakref.ReferenceType[torch.Tensor]] = []
     factor = mult_pair_blocks._alphabeta_pair_matrix
@@ -1911,8 +1920,14 @@ def test_ab_slab_releases_previous_chunk_before_next_factors(
     monkeypatch.setattr(mult_pair_blocks, "_alphabeta_pair_matrix", checked_factor)
     with patch.object(torch.Tensor, "index_add_", checked_scatter):
         mult_pair_blocks.add_ab_slab(
-            got, vector, helpers, integrals, helpers.blocks.by_beta, frag,
-            chunk_size=3, **kwargs,
+            got,
+            vector,
+            helpers,
+            integrals,
+            helpers.blocks.by_beta,
+            frag,
+            chunk_size=3,
+            **kwargs,
         )
     assert calls > 1 and all(ref() is None for ref in refs)
     torch.testing.assert_close(got, expected, rtol=0, atol=0)

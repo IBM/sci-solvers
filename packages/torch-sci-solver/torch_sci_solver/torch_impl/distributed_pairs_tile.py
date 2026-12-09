@@ -1128,8 +1128,7 @@ class StagedPairExchange:
             width = 2 if reference.dtype.is_complex else 1
             dtype = reference.dtype.to_real() if reference.dtype.is_complex else reference.dtype
             self._buffers = [
-                torch.empty(size * width, dtype=dtype, device=reference.device)
-                for size in sizes
+                torch.empty(size * width, dtype=dtype, device=reference.device) for size in sizes
             ]
             self._buffer_key = key
 
