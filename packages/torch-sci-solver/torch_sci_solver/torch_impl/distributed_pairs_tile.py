@@ -107,6 +107,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional, Sequence
 
@@ -885,8 +886,9 @@ class StagedPairExchange:
     Attributes:
         needed: The per-stage index lists, entry ``s`` being stage ``s``'s order.
         stage_sizes: Per remote stage receive counts, ``stage_sizes[s - 1]``.
-        max_stage_size: Largest per-stage receive count, in values; the two
-            receive buffers are this long.
+        max_stage_size: Largest per-stage receive count, in values. Overlapped
+            receives use separate even/odd stage maxima; under CUDA memory
+            pressure all ranks instead reuse one buffer of this length.
         max_send_size: Largest send payload over the stages, in values; a send
             that covers the whole local tile aliases ``x_local`` and still
             counts its length here.
@@ -950,6 +952,7 @@ class StagedPairExchange:
         self.stage_sizes = tuple(int(item.numel()) for item in lists[1:])
         self._buffers: Optional[list[Tensor]] = None
         self._buffer_key: Optional[tuple[torch.dtype, torch.device]] = None
+        self._single_buffer = False
 
     def _setup_send_indices(self, chunk: int) -> None:
         """Exchange only the requests addressed to this rank, with bounded workspace.
@@ -1066,15 +1069,67 @@ class StagedPairExchange:
             raise RuntimeError("a peer requested pair indices this tile does not own")
         return position
 
+    def _single_buffer_required(self, reference: Tensor, sizes: Sequence[int]) -> bool:
+        """Keep room for send packing and one stage-sized kernel workspace on CUDA."""
+        if reference.device.type != "cuda" or sum(sizes) <= self._max_recv:
+            return False
+        free, _total = torch.cuda.mem_get_info(reference.device)
+        # Cached, unallocated storage is also reusable by this allocator.
+        available = (
+            free
+            + torch.cuda.memory_reserved(reference.device)
+            - torch.cuda.memory_allocated(reference.device)
+        )
+        element_bytes = reference.element_size()
+        # A non-aliasing send needs both int64 positions and packed values.
+        send_bytes = max(
+            (
+                positions.numel() * (8 + element_bytes)
+                for positions in self._send_index.values()
+                if positions is not None
+            ),
+            default=0,
+        )
+        headroom = send_bytes + max(256 << 20, self._max_recv * element_bytes)
+        return sum(sizes) * element_bytes + headroom > available
+
     def _ensure_buffers(self, reference: Tensor) -> None:
-        """Allocate the two flat receive buffers for this dtype/device."""
+        """Choose one common schedule and allocate only its required receive capacity.
+
+        The decision is made once per dtype/device, avoiding a collective in
+        every matvec. One pressured rank selects serial reuse for all peers.
+        """
         key = (reference.dtype, reference.device)
         if self._buffers is None or self._buffer_key != key:
+            # Release old precision buffers before measuring available space.
+            self._buffers = None
+            sizes = [
+                max(
+                    (self.needed[s].numel() for s in range(1, self.world_size) if s % 2 == parity),
+                    default=0,
+                )
+                for parity in range(2)
+            ]
+            single = torch.tensor(
+                int(self._single_buffer_required(reference, sizes)),
+                dtype=torch.int32,
+                device=reference.device,
+            )
+            dist = _dist()
+            dist.all_reduce(single, op=dist.ReduceOp.MAX, group=self.group)
+            self._single_buffer = bool(single.item())
+            if self._single_buffer:
+                sizes = [self._max_recv]
+                logging.getLogger(__name__).warning(
+                    "GDB rank %s: GPU memory pressure selects one receive buffer; "
+                    "disabling prefetch between remote stages.",
+                    self.rank,
+                )
             width = 2 if reference.dtype.is_complex else 1
             dtype = reference.dtype.to_real() if reference.dtype.is_complex else reference.dtype
             self._buffers = [
-                torch.empty(self._max_recv * width, dtype=dtype, device=reference.device)
-                for _ in range(2)
+                torch.empty(size * width, dtype=dtype, device=reference.device)
+                for size in sizes
             ]
             self._buffer_key = key
 
@@ -1107,7 +1162,8 @@ class StagedPairExchange:
         recv: Optional[Tensor] = None
         if n_recv:
             width = 2 if x_local.dtype.is_complex else 1
-            recv = self._buffers[stage % 2][: n_recv * width]  # type: ignore[index]
+            slot = 0 if self._single_buffer else stage % 2
+            recv = self._buffers[slot][: n_recv * width]  # type: ignore[index]
             ops.append(
                 dist.P2POp(
                     dist.irecv,
@@ -1163,9 +1219,13 @@ class StagedPairExchange:
                 del requests, _sends
                 # Post the next stage before yielding this one so it overlaps
                 # the caller's kernels; its parity differs from this stage's.
-                if stage + 1 < self.world_size:
+                if not self._single_buffer and stage + 1 < self.world_size:
                     pending[stage + 1] = self._post_stage(stage + 1, x_local)
                 yield stage, self._decode(recv, x_local)
+                if self._single_buffer and stage + 1 < self.world_size:
+                    # Reuse only after the caller consumes this stage. NCCL
+                    # orders the receive after kernels on the current stream.
+                    pending[stage + 1] = self._post_stage(stage + 1, x_local)
         finally:
             # Early close still owns posted requests; draining them keeps the
             # process group consistent for the caller's next collective.

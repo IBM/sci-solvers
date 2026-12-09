@@ -1412,6 +1412,9 @@ def add_ab_slab(
                         )
                         contrib = h * T[src_pos]
                         Wb.index_add_(0, dst_pos.reshape(-1), contrib.reshape(-1))
+                        # Do not retain the previous chunk while constructing
+                        # the next chunk's integral and parity temporaries.
+                        del src_pos, dst_pos, h, contrib
 
 
 def add_same_spin_fragment(

@@ -289,11 +289,11 @@ copyright holders. The bundled test data is from the SQD molecules dataset
 
 **If you use sci-solvers in your work, please cite our benchmark paper:**
 
-Alex Golts et al., *Eigensolvers for sample-based quantum diagonalization: a
-controlled benchmark* (2026). Manuscript last updated November 21, 2026.
+Alex Golts et al., [*Eigensolvers for sample-based quantum diagonalization: a
+controlled benchmark*](https://arxiv.org/abs/2612.10528) (2026).
 
 ```bibtex
-@unpublished{golts2026eigensolvers,
+@article{golts2026eigensolvers,
   title = {Eigensolvers for sample-based quantum diagonalization: a controlled benchmark},
   author = {Golts, Alex and
             Shoshan, Yoel and
@@ -311,7 +311,10 @@ controlled benchmark* (2026). Manuscript last updated November 21, 2026.
             Hexter, Efrat and
             Manica, Matteo},
   year = {2026},
-  note = {Manuscript}
+  eprint = {2612.10528},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.MS},
+  url = {https://arxiv.org/abs/2612.10528}
 }
 ```
 

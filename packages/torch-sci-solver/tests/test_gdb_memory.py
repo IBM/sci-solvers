@@ -22,7 +22,7 @@ import torch
 import torch.distributed as dist
 import torch_sci_solver.torch_impl.distributed_pairs_tile as dpt
 from test_distributed_pairs import _init_gloo, _init_vector_worker, _run_spawned
-from test_distributed_pairs_tile import _FullVectorExchange
+from test_distributed_pairs_tile import _FullVectorExchange, _tile_operator_worker
 from test_distributed_solver import _synthetic_h4
 from test_mult_pair_blocks import _complex_integrals, _real_integrals
 from test_pair_blocks import _full_product, _tier_blocks
@@ -34,6 +34,7 @@ from torch_sci_solver.torch_impl import distributed_davidson as davidson
 from torch_sci_solver.torch_impl import (
     distributed_pairs,
     distributed_pairs_tile,
+    mult_pair_blocks,
     mult_pairs,
     pair_blocks,
     pair_helpers,
@@ -975,11 +976,16 @@ def _metadata_worker(
                     x = ((local - _BASE).to(dtype) * scale).to(device)
                     if dtype.is_complex:
                         x = x * (1 + 2j)
-                    for stage, got in exchange.stages(x):
-                        expected = (needed[stage] - _BASE).to(dtype) * scale
-                        if dtype.is_complex:
-                            expected = expected * (1 + 2j)
-                        assert torch.equal(got.cpu(), expected), (rank, mode, dtype, stage)
+                    for serial in (False, True):
+                        exchange._buffers = None
+                        with patch.object(exchange, "_single_buffer_required",
+                                          return_value=serial and rank == 0):
+                            for stage, got in exchange.stages(x):
+                                expected = (needed[stage] - _BASE).to(dtype) * scale
+                                if dtype.is_complex:
+                                    expected = expected * (1 + 2j)
+                                assert torch.equal(got.cpu(), expected), (rank, mode, dtype, stage)
+                        assert exchange._single_buffer == serial
         if rank == 0:
             Path(out_file).write_text("ok")
     finally:
@@ -1709,14 +1715,16 @@ def test_tile_rectangles_release_before_next_gather_and_diagonal(
 
 
 @pytest.mark.parametrize("close_after", [None, 0, 1])
+@pytest.mark.parametrize("single", [False, True])
 def test_stage_sends_release_after_wait_before_next_post(
-    monkeypatch: pytest.MonkeyPatch, close_after: int | None
+    monkeypatch: pytest.MonkeyPatch, close_after: int | None, single: bool
 ) -> None:
     """Preserve stage overlap and early-close draining without retaining completed sends/work."""
     exchange = object.__new__(dpt.StagedPairExchange)
     vector = torch.arange(4, dtype=torch.float32)
     exchange.local_index = torch.arange(4)
     exchange.world_size = 4
+    exchange._single_buffer = single
     refs: list[weakref.ReferenceType[torch.Tensor]] = []
     events: list[tuple[str, int]] = []
 
@@ -1755,6 +1763,17 @@ def test_stage_sends_release_after_wait_before_next_post(
             break
     iterator.close()
     assert all(ref() is None for ref in refs)
+    if single:
+        expected = [("post", 1), ("consume", 0)]
+        if close_after != 0:
+            expected += [("wait", 1), ("consume", 1)]
+            if close_after != 1:
+                expected += [("post", 2), ("consume", 2),
+                             ("post", 3), ("wait", 3), ("consume", 3)]
+        else:
+            expected += [("wait", 1)]
+        assert events == expected
+        return
     assert (
         events
         == {
@@ -1773,3 +1792,127 @@ def test_stage_sends_release_after_wait_before_next_post(
             1: [("post", 1), ("consume", 0), ("wait", 1), ("post", 2), ("consume", 1)],
         }[close_after]
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64, torch.complex128])
+@pytest.mark.parametrize("peer_pressure", [False, True])
+def test_exchange_receive_capacities_and_common_schedule(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, peer_pressure: bool
+) -> None:
+    """Alternating stages get exact capacities; one pressured peer selects serial reuse."""
+    exchange = object.__new__(dpt.StagedPairExchange)
+    exchange.rank, exchange.world_size, exchange.group = 1, 4, None
+    exchange.needed = [torch.empty(n) for n in (0, 3, 11, 5)]
+    exchange._max_recv = 11
+    exchange._buffers = exchange._buffer_key = None
+    calls = []
+
+    def reduce(flag: torch.Tensor, **kwargs: Any) -> None:
+        assert kwargs["op"] == dist.ReduceOp.MAX
+        calls.append(flag.item())
+        if peer_pressure:
+            flag.fill_(1)
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    reference = torch.empty(1, dtype=dtype)
+    exchange._ensure_buffers(reference)
+    assert exchange._single_buffer == peer_pressure
+    width = 2 if dtype.is_complex else 1
+    assert [b.numel() for b in exchange._buffers] == (
+        [11 * width] if peer_pressure else [11 * width, 5 * width]
+    )
+    assert sum(b.numel() * b.element_size() for b in exchange._buffers) == (
+        11 if peer_pressure else 16
+    ) * reference.element_size()
+    exchange._ensure_buffers(reference)
+    assert len(calls) == 1
+
+
+def test_exchange_pressure_counts_reusable_cache_and_send_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use GPU bytes, including reusable allocator storage, rather than determinant thresholds."""
+    exchange = object.__new__(dpt.StagedPairExchange)
+    exchange._max_recv = 100 << 20
+    exchange._send_index = {1: torch.empty(0, dtype=torch.int64)}
+    reference = SimpleNamespace(device=torch.device("cuda", 0), element_size=lambda: 4)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (1 << 30, 8 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 1 << 30)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 1 << 30)
+    assert exchange._single_buffer_required(reference, [100 << 20, 100 << 20])
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 2 << 30)
+    assert not exchange._single_buffer_required(reference, [100 << 20, 100 << 20])
+
+
+def _serial_tile_operator_worker(
+    rank: int, world_size: int, complex_values: bool, init_file: str, out_file: str
+) -> None:
+    """One pressured peer switches the full tiled matvec to serial receive reuse."""
+    with patch.object(dpt.StagedPairExchange, "_single_buffer_required", return_value=rank == 0):
+        _tile_operator_worker(rank, world_size, complex_values, init_file, out_file)
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_single_receive_full_matvec_gloo(complex_values: bool, tmp_path: Path) -> None:
+    """Four-rank serial reuse matches the full Hamiltonian for real and complex inputs."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("gloo is required")
+    _run_spawned(_serial_tile_operator_worker, 4, (complex_values,), tmp_path, "serial_matvec")
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_ab_slab_releases_previous_chunk_before_next_factors(
+    monkeypatch: pytest.MonkeyPatch, complex_values: bool
+) -> None:
+    """Chunk lifetimes stay bounded without changing real or complex channel sums."""
+    basis = _full_product(4, 2)
+    helpers = generate_pair_helpers(basis, 4, device="cpu", block_matvec="on")
+    integrals = _complex_integrals(4) if complex_values else _real_integrals(4)
+    partition = davidson.partition_tiles(
+        basis.n_unique_alphas, basis.n_unique_betas, 1, grid=(1, 1)
+    )
+    bounds = pair_tile_bounds(partition, basis, 0)
+    assert helpers.blocks is not None
+    frag = next(iter(dpt.pair_tile_fragments(helpers.blocks.by_beta, bounds)))
+    group = helpers.blocks.by_beta.groups[frag.group]
+    vector = torch.arange(basis.n_pairs, dtype=torch.float64).to(integrals.I2_eri.dtype)
+    if complex_values:
+        vector = vector * (1 + 2j)
+    expected = torch.zeros_like(vector)
+    got = torch.zeros_like(vector)
+    kwargs = dict(
+        src_row_offset=0, src_row_stop=group.n_rows,
+        src_col_offset=0, src_col_stop=group.n_cols,
+    )
+    mult_pair_blocks.add_ab_slab(
+        expected, vector, helpers, integrals, helpers.blocks.by_beta, frag,
+        chunk_size=3, **kwargs,
+    )
+    refs: list[weakref.ReferenceType[torch.Tensor]] = []
+    factor = mult_pair_blocks._alphabeta_pair_matrix
+    scatter = torch.Tensor.index_add_
+    calls = 0
+
+    def checked_factor(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal calls
+        assert all(ref() is None for ref in refs)
+        calls += 1
+        result = factor(*args, **kwargs)
+        refs.append(weakref.ref(result))
+        return result
+
+    def checked_scatter(
+        target: torch.Tensor, dim: int, index: torch.Tensor, source: torch.Tensor
+    ) -> torch.Tensor:
+        if target is got:
+            refs.extend([weakref.ref(index._base), weakref.ref(source._base)])
+        return scatter(target, dim, index, source)
+
+    monkeypatch.setattr(mult_pair_blocks, "_alphabeta_pair_matrix", checked_factor)
+    with patch.object(torch.Tensor, "index_add_", checked_scatter):
+        mult_pair_blocks.add_ab_slab(
+            got, vector, helpers, integrals, helpers.blocks.by_beta, frag,
+            chunk_size=3, **kwargs,
+        )
+    assert calls > 1 and all(ref() is None for ref in refs)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
