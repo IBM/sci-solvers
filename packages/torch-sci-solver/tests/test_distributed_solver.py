@@ -842,18 +842,29 @@ def test_projection_uses_local_matvec() -> None:
     _assert_perf_matvec(distributed, "local")
 
 
-def test_distributed_tiny_block_size_still_converges() -> None:
-    """A user block size of 2 is floored; the restart keeps the new correction."""
+@pytest.mark.parametrize("mode", ["tpb", "gdb"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_distributed_tiny_block_size_still_converges(mode: str, dtype: torch.dtype) -> None:
+    """Honor an explicit size of two and converge without enlarging its storage."""
     _skip_without_gloo()
     h1, eri, strings = _synthetic_h4()
     kwargs = _solver_kwargs(
         n_roots=1,
+        mode=mode,
+        dtype=dtype,
+        davidson_dtype=dtype,
+        davidson_tolerance=1e-4 if dtype == torch.float32 else 1e-8,
         davidson_block_size=2,
         apply_ab_projection=False,
     )
+    ci = (
+        [(strings, strings)]
+        if mode == "tpb"
+        else [(np.repeat(strings, len(strings)), np.tile(strings, len(strings)))]
+    )
 
     reference = make_torch_sci_solver(**{**kwargs, "davidson_block_size": BLOCK_SIZE})
-    expected = _energies(reference, h1, eri, strings)
+    expected = [float(s.energy) for s in reference(ci, h1, eri, NORB, NELEC)[0].states]
 
     distributed = make_torch_sci_solver(**{
         **kwargs,
@@ -863,10 +874,14 @@ def test_distributed_tiny_block_size_still_converges() -> None:
             "persistent": False,
             "timeout": 120,
             "matvec": "local",
+            **({"tile": (2, 1)} if mode == "gdb" else {}),
         },
     })
-    observed = _energies(distributed, h1, eri, strings)
-    assert observed == pytest.approx(expected, abs=1e-8)
+    observed = [float(s.energy) for s in distributed(ci, h1, eri, NORB, NELEC)[0].states]
+    assert observed == pytest.approx(expected, abs=1e-4 if dtype == torch.float32 else 1e-8)
+    perf = distributed.stats["per_call_log"][-1]["subspaces"][0]
+    assert perf["davidson_block_size"] == 2
+    assert perf["converged"]
 
 
 @pytest.mark.slow

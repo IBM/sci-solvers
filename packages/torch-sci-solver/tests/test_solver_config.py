@@ -798,18 +798,40 @@ def test_preflight_capacity_predicts_the_block_the_solver_picks(mode, dtype, fac
     assert capacity["dimension_per_rank"] == len(strings) ** 2
 
 
-def test_preflight_capacity_applies_the_distributed_block_clamp() -> None:
-    """A distributed solve raises a tiny explicit block to ``n_roots + 3``."""
+@pytest.mark.parametrize("mode", ["tpb", "gdb", "spinless"])
+def test_preflight_capacity_honors_explicit_distributed_block(mode: str) -> None:
+    """Preflight reports the actual requested storage for a tiny distributed block."""
     strings = _capacity_strings()
     solver = make_torch_sci_solver(
         device="cpu",
+        mode="gdb" if mode == "gdb" else "tpb",
         apply_ab_projection=False,
         davidson_block_size=2,
         distributed={"world_size": 2, "backend": "gloo", "matvec": "local"},
     )
-    capacity = solver.preflight([(strings, strings)], (3, 3), norb=8)["subspaces"][0]["capacity"]
-    assert capacity["davidson_block"] == 4
-    assert capacity["approximate"] is True  # the solve cuts rows by cost
+    if mode == "gdb":
+        ci, nelec = [(np.repeat(strings, len(strings)), np.tile(strings, len(strings)))], (3, 3)
+    elif mode == "spinless":
+        ci, nelec = [strings], 3
+    else:
+        ci, nelec = [(strings, strings)], (3, 3)
+    capacity = solver.preflight(ci, nelec, norb=8)["subspaces"][0]["capacity"]
+    assert capacity["davidson_block"] == 2
+    assert capacity["approximate"] is (mode == "tpb")  # only TPB cuts rows by cost
+
+
+@pytest.mark.parametrize("n_roots", [1, 2])
+def test_distributed_block_policy_preserves_auto_and_checks_restart_space(n_roots: int) -> None:
+    """Auto keeps its buffer allowance; explicit limits need only a correction slot."""
+    auto = _base(n_roots=n_roots, davidson_block_size=None)
+    assert auto._distributed_block_size(n_roots, 100) == n_roots + 3
+    assert auto._distributed_block_size(20, 100) == 20
+    explicit = _base(n_roots=n_roots, davidson_block_size=n_roots + 1)
+    assert explicit._distributed_block_size(n_roots + 1, 100) == n_roots + 1
+    assert explicit._distributed_block_size(n_roots + 1, n_roots) == n_roots
+    invalid = _base(n_roots=n_roots, davidson_block_size=n_roots)
+    with pytest.raises(ValueError, match="davidson_block_size >= n_roots"):
+        invalid._distributed_block_size(n_roots, 100)
 
 
 def test_preflight_capacity_terms() -> None:

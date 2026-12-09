@@ -3698,8 +3698,10 @@ class TorchSCISolver:
         the factorized αβ pass) single-process, the rank's rows and 9 on the
         owner-computes operator; GDB the global pair count and 4 on every path;
         spinless ``N`` and 4 single-process, ``N_r`` and ``P + 4`` on the 1-D
-        gather. A distributed run then takes ``min(max(b, n_roots + 3), N)``. The
-        budget is the device memory left after setup (device free minus the fixed
+        gather. Automatic distributed sizing takes ``min(max(b, n_roots + 3), N)``;
+        an explicit block size is honored, capped at ``N``, and must leave at least
+        one correction slot when restarting. The budget is the device memory left
+        after setup (device free minus the fixed
         terms) capped by ``memory_budget_bytes`` (or the distributed
         ``budget_bytes``); ``davidson_block_basis`` names what set it and
         ``approximate`` flags estimates built on quantities preflight cannot see
@@ -3793,7 +3795,7 @@ class TorchSCISolver:
                 budget, pick_n, n_roots=self.n_roots, matvec_vectors=pick_vectors, cap_to_n=cap_to_n
             )
         if block is not None and cfg is not None:
-            block = min(max(block, self.n_roots + 3), n)
+            block = self._distributed_block_size(block, n)
         if basis == "device_free_estimate" or (cfg is not None and basis == "budget_cap"):
             approximate = True
         work = work_vectors * n_rank * work_elem
@@ -5840,6 +5842,19 @@ class TorchSCISolver:
             dist.all_reduce(common, op=dist.ReduceOp.MIN, group=self._distributed_ctx.group)
             chosen = int(common.item())
         return chosen
+
+    def _distributed_block_size(self, chosen: int, dimension: int) -> int:
+        """Honor explicit storage limits while keeping conservative automatic sizing."""
+        if self.davidson_block_size is None:
+            chosen = max(chosen, self.n_roots + 3)
+        elif dimension > chosen and chosen < self.n_roots + 1:
+            # Restart retains the requested Ritz vectors and needs one slot
+            # for a new correction. Buffer Ritz vectors are optional.
+            raise ValueError(
+                "distributed Davidson needs davidson_block_size >= n_roots + 1 "
+                "so a restart can retain the new correction"
+            )
+        return min(chosen, dimension)
 
     def _davidson_element_bytes(self) -> tuple[int, int]:
         """Bytes per element of the Davidson block and of the matvec work vectors.
@@ -9179,10 +9194,7 @@ class TorchSCISolver:
                 matvec_vectors=4 + (3 if self.ab_factorization != "off" else 0),
             )
         if self._distributed_ctx is not None:
-            # The distributed thick restart keeps every root plus the new
-            # correction; leave room for it even when the auto-tuner or the
-            # user picked a tiny block.
-            chosen_nb = min(max(chosen_nb, self.n_roots + 3), N)
+            chosen_nb = self._distributed_block_size(chosen_nb, N)
 
         if self.verbose:
             free_after_setup = self._free_bytes(device=dev)
@@ -10732,7 +10744,7 @@ class TorchSCISolver:
         # thing the user cares about.
         chosen_nb = self._pick_num_block(n_pairs, 1, device=dev, n_roots=self.n_roots)
         if self._distributed_ctx is not None:
-            chosen_nb = min(max(chosen_nb, self.n_roots + 3), n_pairs)
+            chosen_nb = self._distributed_block_size(chosen_nb, n_pairs)
         if self.verbose:
             free_after_setup = self._free_bytes(device=dev)
             sub_b, work_b = self._davidson_element_bytes()
@@ -12585,7 +12597,7 @@ class TorchSCISolver:
             matvec_vectors=matvec_vectors,
             cap_to_n=False,
         )
-        chosen_nb = min(max(chosen_nb, self.n_roots + 3), n_dets)
+        chosen_nb = self._distributed_block_size(chosen_nb, n_dets)
 
         def _run(start: torch.Tensor, start_warm: bool) -> Tuple[Any, dict]:
             """One Davidson solve of this subspace from ``start``."""

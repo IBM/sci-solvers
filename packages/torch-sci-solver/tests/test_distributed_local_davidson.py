@@ -338,7 +338,7 @@ def _local_davidson_worker(rank: int, world_size: int, init_file: str, out_file:
         W_local = W_full[bounds.start : bounds.stop].clone()
         matvec = _local_dense_matvec(hamiltonian, bounds, world_size, torch.float64)
 
-        for n_roots, blocks in ((1, (3, 4, 5, 6)), (2, (3, 4, 5, 6))):
+        for n_roots, blocks in ((1, (2, 3, 4, 5, 6)), (2, (3, 4, 5, 6))):
             for block_size in blocks:
                 energies, vectors, info = davidson_distributed_local(
                     hii_local,
@@ -369,6 +369,12 @@ def _local_davidson_worker(rank: int, world_size: int, init_file: str, out_file:
                 )
                 assert info["converged"], (rank, n_roots, block_size)
                 assert info["distributed"] is True
+                if block_size == 2:
+                    parts = [torch.empty_like(vectors) for _ in range(world_size)]
+                    dist.all_gather(parts, vectors.contiguous())
+                    full = torch.cat(parts)
+                    residual = hamiltonian @ full - energies * full
+                    assert float(torch.linalg.vector_norm(residual)) < 2e-10
 
                 # The returned local blocks assemble into an orthonormal set.
                 gram = vectors.reshape(n_roots, -1) @ vectors.reshape(n_roots, -1).T
@@ -380,24 +386,25 @@ def _local_davidson_worker(rank: int, world_size: int, init_file: str, out_file:
                     gram,
                 )
 
-        # One fp32-subspace run: matvec computes in fp64, returns fp32.
+        # A size-two fp32 solve as well as the larger reference block.
         matvec32 = _local_dense_matvec(hamiltonian, bounds, world_size, torch.float32)
-        energy32, vector32, info32 = davidson_distributed_local(
-            hii_local.to(torch.float32),
-            W_local.to(torch.float32),
-            matvec32,
-            bounds,
-            n=n,
-            context=context,
-            max_iters=1000,
-            block_size=6,
-            eps=1e-6,
-            n_roots=1,
-            seed_salt=5,
-        )
-        assert vector32.dtype == torch.float32, rank
-        assert abs(energy32 - float(exact[0])) < 1e-4, (rank, energy32, float(exact[0]))
-        assert info32["converged"], rank
+        for block_size in (2, 6):
+            energy32, vector32, info32 = davidson_distributed_local(
+                hii_local.to(torch.float32),
+                W_local.to(torch.float32),
+                matvec32,
+                bounds,
+                n=n,
+                context=context,
+                max_iters=1000,
+                block_size=block_size,
+                eps=1e-6,
+                n_roots=1,
+                seed_salt=5,
+            )
+            assert vector32.dtype == torch.float32, rank
+            assert abs(energy32 - float(exact[0])) < 1e-4, (rank, energy32, float(exact[0]))
+            assert info32["converged"], rank
         if rank == 0:
             Path(out_file).write_text("ok")
     finally:
@@ -405,7 +412,7 @@ def _local_davidson_worker(rank: int, world_size: int, init_file: str, out_file:
 
 
 def test_local_davidson_matches_exact_spectrum(tmp_path: Path) -> None:
-    """n_roots 1/2, block_size 3..6, fp64 1e-8 and one fp32 run at 1e-4."""
+    """Single-root size two and multi-root sizes 3..6 converge against the exact spectrum."""
     _skip_without_gloo()
     _run_spawned(_local_davidson_worker, 2, tmp_path, "local_davidson")
 
