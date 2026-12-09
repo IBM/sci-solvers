@@ -3606,6 +3606,37 @@ def _cgs2(vector: Tensor, basis: Tensor, reduce: Callable[[Tensor], Tensor]) -> 
     return vector
 
 
+_PRECONDITION_WORKSPACE_BYTES = 64 << 20
+
+
+def _precondition_local(target: Tensor, energy: Tensor, diag: Tensor, eps_reg: float) -> Tensor:
+    """Bound denominator/mask temporaries while preserving the correction arithmetic.
+
+    A local vector above 64 MiB uses chunks whose denominator, mask and
+    regularization intermediates fit within 64 MiB. Smaller vectors keep
+    the eager path. The returned correction still owns one full vector;
+    no values are moved between devices or ranks.
+    """
+    energy = energy.to(target.dtype)
+    if target.numel() * target.element_size() <= _PRECONDITION_WORKSPACE_BYTES:
+        denominator = energy - diag
+        small = (denominator.abs() <= eps_reg).to(target.dtype)
+        denominator = denominator - eps_reg * small
+        return target / denominator
+
+    correction = torch.empty_like(target)
+    # Four dtype-sized intermediates plus a boolean comparison per entry.
+    chunk = max(1, _PRECONDITION_WORKSPACE_BYTES // (4 * target.element_size() + 1))
+    for start in range(0, target.numel(), chunk):
+        stop = min(start + chunk, target.numel())
+        denominator = energy - diag[start:stop]
+        small = (denominator.abs() <= eps_reg).to(target.dtype)
+        denominator = denominator - eps_reg * small
+        torch.div(target[start:stop], denominator, out=correction[start:stop])
+        del denominator, small
+    return correction
+
+
 def _eigh_broadcast(projection: Tensor, context: DistributedContext) -> tuple[Tensor, Tensor]:
     """Diagonalize in fp64 and broadcast rank 0's eigenpairs.
 
@@ -4049,11 +4080,7 @@ def _solve_local_core(
         target = residuals[k_target]
         if float(residual_norm) > 0:
             target = target / residual_norm
-        denominator = energies_full[k_target].to(dtype) - diag
-        small = (denominator.abs() <= eps_reg).to(dtype)
-        denominator = denominator - eps_reg * small
-        next_vec = target / denominator
-        del denominator, small
+        next_vec = _precondition_local(target, energies_full[k_target], diag, eps_reg)
 
         basis = C[:d]
         candidate: Optional[Tensor] = None
@@ -4228,11 +4255,7 @@ def _davidson_single_local(
                 converged = True
                 break
             if ib < block_size - 1:
-                denominator = energy.to(dtype) - diag
-                small = (denominator.abs() <= eps_reg).to(dtype)
-                denominator = denominator - eps_reg * small
-                next_vec = residual / denominator
-                del denominator, small
+                next_vec = _precondition_local(residual, energy, diag, eps_reg)
                 basis = C[: ib + 1]
                 candidate: Optional[Tensor] = None
                 breakdown = True

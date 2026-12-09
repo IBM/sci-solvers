@@ -438,6 +438,93 @@ def _allocating_cgs2(
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_preconditioner_preserves_regularization_and_bounds_workspace(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, strided: bool, chunked: bool
+) -> None:
+    """Preserve small-denominator signs, complex values and borrowed inputs exactly."""
+    count = 29
+    generator = torch.Generator().manual_seed(139)
+    storage = torch.randn(count * (2 if strided else 1), dtype=dtype, generator=generator)
+    target = storage[::2] if strided else storage
+    energy = torch.tensor(0.5, dtype=torch.float64)
+    diag = torch.linspace(-1.0, 2.0, count, dtype=dtype)
+    eps_reg = 1e-7
+    diag[:7] = energy.to(dtype) - torch.tensor(
+        [0.0, eps_reg, -eps_reg, eps_reg / 2, -eps_reg / 2, 2 * eps_reg, -2 * eps_reg],
+        dtype=dtype,
+    )
+    if dtype.is_complex:
+        diag[7:10] += torch.tensor([0.5e-7j, -1e-7j, 2e-7j], dtype=dtype)
+    original_target, original_diag = target.clone(), diag.clone()
+    denominator = energy.to(dtype) - diag
+    small = (denominator.abs() <= eps_reg).to(dtype)
+    expected = target / (denominator - eps_reg * small)
+    workspace = (4 * target.element_size() + 1) * 3 if chunked else 1 << 20
+    monkeypatch.setattr(davidson, "_PRECONDITION_WORKSPACE_BYTES", workspace)
+    sizes = []
+    absolute = torch.Tensor.abs
+
+    def checked_abs(vector: torch.Tensor) -> torch.Tensor:
+        sizes.append(vector.numel())
+        return absolute(vector)
+
+    with patch.object(torch.Tensor, "abs", checked_abs):
+        actual = davidson._precondition_local(target, energy, diag, eps_reg)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    assert torch.equal(target, original_target) and torch.equal(diag, original_diag)
+    assert sizes and max(sizes) == (3 if chunked else count)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("n_roots", [1, 2])
+def test_chunked_preconditioner_preserves_davidson_convergence(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, n_roots: int
+) -> None:
+    """Match complete real/complex solves, including two-slot single-root restarts."""
+    count = 8
+    generator = torch.Generator().manual_seed(149)
+    diagonal = torch.arange(1, count + 1, dtype=dtype.to_real())
+    hamiltonian = torch.diag(diagonal).to(dtype)
+    coupling = 0.05j if dtype.is_complex else 0.05
+    for i in range(count - 1):
+        hamiltonian[i, i + 1] = coupling
+        hamiltonian[i + 1, i] = hamiltonian[i, i + 1].conj()
+    guess = torch.eye(count, dtype=dtype)[:, :n_roots] + 0.01 * torch.randn(
+        count, n_roots, dtype=dtype, generator=generator
+    )
+    seed = torch.linalg.qr(guess)[0].mT
+    eps = 2e-5 if dtype.to_real() == torch.float32 else 1e-9
+
+    def solve(workspace: int) -> tuple:
+        monkeypatch.setattr(davidson, "_PRECONDITION_WORKSPACE_BYTES", workspace)
+        return davidson._solve_local_core(
+            diagonal,
+            seed,
+            lambda vector: hamiltonian @ vector,
+            n_roots=n_roots,
+            block_size=2 if n_roots == 1 else 5,
+            max_iters=200,
+            eps=eps,
+            de_tol=None,
+            project_fn=None,
+            reduce=lambda x: x,
+            context=davidson.DistributedContext(0, 1, "gloo", torch.device("cpu")),
+            verbose=False,
+        )
+
+    reference, actual = solve(1 << 20), solve(4 * dtype.itemsize + 1)
+    assert reference[2]["converged"] and actual[2]["converged"]
+    assert actual[2]["history"] == reference[2]["history"]
+    assert actual[2]["n_matvecs"] == reference[2]["n_matvecs"]
+    assert torch.equal(actual[0], reference[0]) and torch.equal(actual[1], reference[1])
+    torch.testing.assert_close(
+        actual[0], torch.linalg.eigvalsh(hamiltonian)[:n_roots].to(torch.float64), rtol=0, atol=eps
+    )
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
 def test_cgs2_reuses_owned_vector(dtype: torch.dtype, strided: bool) -> None:
     """Keep both reductions, complex conjugation and basis contents unchanged."""
     generator = torch.Generator().manual_seed(71)
@@ -486,6 +573,9 @@ def test_owned_corrections_preserve_davidson(
     eps = 2e-5 if dtype.to_real() == torch.float32 else 1e-9
 
     def solve(allocate: bool) -> tuple:
+        monkeypatch.setattr(
+            davidson, "_PRECONDITION_WORKSPACE_BYTES", 1 << 20 if allocate else 4 * dtype.itemsize + 1
+        )
         calls = 0
 
         def cgs2(vector: torch.Tensor, basis: torch.Tensor, reduce: Callable) -> torch.Tensor:
