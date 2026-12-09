@@ -1943,7 +1943,10 @@ def test_initial_ritz_storage_is_deferred(dtype: torch.dtype, n_roots: int) -> N
     allocations = []
     calls = 0
     zeros, zeros_like, empty, empty_like = (
-        torch.zeros, torch.zeros_like, torch.empty, torch.empty_like
+        torch.zeros,
+        torch.zeros_like,
+        torch.empty,
+        torch.empty_like,
     )
 
     def tracked(factory: Callable) -> Callable:
@@ -1951,6 +1954,7 @@ def test_initial_ritz_storage_is_deferred(dtype: torch.dtype, n_roots: int) -> N
             result = factory(*args, **kwargs)
             allocations.append(result.shape)
             return result
+
         return allocate
 
     def matvec(vector: torch.Tensor) -> torch.Tensor:
@@ -1967,8 +1971,16 @@ def test_initial_ritz_storage_is_deferred(dtype: torch.dtype, n_roots: int) -> N
         patch.object(torch, "empty_like", tracked(empty_like)),
     ):
         energies, vectors, info = davidson._solve_local_core(
-            diagonal, seed, matvec, n_roots=n_roots, block_size=4, max_iters=10,
-            eps=1e-5, de_tol=None, project_fn=None, reduce=lambda x: x,
+            diagonal,
+            seed,
+            matvec,
+            n_roots=n_roots,
+            block_size=4,
+            max_iters=10,
+            eps=1e-5,
+            de_tol=None,
+            project_fn=None,
+            reduce=lambda x: x,
             context=davidson.DistributedContext(0, 1, "gloo", torch.device("cpu")),
             verbose=False,
         )
@@ -2032,3 +2044,144 @@ def test_bounded_slab_filter_full_matvec_gloo(complex_values: bool, tmp_path: Pa
     if not (dist.is_available() and dist.is_gloo_available()):
         pytest.skip("gloo is required")
     _run_spawned(_bounded_filter_tile_worker, 4, (complex_values,), tmp_path, "bounded_filter")
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_release_receive_buffers_preserves_plan(dtype: torch.dtype) -> None:
+    """Release values and their key while leaving routing metadata available for reuse."""
+    exchange = SimpleNamespace(
+        _buffers=[torch.empty(3, dtype=dtype), torch.empty(5, dtype=dtype)],
+        _buffer_key=(dtype, torch.device("cpu")),
+        needed=[torch.arange(3)],
+    )
+    refs = [weakref.ref(buffer) for buffer in exchange._buffers]
+    plan = exchange.needed
+    operator = object.__new__(dpt.LocalPairTileOperator)
+    operator._exchange = exchange
+    assert operator.release_receive_buffers() == 8 * torch.empty(0, dtype=dtype).element_size()
+    assert all(ref() is None for ref in refs)
+    assert exchange._buffers is None and exchange._buffer_key is None
+    assert exchange.needed is plan
+    assert operator.release_receive_buffers() == 0
+
+
+def _rebuild_receive_worker(
+    rank: int,
+    world_size: int,
+    complex_values: bool,
+    serial: bool,
+    init_file: str,
+    out_file: str,
+) -> None:
+    """A second matvec rebuilds released buffers collectively using a changing vector."""
+    original = dpt.LocalPairTileOperator.__call__
+
+    def checked(operator: dpt.LocalPairTileOperator, vector: torch.Tensor) -> torch.Tensor:
+        result = original(operator, vector)
+        refs = [weakref.ref(buffer) for buffer in operator._exchange._buffers]
+        plan = operator._exchange.needed
+        assert operator.release_receive_buffers() > 0
+        assert all(ref() is None for ref in refs)
+        repeated = original(operator, vector * 2)
+        assert operator._exchange.needed is plan
+        assert operator._exchange._buffers is not None
+        torch.testing.assert_close(repeated, 2 * result, rtol=1e-12, atol=1e-12)
+        return result
+
+    with (
+        patch.object(dpt.LocalPairTileOperator, "__call__", checked),
+        patch.object(
+            dpt.StagedPairExchange, "_single_buffer_required", return_value=serial and rank == 0
+        ),
+    ):
+        _tile_operator_worker(rank, world_size, complex_values, init_file, out_file)
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+@pytest.mark.parametrize("serial", [False, True])
+def test_released_receive_buffers_rebuild_gloo(
+    complex_values: bool, serial: bool, tmp_path: Path
+) -> None:
+    """Real/complex four-rank matvecs retain correctness after either schedule releases values."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("gloo is required")
+    _run_spawned(_rebuild_receive_worker, 4, (complex_values, serial), tmp_path, "rebuild_receive")
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+@pytest.mark.parametrize("n_roots", [1, 2])
+def test_receive_buffers_release_before_connectivity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, complex_values: bool, n_roots: int
+) -> None:
+    """Release staged values before the exact component check without changing solver energies."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("gloo is required")
+    h1, eri, strings = _synthetic_h4()
+    if complex_values:
+        h1 = h1.astype(np.complex128)
+        h1[0, 1] += 0.02j
+        h1[1, 0] -= 0.02j
+    basis = [(np.repeat(strings, len(strings)), np.tile(strings, len(strings)))]
+    kwargs = dict(
+        device="cpu",
+        mode="gdb",
+        matvec_impl="torch",
+        n_roots=n_roots,
+        dtype=torch.complex128 if complex_values else torch.float64,
+        apply_ab_projection=False,
+        davidson_block_size=8,
+        davidson_tolerance=1e-8,
+        max_davidson_iters=100,
+        gdb_kwargs={"block_matvec": "on"},
+        verbose=False,
+    )
+    reference = make_torch_sci_solver(**kwargs)(basis, h1, eri, 4, (2, 2))
+    engine = make_torch_sci_solver(**kwargs)
+    engine._distributed_ctx = DistributedContext(
+        rank=0,
+        world_size=1,
+        backend="gloo",
+        device=torch.device("cpu"),
+        matvec="local",
+        tile=(1, 1),
+    )
+    engine._inside_distributed = True
+    operators = []
+    refs = []
+    checked = False
+    constructor = dpt.LocalPairTileOperator
+    run = engine._run_davidson_distributed_local
+    components = engine._pair_blocks
+
+    def capture(*args: Any, **kw: Any) -> dpt.LocalPairTileOperator:
+        operator = constructor(*args, **kw)
+        operators.append(operator)
+        return operator
+
+    def seed_buffers(*args: Any, **kw: Any) -> Any:
+        result = run(*args, **kw)
+        exchange = operators[-1]._exchange
+        exchange._buffers = [torch.empty(3), torch.empty(7)]
+        exchange._buffer_key = (torch.float32, torch.device("cpu"))
+        refs.extend(weakref.ref(buffer) for buffer in exchange._buffers)
+        return result
+
+    def check_components(*args: Any, **kw: Any) -> Any:
+        nonlocal checked
+        assert refs and all(ref() is None for ref in refs)
+        assert operators[-1]._exchange._buffers is None
+        checked = True
+        return components(*args, **kw)
+
+    monkeypatch.setattr(dpt, "LocalPairTileOperator", capture)
+    monkeypatch.setattr(engine, "_run_davidson_distributed_local", seed_buffers)
+    monkeypatch.setattr(engine, "_pair_blocks", check_components)
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
+    try:
+        actual = engine(basis, h1, eri, 4, (2, 2))
+        assert checked
+        assert [root.energy for root in actual[0].states] == pytest.approx(
+            [root.energy for root in reference[0].states], abs=1e-8
+        )
+    finally:
+        dist.destroy_process_group()

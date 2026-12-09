@@ -11115,6 +11115,14 @@ class TorchSCISolver:
         # basis that fits in one block is diagonalized densely, whole. The blocks
         # of a masked superset come from the caller's pair list.
         blocks = None
+        if local_gdb and tiled:
+            assert local_operator is not None
+            released = local_operator.release_receive_buffers()
+            if released and dev.type == "cuda":
+                # Connectivity needs no staged amplitudes. Return their unused
+                # storage to CUDA here; other component solves rebuild it lazily.
+                with torch.cuda.device(dev):
+                    torch.cuda.empty_cache()
         if local_gdb or n_pairs > chosen_nb:
             swap = None
             if project_fn is not None and superset_active is None and structural_spec is None:

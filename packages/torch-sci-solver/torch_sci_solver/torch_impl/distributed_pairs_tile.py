@@ -1645,6 +1645,18 @@ class LocalPairTileOperator:
                 )
             del values_2d, values
 
+    def release_receive_buffers(self) -> int:
+        """Release staged values between completed matvecs, retaining the exchange plan.
+
+        The next matvec recreates the buffers and selects its memory schedule
+        collectively. Return the released allocation size in bytes.
+        """
+        buffers = self._exchange._buffers
+        released = sum(buffer.numel() * buffer.element_size() for buffer in buffers or ())
+        self._exchange._buffers = None
+        self._exchange._buffer_key = None
+        return released
+
     def __call__(self, x_local: Tensor) -> Tensor:
         """Return this rank's owned output block ``H @ x``.
 
