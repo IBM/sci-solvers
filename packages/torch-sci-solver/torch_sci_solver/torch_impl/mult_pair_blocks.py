@@ -101,7 +101,7 @@ SPDX-License-Identifier: Apache-2.0
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 import torch
 from torch import Tensor
@@ -148,6 +148,10 @@ _BYTES_PER_AB_BLOCK_ENTRY = 512
 # (excitation × spectator) tensors per entry, so the caller's entry cap is
 # floored by the byte budget here too.
 _BYTES_PER_SAME_SPIN_BLOCK_ENTRY = 512
+
+# Filter large move tables before lifting their spectator products. Small tables
+# keep one filter call; larger ones bound masks, rebasing and copied labels.
+_SLAB_MOVE_FILTER_BYTES = 64 << 20
 
 # Measured peak bytes per surviving move that the product kernels allocate for
 # their integral vectors and per-excitation grids before the tile loop: about
@@ -1837,32 +1841,32 @@ def add_same_spin_slab(
                 )
                 if moves is None:
                     continue
-                moves = _slab_moves(moves, row_offset, src_stop)
-                if moves is None:
-                    continue
-                bra_chunk, ket, cr_inv, an_inv = moves
-                bra = start + bra_chunk - frag.row_start
-                cr, an = an_inv, cr_inv
-                n_moves = int(bra.numel())
-                for m0 in range(0, n_moves, survivor_single):
-                    m1 = min(m0 + survivor_single, n_moves)
-                    _single_chunk(
-                        _apply_alpha_single_chunk_fast,
-                        out,
-                        T,
-                        adets,
-                        bdets,
-                        n_orb,
-                        integrals,
-                        bra_alpha_per_exc=bra[m0:m1],
-                        ket_alpha_per_exc=ket[m0:m1],
-                        cr=cr[m0:m1],
-                        an=an[m0:m1],
-                        M_a=frag.n_rows,
-                        M_b=frag.n_cols,
-                        chunk_size=chunk,
-                        triton_matvec=triton_matvec,
-                    )
+                move_slabs = _slab_move_chunks(moves, row_offset, src_stop)
+                del moves
+                for moves_slab in move_slabs:
+                    bra_chunk, ket, cr_inv, an_inv = moves_slab
+                    bra = start + bra_chunk - frag.row_start
+                    cr, an = an_inv, cr_inv
+                    n_moves = int(bra.numel())
+                    for m0 in range(0, n_moves, survivor_single):
+                        m1 = min(m0 + survivor_single, n_moves)
+                        _single_chunk(
+                            _apply_alpha_single_chunk_fast,
+                            out,
+                            T,
+                            adets,
+                            bdets,
+                            n_orb,
+                            integrals,
+                            bra_alpha_per_exc=bra[m0:m1],
+                            ket_alpha_per_exc=ket[m0:m1],
+                            cr=cr[m0:m1],
+                            an=an[m0:m1],
+                            M_a=frag.n_rows,
+                            M_b=frag.n_cols,
+                            chunk_size=chunk,
+                            triton_matvec=triton_matvec,
+                        )
 
         if double_a > 0:
             for start in range(frag.row_start, frag.row_stop, enum_double_a):
@@ -1881,35 +1885,35 @@ def add_same_spin_slab(
                 )
                 if moves_d is None:
                     continue
-                moves_d = _slab_moves(moves_d, row_offset, src_stop)
-                if moves_d is None:
-                    continue
-                bra_chunk, ket, cr0_inv, cr1_inv, an0_inv, an1_inv = moves_d
-                r_dst = start + bra_chunk - frag.row_start
-                cr0, cr1 = an0_inv, an1_inv
-                an0, an1 = cr0_inv, cr1_inv
-                n_moves = int(r_dst.numel())
-                for m0 in range(0, n_moves, survivor_double):
-                    m1 = min(m0 + survivor_double, n_moves)
-                    _apply_same_spin_double(
-                        out,
-                        T,
-                        adets,
-                        bdets,
-                        n_orb,
-                        integrals,
-                        is_alpha=True,
-                        bra=r_dst[m0:m1],
-                        ket=ket[m0:m1],
-                        cr0=cr0[m0:m1],
-                        cr1=cr1[m0:m1],
-                        an0=an0[m0:m1],
-                        an1=an1[m0:m1],
-                        M_a=frag.n_rows,
-                        M_b=frag.n_cols,
-                        chunk_size=chunk,
-                        triton_matvec=triton_matvec,
-                    )
+                move_slabs = _slab_move_chunks(moves_d, row_offset, src_stop)
+                del moves_d
+                for moves_d_slab in move_slabs:
+                    bra_chunk, ket, cr0_inv, cr1_inv, an0_inv, an1_inv = moves_d_slab
+                    r_dst = start + bra_chunk - frag.row_start
+                    cr0, cr1 = an0_inv, an1_inv
+                    an0, an1 = cr0_inv, cr1_inv
+                    n_moves = int(r_dst.numel())
+                    for m0 in range(0, n_moves, survivor_double):
+                        m1 = min(m0 + survivor_double, n_moves)
+                        _apply_same_spin_double(
+                            out,
+                            T,
+                            adets,
+                            bdets,
+                            n_orb,
+                            integrals,
+                            is_alpha=True,
+                            bra=r_dst[m0:m1],
+                            ket=ket[m0:m1],
+                            cr0=cr0[m0:m1],
+                            cr1=cr1[m0:m1],
+                            an0=an0[m0:m1],
+                            an1=an1[m0:m1],
+                            M_a=frag.n_rows,
+                            M_b=frag.n_cols,
+                            chunk_size=chunk,
+                            triton_matvec=triton_matvec,
+                        )
     else:
         # ---- β channels: the source slab is a β-column slab -----------------
         n_src_cols = int(T.numel()) // frag.n_rows
@@ -1933,33 +1937,33 @@ def add_same_spin_slab(
                 )
                 if moves is None:
                     continue
-                moves = _slab_moves(moves, col_offset, src_stop)
-                if moves is None:
-                    continue
-                bra_chunk, ket, cr_inv, an_inv = moves
-                r_dst = start + bra_chunk - frag.col_start
-                cr, an = an_inv, cr_inv
-                n_moves = int(r_dst.numel())
-                for m0 in range(0, n_moves, survivor_single):
-                    m1 = min(m0 + survivor_single, n_moves)
-                    _single_chunk(
-                        _apply_beta_single_chunk_fast,
-                        out,
-                        T,
-                        adets,
-                        bdets,
-                        n_orb,
-                        integrals,
-                        bra_beta_per_exc=r_dst[m0:m1],
-                        ket_beta_per_exc=ket[m0:m1],
-                        cr=cr[m0:m1],
-                        an=an[m0:m1],
-                        M_a=frag.n_rows,
-                        M_b=frag.n_cols,
-                        chunk_size=chunk,
-                        T_stride=n_src_cols,
-                        triton_matvec=triton_matvec,
-                    )
+                move_slabs = _slab_move_chunks(moves, col_offset, src_stop)
+                del moves
+                for moves_slab in move_slabs:
+                    bra_chunk, ket, cr_inv, an_inv = moves_slab
+                    r_dst = start + bra_chunk - frag.col_start
+                    cr, an = an_inv, cr_inv
+                    n_moves = int(r_dst.numel())
+                    for m0 in range(0, n_moves, survivor_single):
+                        m1 = min(m0 + survivor_single, n_moves)
+                        _single_chunk(
+                            _apply_beta_single_chunk_fast,
+                            out,
+                            T,
+                            adets,
+                            bdets,
+                            n_orb,
+                            integrals,
+                            bra_beta_per_exc=r_dst[m0:m1],
+                            ket_beta_per_exc=ket[m0:m1],
+                            cr=cr[m0:m1],
+                            an=an[m0:m1],
+                            M_a=frag.n_rows,
+                            M_b=frag.n_cols,
+                            chunk_size=chunk,
+                            T_stride=n_src_cols,
+                            triton_matvec=triton_matvec,
+                        )
 
         if double_b > 0:
             for start in range(frag.col_start, frag.col_stop, enum_double_b):
@@ -1978,38 +1982,62 @@ def add_same_spin_slab(
                 )
                 if moves_d is None:
                     continue
-                moves_d = _slab_moves(moves_d, col_offset, src_stop)
-                if moves_d is None:
-                    continue
-                bra_chunk, ket, cr0_inv, cr1_inv, an0_inv, an1_inv = moves_d
-                r_dst = start + bra_chunk - frag.col_start
-                cr0, cr1 = an0_inv, an1_inv
-                an0, an1 = cr0_inv, cr1_inv
-                n_moves = int(r_dst.numel())
-                for m0 in range(0, n_moves, survivor_double):
-                    m1 = min(m0 + survivor_double, n_moves)
-                    _apply_same_spin_double(
-                        out,
-                        T,
-                        adets,
-                        bdets,
-                        n_orb,
-                        integrals,
-                        is_alpha=False,
-                        bra=r_dst[m0:m1],
-                        ket=ket[m0:m1],
-                        cr0=cr0[m0:m1],
-                        cr1=cr1[m0:m1],
-                        an0=an0[m0:m1],
-                        an1=an1[m0:m1],
-                        M_a=frag.n_rows,
-                        M_b=frag.n_cols,
-                        chunk_size=chunk,
-                        T_stride=n_src_cols,
-                        triton_matvec=triton_matvec,
-                    )
+                move_slabs = _slab_move_chunks(moves_d, col_offset, src_stop)
+                del moves_d
+                for moves_d_slab in move_slabs:
+                    bra_chunk, ket, cr0_inv, cr1_inv, an0_inv, an1_inv = moves_d_slab
+                    r_dst = start + bra_chunk - frag.col_start
+                    cr0, cr1 = an0_inv, an1_inv
+                    an0, an1 = cr0_inv, cr1_inv
+                    n_moves = int(r_dst.numel())
+                    for m0 in range(0, n_moves, survivor_double):
+                        m1 = min(m0 + survivor_double, n_moves)
+                        _apply_same_spin_double(
+                            out,
+                            T,
+                            adets,
+                            bdets,
+                            n_orb,
+                            integrals,
+                            is_alpha=False,
+                            bra=r_dst[m0:m1],
+                            ket=ket[m0:m1],
+                            cr0=cr0[m0:m1],
+                            cr1=cr1[m0:m1],
+                            an0=an0[m0:m1],
+                            an1=an1[m0:m1],
+                            M_a=frag.n_rows,
+                            M_b=frag.n_cols,
+                            chunk_size=chunk,
+                            T_stride=n_src_cols,
+                            triton_matvec=triton_matvec,
+                        )
 
     Wb.add_(out)
+
+
+def _slab_move_chunks(
+    moves: tuple[Tensor, ...], offset: int, stop: int
+) -> Iterator[tuple[Tensor, ...]]:
+    """Yield source-slab survivors in original order with bounded filter workspace."""
+    # Include two comparison masks and a rebased ket array in the byte estimate.
+    entry_bytes = 2 + moves[1].element_size() + sum(m.element_size() for m in moves)
+    count = moves[1].numel()
+    batch = max(1, _SLAB_MOVE_FILTER_BYTES // entry_bytes)
+    if count <= batch:
+        # Eager filtering lets the caller release the unfiltered table before
+        # applying small-table kernels, preserving their original memory peak.
+        filtered = _slab_moves(moves, offset, stop)
+        return iter(()) if filtered is None else iter((filtered,))
+
+    def batches() -> Iterator[tuple[Tensor, ...]]:
+        for start in range(0, count, batch):
+            filtered = _slab_moves(tuple(m[start : start + batch] for m in moves), offset, stop)
+            if filtered is not None:
+                yield filtered
+            del filtered
+
+    return batches()
 
 
 def _slab_moves(

@@ -1931,3 +1931,104 @@ def test_ab_slab_releases_previous_chunk_before_next_factors(
         )
     assert calls > 1 and all(ref() is None for ref in refs)
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("n_roots", [1, 2])
+def test_initial_ritz_storage_is_deferred(dtype: torch.dtype, n_roots: int) -> None:
+    """Real/complex multi-root seeds converge without allocating unused initial Ritz blocks."""
+    count = 8
+    diagonal = torch.arange(1, count + 1, dtype=dtype.to_real())
+    seed = torch.eye(count, dtype=dtype)[:n_roots]
+    allocations = []
+    calls = 0
+    zeros, zeros_like, empty, empty_like = (
+        torch.zeros, torch.zeros_like, torch.empty, torch.empty_like
+    )
+
+    def tracked(factory: Callable) -> Callable:
+        def allocate(*args: Any, **kwargs: Any) -> torch.Tensor:
+            result = factory(*args, **kwargs)
+            allocations.append(result.shape)
+            return result
+        return allocate
+
+    def matvec(vector: torch.Tensor) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        if calls <= n_roots:
+            assert (n_roots, count) not in allocations
+        return diagonal * vector
+
+    with (
+        patch.object(torch, "zeros", tracked(zeros)),
+        patch.object(torch, "zeros_like", tracked(zeros_like)),
+        patch.object(torch, "empty", tracked(empty)),
+        patch.object(torch, "empty_like", tracked(empty_like)),
+    ):
+        energies, vectors, info = davidson._solve_local_core(
+            diagonal, seed, matvec, n_roots=n_roots, block_size=4, max_iters=10,
+            eps=1e-5, de_tol=None, project_fn=None, reduce=lambda x: x,
+            context=davidson.DistributedContext(0, 1, "gloo", torch.device("cpu")),
+            verbose=False,
+        )
+    assert info["converged"] and info["n_matvecs"] == n_roots
+    torch.testing.assert_close(energies, diagonal[:n_roots].to(torch.float64))
+    torch.testing.assert_close(vectors.abs(), seed.abs())
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("width", [4, 6])
+@pytest.mark.parametrize("offset,stop", [(0, 31), (7, 24), (40, 50)])
+def test_slab_filter_batches_preserve_order_and_bound_workspace(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, width: int, offset: int, stop: int
+) -> None:
+    """Bound singles/doubles masks and copies while preserving every survivor and label."""
+    moves = tuple((torch.arange(31) + i).to(dtype) for i in range(width))
+    originals = tuple(m.clone() for m in moves)
+    reference = mult_pair_blocks._slab_moves(moves, offset, stop)
+    monkeypatch.setattr(mult_pair_blocks, "_SLAB_MOVE_FILTER_BYTES", 128)
+    filter_moves = mult_pair_blocks._slab_moves
+    counts = []
+
+    def checked(table: tuple[torch.Tensor, ...], lo: int, hi: int) -> Any:
+        counts.append(table[0].numel())
+        return filter_moves(table, lo, hi)
+
+    monkeypatch.setattr(mult_pair_blocks, "_slab_moves", checked)
+    chunks = list(mult_pair_blocks._slab_move_chunks(moves, offset, stop))
+    entry_bytes = 2 + moves[1].element_size() + sum(m.element_size() for m in moves)
+    assert max(counts) * entry_bytes <= 128
+    if reference is None:
+        assert not chunks
+    else:
+        for i, expected in enumerate(reference):
+            assert torch.equal(torch.cat([chunk[i] for chunk in chunks]), expected)
+    for actual, original in zip(moves, originals):
+        assert torch.equal(actual, original)
+
+
+def test_small_slab_filter_releases_unfiltered_table() -> None:
+    """Small workloads retain no raw table in the iterator while applying survivors."""
+    moves = tuple(torch.arange(10) + i for i in range(4))
+    refs = [weakref.ref(m) for m in moves]
+    chunks = mult_pair_blocks._slab_move_chunks(moves, 3, 7)
+    del moves
+    assert all(ref() is None for ref in refs)
+    assert len(list(chunks)) == 1
+
+
+def _bounded_filter_tile_worker(
+    rank: int, world_size: int, complex_values: bool, init_file: str, out_file: str
+) -> None:
+    """Force multiple filter batches in the four-rank Hamiltonian reference check."""
+    with patch.object(mult_pair_blocks, "_SLAB_MOVE_FILTER_BYTES", 128):
+        _tile_operator_worker(rank, world_size, complex_values, init_file, out_file)
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_bounded_slab_filter_full_matvec_gloo(complex_values: bool, tmp_path: Path) -> None:
+    """Both spin channels preserve the full-space real/complex matvec across bounded batches."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("gloo is required")
+    _run_spawned(_bounded_filter_tile_worker, 4, (complex_values,), tmp_path, "bounded_filter")

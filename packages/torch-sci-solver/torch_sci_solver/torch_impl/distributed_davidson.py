@@ -3846,8 +3846,9 @@ def _solve_local_core(
     best_residual = float("inf")
     best_history: list[float] = []
     stagnated = False
-    ritz_vectors = torch.zeros((n_roots, N_local), dtype=dtype, device=device)
-    ritz_products = torch.zeros_like(ritz_vectors)
+    # The first eigendecomposition supplies both arrays
+    ritz_vectors = torch.empty((0, N_local), dtype=dtype, device=device)
+    ritz_products = torch.empty_like(ritz_vectors)
     start_it = 0
     max_residual = float("inf")
 
