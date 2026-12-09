@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 import torch_sci_solver.torch_impl.distributed_pairs_tile as dpt
 from test_distributed_pairs import _init_gloo, _init_vector_worker, _run_spawned
+from test_distributed_pairs_tile import _FullVectorExchange
 from test_distributed_solver import _synthetic_h4
 from test_mult_pair_blocks import _complex_integrals, _real_integrals
 from test_pair_blocks import _full_product, _tier_blocks
@@ -1524,11 +1525,135 @@ def test_small_pair_membership_retains_original_check(monkeypatch: pytest.Monkey
 # Tiled matvec buffer lifetimes
 
 
+@pytest.mark.parametrize("layout", ["stored", "compact", "row", "column"])
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_tile_rectangles_release_before_next_gather_and_diagonal(
+@pytest.mark.parametrize("stage", [0, 1])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_bounded_rectangle_gather_preserves_values_and_limits_indices(
+    monkeypatch: pytest.MonkeyPatch, layout: str, dtype: torch.dtype, stage: int, device: str
+) -> None:
+    """Flat batches cross rows without copying a whole grid or changing complex amplitudes."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    alpha = torch.arange(5, device=device)
+    beta = torch.arange(6, device=device)
+    base = 100 if layout == "compact" else 2**33
+    grid = base + (alpha[:, None] * 6 + beta[None, :]) * 3
+    if layout in ("stored", "compact"):
+        group = pair_blocks._Group(
+            alpha,
+            beta,
+            pair_idx=grid.flatten().to(torch.int32 if layout == "compact" else torch.int64),
+        )
+    elif layout == "row":
+        group = pair_blocks._Group(alpha, beta * 3, row_base=base + alpha * 18)
+    else:
+        group = pair_blocks._Group(
+            alpha, beta, col_base=base + beta * 3, col_stride=torch.full_like(beta, 18)
+        )
+    rect = dpt._ByBetaRect(0, 1, 5, 1, 6, (), ())
+    order = grid.flatten()
+    tile = _lookup_tile(order)
+    operator = object.__new__(dpt.LocalPairTileOperator)
+    operator.bounds = tile
+    operator._needed_stages = [order.cpu(), order.cpu()]
+    source = torch.randn(order.numel(), dtype=dtype, device=device)
+    expected = source.reshape(5, 6)[1:5, 1:6].flatten()
+    # Five columns exceed the batch cap, exercising partial rows and a tail.
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_MIN_BYTES", 0)
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_CHUNK_ELEMENTS", 3)
+    calls: list[int] = []
+    original = dpt._rect_pair_index_chunk
+
+    def chunk(*args: Any) -> torch.Tensor:
+        indices = original(*args)
+        calls.append(indices.numel())
+        assert indices.numel() <= 3
+        return indices
+
+    def forbidden(*_args: Any) -> torch.Tensor:
+        raise AssertionError("bounded gather materialised the whole rectangle")
+
+    monkeypatch.setattr(dpt, "_rect_pair_index_chunk", chunk)
+    monkeypatch.setattr(dpt, "_rect_pair_index", forbidden)
+    actual = operator._rect_values(stage, source, source, group, rect)
+    assert actual.is_contiguous() and actual.dtype == dtype
+    assert torch.equal(actual, expected)
+    assert sum(calls) == expected.numel() and calls[-1] == 2
+
+
+@pytest.mark.parametrize("missing", [0, 4, 5])
+def test_bounded_rectangle_gather_rejects_foreign_indices(
+    monkeypatch: pytest.MonkeyPatch, missing: int
+) -> None:
+    """Preserve exact membership errors for absent IDs and the final out-of-range ID."""
+    group = pair_blocks._Group(torch.arange(2), torch.arange(3), pair_idx=torch.arange(6))
+    order = torch.tensor([i for i in range(6) if i != missing])
+    operator = object.__new__(dpt.LocalPairTileOperator)
+    operator.bounds = _lookup_tile(order)
+    source = torch.ones(order.numel())
+    rect = dpt._ByBetaRect(0, 0, 2, 0, 3, (), ())
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_MIN_BYTES", 0)
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_CHUNK_ELEMENTS", 2)
+    with pytest.raises(ValueError, match="global pair index outside this tile"):
+        operator._rect_values(0, source, source, group, rect)
+
+
+def test_small_rectangle_gather_retains_original_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The inclusive workspace cutoff keeps the original gather, including empty rectangles."""
+    group = pair_blocks._Group(torch.arange(2), torch.arange(3), pair_idx=torch.arange(6))
+    operator = object.__new__(dpt.LocalPairTileOperator)
+    operator.bounds = _lookup_tile(torch.arange(6))
+    source = torch.arange(6, dtype=torch.float32)
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_MIN_BYTES", 6 * 16)
+
+    def forbidden(*_args: Any) -> torch.Tensor:
+        raise AssertionError("small rectangle used bounded gathering")
+
+    monkeypatch.setattr(operator, "_rect_values_bounded", forbidden)
+    for stop in (0, 2):
+        rect = dpt._ByBetaRect(0, 0, stop, 0, 3, (), ())
+        assert torch.equal(
+            operator._rect_values(0, source, source, group, rect), source[: stop * 3]
+        )
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_bounded_rectangles_tiled_matvec_matches_reference(
     monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
 ) -> None:
+    """Local and remote rectangle batches preserve every rank's real or complex matvec."""
+    basis = _tier_blocks(6, 3, 2)
+    helpers = generate_pair_helpers(basis, 6, block_matvec="on", use_triton=False)
+    integrals = _complex_integrals(6) if dtype.is_complex else _real_integrals(6)
+    partition = davidson.partition_tiles(
+        basis.n_unique_alphas, basis.n_unique_betas, 6, grid=(2, 3)
+    )
+    diagonal = make_diag_terms_pair_torch(basis, 6, integrals)
+    vector = torch.randn(basis.n_pairs, dtype=dtype, generator=torch.Generator().manual_seed(73))
+    expected = mult_pair_torch(diagonal, vector, basis, helpers, 6, integrals)
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_MIN_BYTES", 0)
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_CHUNK_ELEMENTS", 3)
+    monkeypatch.setattr(dpt, "StagedPairExchange", _FullVectorExchange)
+    monkeypatch.setattr(_FullVectorExchange, "full_vector", vector)
+    for rank in range(6):
+        bounds = pair_tile_bounds(partition, basis, rank)
+        operator = dpt.LocalPairTileOperator(
+            diagonal[bounds.pair_index], basis, helpers, 6, integrals, bounds, partition
+        )
+        actual = operator(vector[bounds.pair_index])
+        torch.testing.assert_close(actual, expected[bounds.pair_index])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("bounded", [False, True])
+def test_tile_rectangles_release_before_next_gather_and_diagonal(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, bounded: bool
+) -> None:
     """Release rectangle views and defer the promoted diagonal without changing the matvec."""
+    if bounded:
+        monkeypatch.setattr(dpt, "_RECT_LOOKUP_MIN_BYTES", 0)
+        monkeypatch.setattr(dpt, "_RECT_LOOKUP_CHUNK_ELEMENTS", 3)
     basis = _tier_blocks(6, 3, 2)
     integrals = _complex_integrals(6) if dtype.is_complex else _real_integrals(6)
     helpers = generate_pair_helpers(basis, 6, block_matvec="on", use_triton=False)

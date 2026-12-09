@@ -152,6 +152,12 @@ from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
 # One send and one receive buffer for the one-time exchange of int64 pair requests.
 _PAIR_REQUEST_CHUNK_BYTES = 16 << 20
 
+# Keep the original gather through 128 MiB of global IDs plus lookup positions
+# (two int64 arrays, or 8,388,608 pairs). Above that, only the amplitude output
+# scales with the rectangle; lookup batches contain at most one million pairs.
+_RECT_LOOKUP_MIN_BYTES = 128 << 20
+_RECT_LOOKUP_CHUNK_ELEMENTS = 1 << 20
+
 # Share of the move-table memory budget reserved for the same-spin channels.
 # The same-spin pass dominates the measured tile-matvec time and a tile rank
 # re-enumerates its chunks on every source stage, so it keeps the majority of
@@ -245,6 +251,26 @@ def _rect_pair_index(
     use their own layout.
     """
     return group_rect_indices(group, row_start, row_stop, col_start, col_stop)
+
+
+def _rect_pair_index_chunk(
+    group: _Group,
+    rect: _ByBetaRect | _ByAlphaRect,
+    start: int,
+    stop: int,
+) -> Tensor:
+    """Generate a flat rectangle slice without materialising the entire index grid."""
+    offset = torch.arange(start, stop, dtype=torch.int64, device=group.alpha_uids.device)
+    rows = rect.row_start + torch.div(offset, rect.n_cols, rounding_mode="floor")
+    cols = rect.col_start + offset.remainder(rect.n_cols)
+    if group.pair_idx is not None:
+        return group.pair_idx[rows * group.n_cols + cols]
+    if group.row_base is not None:
+        return group.row_base[rows].to(torch.int64) + group.beta_uids[cols].to(torch.int64)
+    assert group.col_base is not None and group.col_stride is not None
+    return group.col_base[cols].to(torch.int64) + group.alpha_uids[rows].to(
+        torch.int64
+    ) * group.col_stride[cols].to(torch.int64)
 
 
 def _span_in_slab(positions: Tensor, start: int, stop: int) -> Optional[tuple[int, int]]:
@@ -1418,6 +1444,8 @@ class LocalPairTileOperator:
         stage maps the rectangle's global pair indices into the received sorted
         list with ``searchsorted`` and gathers the buffer.
         """
+        if rect.n_rows * rect.n_cols * 16 > _RECT_LOOKUP_MIN_BYTES:
+            return self._rect_values_bounded(stage, buffer, x_local, group, rect)
         pair_index = _rect_pair_index(
             group, rect.row_start, rect.row_stop, rect.col_start, rect.col_stop
         )
@@ -1426,6 +1454,40 @@ class LocalPairTileOperator:
             return x_local[local.to(x_local.device)]
         order = self._needed_stages[stage].to(buffer.device)
         return buffer[torch.searchsorted(order, pair_index.to(order.device))]
+
+    def _rect_values_bounded(
+        self,
+        stage: int,
+        buffer: Tensor,
+        x_local: Tensor,
+        group: _Group,
+        rect: _ByBetaRect | _ByAlphaRect,
+    ) -> Tensor:
+        """Fill a large amplitude rectangle with bounded index and gather workspace."""
+        source = x_local if stage == 0 else buffer
+        order = (
+            self.bounds.pair_index if stage == 0 else self._needed_stages[stage].to(buffer.device)
+        )
+        if stage == 0 and not order.numel():
+            raise ValueError("global pair index outside this tile")
+        count = rect.n_rows * rect.n_cols
+        values = torch.empty(count, dtype=source.dtype, device=source.device)
+        invalid = torch.zeros((), dtype=torch.bool, device=order.device) if stage == 0 else None
+        for start in range(0, count, _RECT_LOOKUP_CHUNK_ELEMENTS):
+            stop = min(start + _RECT_LOOKUP_CHUNK_ELEMENTS, count)
+            pair_index = _rect_pair_index_chunk(group, rect, start, stop).to(order.device)
+            local = torch.searchsorted(order, pair_index)
+            if invalid is not None:
+                # Check every owned index, with one scalar synchronization after
+                # all batches. Clamp only to make the failure check safe to read.
+                invalid.logical_or_((local >= order.numel()).any())
+                local.clamp_max_(order.numel() - 1)
+                invalid.logical_or_((order[local] != pair_index).any())
+            values[start:stop].copy_(source[local.to(source.device)])
+            del local, pair_index
+        if invalid is not None and bool(invalid):
+            raise ValueError("global pair index outside this tile")
+        return values
 
     def _apply_stage(
         self,
