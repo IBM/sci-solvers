@@ -78,9 +78,10 @@ class _FullVectorExchange:
         world_size: int,
         group: object = None,
         tag: int = 0,
+        workspace_elements: int = 0,
     ) -> None:
         """Record the stage lists; the transport is the class-level vector."""
-        _ = (local_index, group, tag)
+        _ = (local_index, group, tag, workspace_elements)
         self.needed = tuple(needed)
         self.rank = int(rank)
         self.world_size = int(world_size)
