@@ -3597,12 +3597,14 @@ def _cgs2(vector: Tensor, basis: Tensor, reduce: Callable[[Tensor], Tensor]) -> 
     ``_davidson_multi``'s unconditional two passes.
     The coefficients are the Hermitian inner products ``<basis_i|vector>``;
     ``basis.conj()`` is a no-op for real dtypes.
+    The projection subtraction writes directly into ``vector`` with GEMV,
+    avoiding the full-vector temporary from ``coefficients @ basis``.
     The caller must supply a private buffer that does not overlap ``basis``.
     """
     for _pass in range(2):
         coefficients = basis.conj() @ vector
         reduce(coefficients)
-        vector.sub_(coefficients @ basis)
+        torch.addmv(vector, basis.T, coefficients, beta=1, alpha=-1, out=vector)
     return vector
 
 

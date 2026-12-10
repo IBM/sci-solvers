@@ -523,15 +523,28 @@ def test_chunked_preconditioner_preserves_davidson_convergence(
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("strided", [False, True])
-def test_cgs2_reuses_owned_vector(dtype: torch.dtype, strided: bool) -> None:
+@pytest.mark.parametrize("n_basis", [1, 3])
+def test_cgs2_reuses_owned_vector(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, strided: bool, n_basis: int
+) -> None:
     """Keep both reductions, complex conjugation and basis contents unchanged."""
     generator = torch.Generator().manual_seed(71)
-    basis = torch.linalg.qr(torch.randn(24, 3, dtype=dtype, generator=generator))[0].mT
+    basis = torch.linalg.qr(torch.randn(24, n_basis, dtype=dtype, generator=generator))[0].mT
     original_basis = basis.clone()
     storage = torch.randn(48 if strided else 24, dtype=dtype, generator=generator)
     vector = storage[::2] if strided else storage
     expected = _allocating_cgs2(vector.clone(), basis, lambda x: x)
     calls = []
+    projections = []
+    addmv = torch.addmv
+
+    def project(input: torch.Tensor, matrix: torch.Tensor, coefficients: torch.Tensor,
+                **kwargs: Any) -> torch.Tensor:
+        assert input is vector and kwargs["out"] is vector
+        projections.append(coefficients.numel())
+        return addmv(input, matrix, coefficients, **kwargs)
+
+    monkeypatch.setattr(torch, "addmv", project)
 
     def reduce(coefficients: torch.Tensor) -> torch.Tensor:
         calls.append(coefficients.numel())
@@ -542,7 +555,7 @@ def test_cgs2_reuses_owned_vector(dtype: torch.dtype, strided: bool) -> None:
     tolerance = 8 * torch.finfo(dtype.to_real()).eps
     torch.testing.assert_close(result, expected, rtol=tolerance, atol=tolerance)
     assert torch.equal(basis, original_basis)
-    assert calls == [3, 3]
+    assert calls == [n_basis, n_basis] and projections == calls
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -554,7 +567,7 @@ def test_owned_corrections_preserve_davidson(
     fallback: bool,
     path: str,
 ) -> None:
-    """Match energies, iteration histories and vectors through fallback and restarts."""
+    """Keep converged roots and true residuals through fallback and restarts."""
     generator = torch.Generator().manual_seed(73)
     n = 24
     diagonal = torch.linspace(0.1, 1.0, n, dtype=dtype.to_real()) ** 2
@@ -618,13 +631,27 @@ def test_owned_corrections_preserve_davidson(
     reference = solve(True)
     actual = solve(False)
     assert actual[2]["converged"] and reference[2]["converged"]
-    assert actual[2]["history"] == reference[2]["history"]
-    assert actual[2]["n_matvecs"] == reference[2]["n_matvecs"]
-    assert torch.equal(torch.as_tensor(actual[0]), torch.as_tensor(reference[0]))
-    assert torch.equal(actual[1], reference[1])
+    # GEMV can round differently from a separate product/subtraction, changing
+    # individual iterates. Compare converged roots and their true residuals.
+    exact = torch.linalg.eigvalsh(hamiltonian)
+    gap = (exact[1] - exact[0]).item()
+    actual_energies = torch.as_tensor(actual[0]).reshape(-1)
+    reference_energies = torch.as_tensor(reference[0]).reshape(-1)
+    torch.testing.assert_close(actual_energies, reference_energies, rtol=0, atol=eps)
+    torch.testing.assert_close(actual_energies, exact[:1].to(actual_energies.dtype),
+                               rtol=0, atol=eps)
+    actual_vectors = actual[1].reshape(1, n)
+    reference_vectors = reference[1].reshape(1, n)
+    overlap = (reference_vectors.conj() * actual_vectors).sum(dim=1, keepdim=True)
+    aligned = actual_vectors * overlap.conj() / overlap.abs()
+    torch.testing.assert_close(aligned, reference_vectors, rtol=0, atol=2 * eps / gap)
+    for energies, vectors in ((actual_energies, actual_vectors),
+                             (reference_energies, reference_vectors)):
+        residuals = vectors @ hamiltonian.T - energies.to(dtype).unsqueeze(1) * vectors
+        # Fresh products can differ slightly from the carried Ritz products
+        # after a restart, in both the reference and the fused path.
+        assert bool((residuals.norm(dim=1) < 2 * eps).all())
     assert torch.equal(seed, original_seed)
-    exact = torch.linalg.eigvalsh(hamiltonian)[0]
-    assert abs(float(torch.as_tensor(actual[0]).reshape(-1)[0]) - float(exact)) < eps
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -673,24 +700,28 @@ def test_correction_does_not_modify_borrowed_projector_buffer(dtype: torch.dtype
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
 def test_cgs2_cuda_peak_memory() -> None:
-    """Verify one full-vector allocation is removed from orthogonalization."""
+    """Remove the projection temporary relative to the previous in-place subtraction."""
     n = 1 << 20
     basis = torch.randn(3, n, device="cuda") / n**0.5
     vector = torch.randn(n, device="cuda")
     expected = _allocating_cgs2(vector, basis, lambda x: x)
     owned = vector.clone()
+    previous = vector.clone()
+    davidson._cgs2(owned.clone(), basis, lambda x: x)  # Warm the fused BLAS path.
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
-    result = _allocating_cgs2(vector, basis, lambda x: x)
+    for _ in range(2):
+        coefficients = basis.conj() @ previous
+        previous.sub_(coefficients @ basis)
     torch.cuda.synchronize()
-    allocating_peak = torch.cuda.max_memory_allocated()
-    del result
+    previous_peak = torch.cuda.max_memory_allocated()
+    del coefficients
     torch.cuda.reset_peak_memory_stats()
     result = davidson._cgs2(owned, basis, lambda x: x)
     torch.cuda.synchronize()
     inplace_peak = torch.cuda.max_memory_allocated()
-    assert torch.equal(result, expected)
-    assert allocating_peak - inplace_peak >= vector.numel() * vector.element_size()
+    torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-6)
+    assert previous_peak - inplace_peak >= vector.numel() * vector.element_size()
 
 
 # Bounded Cartesian block indices
