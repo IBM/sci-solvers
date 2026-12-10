@@ -53,6 +53,32 @@ from torch import Tensor
 from torch_sci_solver.torch_impl.davidson import basis_init_vector_torch
 from torch_sci_solver.torch_impl.helpers import _as_string_limbs, _n_limbs
 
+# Narrow only when one int64 index table would occupy at least 128 MiB
+# (16,777,216 determinants). Smaller bases keep their existing storage.
+_PAIR_INDEX_MIN_BYTES = 128 << 20
+_PAIR_KEY_CHUNK_ELEMENTS = 1 << 20
+
+
+def _pair_index_dtype(n_pairs: int) -> torch.dtype:
+    """Choose exact index storage, including the terminal CSR offset ``n_pairs``."""
+    if n_pairs * 8 >= _PAIR_INDEX_MIN_BYTES and n_pairs <= torch.iinfo(torch.int32).max:
+        return torch.int32
+    return torch.int64
+
+
+def _pair_keys_from_uids(alpha_uid: Tensor, beta_uid: Tensor, m_beta: int) -> Tensor:
+    """Build exact int64 pair keys without expanding full compact UID tables."""
+    if alpha_uid.dtype != torch.int32:
+        return alpha_uid * m_beta + beta_uid
+    result = torch.empty(alpha_uid.shape, dtype=torch.int64, device=alpha_uid.device)
+    for start in range(0, alpha_uid.numel(), _PAIR_KEY_CHUNK_ELEMENTS):
+        stop = min(start + _PAIR_KEY_CHUNK_ELEMENTS, alpha_uid.numel())
+        keys = alpha_uid[start:stop].to(torch.int64)
+        keys.mul_(m_beta).add_(beta_uid[start:stop])
+        result[start:stop].copy_(keys)
+        del keys
+    return result
+
 
 @dataclass(frozen=True)
 class PairSCIState:
@@ -107,13 +133,13 @@ class PairBasis:
             beta_of_pair[k])`` is pair k.
         unique_alphas, unique_betas: sorted unique α- and β-string bitmasks
             (1-D ``(M,)`` or 2-D ``(M, n_limbs)``).
-        alpha_uid_of_pair, beta_uid_of_pair: length-N int64. Position of pair
+        alpha_uid_of_pair, beta_uid_of_pair: length-N integer tensors. Position of pair
             k's α- and β-strings in ``unique_alphas`` / ``unique_betas``.
-        partners_of_alpha_offsets: length ``M_α_unique + 1`` int64 CSR offsets.
-        partners_of_alpha_pair_idx: length-N int64. For unique-α index ``a``,
+        partners_of_alpha_offsets: length ``M_α_unique + 1`` integer CSR offsets.
+        partners_of_alpha_pair_idx: length-N integer tensor. For unique-α index ``a``,
             ``pair_idx[offsets[a] : offsets[a+1]]`` is the list of pair
             indices whose α equals ``unique_alphas[a]``. Sorted by pair index.
-        partners_of_alpha_beta_uid: length-N int64. Same slicing — the β-uid
+        partners_of_alpha_beta_uid: length-N integer tensor. Same slicing — the β-uid
             of each partner pair. Kept alongside so β-lookups on the ket side
             (intersection with ket-α's partners) can be done in uid space.
         partners_of_beta_offsets, partners_of_beta_pair_idx,
@@ -808,6 +834,7 @@ def pair_basis_from_arrays(
         b_limbs = b_limbs[keep]
 
     n_pairs = a_limbs.shape[0]
+    index_dtype = np.int32 if _pair_index_dtype(n_pairs) == torch.int32 else np.int64
 
     # Uniques + uid maps (per spin, row-wise unique on limb matrices).
     unique_alphas_np, alpha_uid = _unique_limbs(a_limbs)
@@ -820,15 +847,8 @@ def pair_basis_from_arrays(
     # partners for a given α are already contiguous — no explicit groupby.
     m_alpha = unique_alphas_np.shape[0]
     partners_alpha_offsets_np = np.zeros(m_alpha + 1, dtype=np.int64)
-    partners_alpha_pair_idx_np = np.empty(n_pairs, dtype=np.int64)
-    partners_alpha_beta_uid_np = np.empty(n_pairs, dtype=np.int64)
-    _fill_partners_csr(
-        alpha_uid,
-        beta_uid,
-        partners_alpha_offsets_np,
-        partners_alpha_pair_idx_np,
-        partners_alpha_beta_uid_np,
-    )
+    _fill_partners_offsets(alpha_uid, m_alpha, partners_alpha_offsets_np)
+    partners_alpha_pair_idx_np = np.arange(n_pairs, dtype=np.int64)
 
     # Partners CSR keyed by β. Requires sorting by β first — build via argsort.
     m_beta = unique_betas_np.shape[0]
@@ -841,22 +861,28 @@ def pair_basis_from_arrays(
     def to_dev(arr):
         return torch.from_numpy(np.ascontiguousarray(arr)).to(device)
 
+    def index_out(arr: np.ndarray) -> Tensor:
+        return to_dev(arr.astype(index_dtype, copy=False))
+
     def strings_out(arr):
         return to_dev(arr if keep_limbs else arr[:, 0])
 
+    # Alpha-partner order is the global pair order; both read-only beta-uid
+    # views can share one device allocation.
+    beta_uid_t = index_out(beta_uid)
     return PairBasis(
         alpha_of_pair=strings_out(a_limbs),
         beta_of_pair=strings_out(b_limbs),
         unique_alphas=strings_out(unique_alphas_np),
         unique_betas=strings_out(unique_betas_np),
-        alpha_uid_of_pair=to_dev(alpha_uid),
-        beta_uid_of_pair=to_dev(beta_uid),
-        partners_of_alpha_offsets=to_dev(partners_alpha_offsets_np),
-        partners_of_alpha_pair_idx=to_dev(partners_alpha_pair_idx_np),
-        partners_of_alpha_beta_uid=to_dev(partners_alpha_beta_uid_np),
-        partners_of_beta_offsets=to_dev(partners_beta_offsets_np),
-        partners_of_beta_pair_idx=to_dev(partners_beta_pair_idx_np),
-        partners_of_beta_alpha_uid=to_dev(partners_beta_alpha_uid_np),
+        alpha_uid_of_pair=index_out(alpha_uid),
+        beta_uid_of_pair=beta_uid_t,
+        partners_of_alpha_offsets=index_out(partners_alpha_offsets_np),
+        partners_of_alpha_pair_idx=index_out(partners_alpha_pair_idx_np),
+        partners_of_alpha_beta_uid=beta_uid_t,
+        partners_of_beta_offsets=index_out(partners_beta_offsets_np),
+        partners_of_beta_pair_idx=index_out(partners_beta_pair_idx_np),
+        partners_of_beta_alpha_uid=index_out(partners_beta_alpha_uid_np),
     )
 
 
@@ -972,8 +998,8 @@ def pair_superset_embedding(
         device=pair_basis.device,
     )
     m_beta = int(pair_basis.n_unique_betas)
-    positions = pair_basis.alpha_uid_of_pair.to(torch.int64) * m_beta + (
-        pair_basis.beta_uid_of_pair.to(torch.int64)
+    positions = _pair_keys_from_uids(
+        pair_basis.alpha_uid_of_pair, pair_basis.beta_uid_of_pair, m_beta
     )
     active = torch.zeros(int(superset.n_pairs), dtype=torch.bool, device=positions.device)
     active[positions] = True
@@ -1006,24 +1032,3 @@ def _fill_partners_offsets(sorted_uid: np.ndarray, n_unique: int, offsets_out: n
         return
     counts = np.bincount(sorted_uid, minlength=n_unique)
     np.cumsum(counts, out=offsets_out[1:])
-
-
-def _fill_partners_csr(
-    alpha_uid: np.ndarray,
-    beta_uid: np.ndarray,
-    offsets_out: np.ndarray,
-    pair_idx_out: np.ndarray,
-    beta_uid_out: np.ndarray,
-) -> None:
-    """Fill the α-keyed partners CSR from pairs already sorted by α_uid.
-
-    Because ``pair_basis_from_arrays`` sorts pairs lexicographically by
-    ``(α, β)``, both ``alpha_uid`` and (within each α-block) ``beta_uid``
-    are already in ascending order. The pair-idx list per α is simply the
-    contiguous range ``[offsets[a], offsets[a+1])``.
-    """
-    n_pairs = alpha_uid.shape[0]
-    m_alpha = offsets_out.shape[0] - 1
-    _fill_partners_offsets(alpha_uid, m_alpha, offsets_out)
-    pair_idx_out[:] = np.arange(n_pairs, dtype=np.int64)
-    beta_uid_out[:] = beta_uid

@@ -48,7 +48,7 @@ read from the exchange: those tables are single and double excitations, and
 the ``S^2`` spin-swap source is one α single crossed with one β single. The
 plan is a pure function of the replicated pair decomposition, the partition's
 uid slabs and the destination tile's bounds, so every rank derives the same
-stage lists; the exchange still broadcasts the sorted index lists once, and a
+stage lists; the exchange still sends each sorted request to its owner once, and a
 sender maps a request to positions in its own tile, both as before.
 
 The whole-tile plan is kept as a fallback: ``needed_staging="off"`` forces it
@@ -107,6 +107,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional, Sequence
 
@@ -115,11 +116,12 @@ from torch import Tensor
 
 from torch_sci_solver.torch_impl.davidson import SEED_NOISE_SCALE
 from torch_sci_solver.torch_impl.distributed_davidson import (
+    _SEED_CHUNK_MIN_BYTES,
     GlobalSum,
     TilePartition,
     _check_local_block,
     _dist,
-    hash_uniform,
+    _local_seed_noise,
 )
 from torch_sci_solver.torch_impl.integrals import TorchIntegrals
 from torch_sci_solver.torch_impl.mult_pair_blocks import (
@@ -146,7 +148,16 @@ from torch_sci_solver.torch_impl.pair_tiles import (
     PairTileBounds,
     pair_tile_fragments,
 )
-from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
+from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis, _pair_index_dtype
+
+# One send and one receive buffer for the one-time exchange of int64 pair requests.
+_PAIR_REQUEST_CHUNK_BYTES = 16 << 20
+
+# Keep the original gather through 128 MiB of global IDs plus lookup positions
+# (two int64 arrays, or 8,388,608 pairs). Above that, only the amplitude output
+# scales with the rectangle; lookup batches contain at most one million pairs.
+_RECT_LOOKUP_MIN_BYTES = 128 << 20
+_RECT_LOOKUP_CHUNK_ELEMENTS = 1 << 20
 
 # Share of the move-table memory budget reserved for the same-spin channels.
 # The same-spin pass dominates the measured tile-matvec time and a tile rank
@@ -241,6 +252,26 @@ def _rect_pair_index(
     use their own layout.
     """
     return group_rect_indices(group, row_start, row_stop, col_start, col_stop)
+
+
+def _rect_pair_index_chunk(
+    group: _Group,
+    rect: _ByBetaRect | _ByAlphaRect,
+    start: int,
+    stop: int,
+) -> Tensor:
+    """Generate a flat rectangle slice without materialising the entire index grid."""
+    offset = torch.arange(start, stop, dtype=torch.int64, device=group.alpha_uids.device)
+    rows = rect.row_start + torch.div(offset, rect.n_cols, rounding_mode="floor")
+    cols = rect.col_start + offset.remainder(rect.n_cols)
+    if group.pair_idx is not None:
+        return group.pair_idx[rows * group.n_cols + cols]
+    if group.row_base is not None:
+        return group.row_base[rows].to(torch.int64) + group.beta_uids[cols].to(torch.int64)
+    assert group.col_base is not None and group.col_stride is not None
+    return group.col_base[cols].to(torch.int64) + group.alpha_uids[rows].to(
+        torch.int64
+    ) * group.col_stride[cols].to(torch.int64)
 
 
 def _span_in_slab(positions: Tensor, start: int, stop: int) -> Optional[tuple[int, int]]:
@@ -801,6 +832,7 @@ def _needed_stage_plan(
             )
             .detach()
             .cpu()
+            .to(torch.int64)
             for rect in beta_rects[stage]
         ] + [
             _rect_pair_index(
@@ -812,6 +844,7 @@ def _needed_stage_plan(
             )
             .detach()
             .cpu()
+            .to(torch.int64)
             for rect in alpha_rects[stage]
         ]
         needed.append(
@@ -830,8 +863,8 @@ class StagedPairExchange:
 
     Stage 0 is the caller's own tile. Stage ``s`` in ``[1, world_size)`` holds
     the values of the global pair indices in ``needed[s]`` — a sorted list owned
-    by peer ``(rank + s) % world_size``. The constructor broadcasts every rank's
-    per-stage ``needed`` lists once with ``all_gather_object``; each stage then
+    by peer ``(rank + s) % world_size``. The constructor sends each request list
+    directly to its owner in bounded chunks once; each matvec stage then
     sends the values peer ``(rank - s) % world_size`` requested and receives its
     own list, one batched ``isend``/``irecv`` pair per stage. Stage ``s + 1`` is
     posted before stage ``s`` is yielded (double buffering), so communication
@@ -849,12 +882,17 @@ class StagedPairExchange:
         world_size: Number of ranks.
         group: Process group used by every collective and P2P op.
         tag: Base P2P tag; stage ``s`` uses ``tag + s``.
+        workspace_elements: Largest amplitude rectangle gathered by the caller;
+            reserve room for its values, contiguous slice and bounded lookup.
+        lookup_index_bytes: Bytes per uploaded remote ordering ID; zero when
+            the caller uses a precomputed stage plan without an ordering upload.
 
     Attributes:
         needed: The per-stage index lists, entry ``s`` being stage ``s``'s order.
         stage_sizes: Per remote stage receive counts, ``stage_sizes[s - 1]``.
-        max_stage_size: Largest per-stage receive count, in values; the two
-            receive buffers are this long.
+        max_stage_size: Largest per-stage receive count, in values. Overlapped
+            receives use separate even/odd stage maxima; under CUDA memory
+            pressure all ranks instead reuse one buffer of this length.
         max_send_size: Largest send payload over the stages, in values; a send
             that covers the whole local tile aliases ``x_local`` and still
             counts its length here.
@@ -875,6 +913,8 @@ class StagedPairExchange:
         world_size: int,
         group: Optional[Any] = None,
         tag: int = 0,
+        workspace_elements: int = 0,
+        lookup_index_bytes: int = 0,
     ) -> None:
         """Compute the per-stage send positions and receive lengths."""
         self.rank = int(rank)
@@ -885,6 +925,8 @@ class StagedPairExchange:
             raise ValueError(f"rank must be in [0, {self.world_size}), got {self.rank}")
         self.group = group
         self._tag = int(tag)
+        self._workspace_elements = int(workspace_elements)
+        self._lookup_index_bytes = int(lookup_index_bytes)
         self.local_index = (
             torch.as_tensor(local_index, dtype=torch.int64).reshape(-1).detach().cpu()
         )
@@ -893,43 +935,16 @@ class StagedPairExchange:
         ]
         if len(lists) != self.world_size:
             raise ValueError(f"needed has {len(lists)} stage lists, expected {self.world_size}")
+        chunk = max(1, _PAIR_REQUEST_CHUNK_BYTES // 8)
         for stage, item in enumerate(lists):
-            if item.numel() > 1 and not bool(torch.all(item[1:] > item[:-1])):
-                raise ValueError(f"needed[{stage}] must be strictly increasing")
+            for start in range(1, item.numel(), chunk):
+                stop = min(start + chunk, item.numel())
+                if not bool(torch.all(item[start:stop] > item[start - 1 : stop - 1])):
+                    raise ValueError(f"needed[{stage}] must be strictly increasing")
         self.needed = lists
-
-        if self.world_size > 1:
-            dist = _dist()
-            if not (dist.is_available() and dist.is_initialized()):
-                raise RuntimeError(
-                    "a multi-rank StagedPairExchange needs an initialized process group "
-                    "(torch.distributed.init_process_group)"
-                )
-            # Only stages >= 1 are exchanged; the stage-0 list is this rank's
-            # own tile and is never read from the gather. The index lists ship
-            # as their int64 byte images: pickling one bytes object scales with
-            # the tile size, while pickling a Python int list would build one
-            # object per pair on every rank.
-            all_needed: list[Optional[list[bytes]]] = [None] * self.world_size
-            dist.all_gather_object(
-                all_needed, [item.numpy().tobytes() for item in lists[1:]], group=group
-            )
-        else:
-            all_needed = [[item.numpy().tobytes() for item in lists[1:]]]
-
         self._send_index: dict[int, Optional[Tensor]] = {}
-        for stage in range(1, self.world_size):
-            sender = (self.rank - stage) % self.world_size
-            sender_lists = all_needed[sender]
-            if sender_lists is None:
-                raise RuntimeError("failed to gather every rank's needed pair lists")
-            payload = sender_lists[stage - 1]
-            requested = (
-                torch.frombuffer(bytearray(payload), dtype=torch.int64)
-                if payload
-                else torch.empty(0, dtype=torch.int64)
-            )
-            self._send_index[stage] = self._positions(requested)
+        if self.world_size > 1:
+            self._setup_send_indices(chunk)
         self._max_recv = max(
             (int(item.numel()) for item in lists[1:]),
             default=0,
@@ -945,6 +960,98 @@ class StagedPairExchange:
         self.stage_sizes = tuple(int(item.numel()) for item in lists[1:])
         self._buffers: Optional[list[Tensor]] = None
         self._buffer_key: Optional[tuple[torch.dtype, torch.device]] = None
+        self._single_buffer = False
+
+    def _setup_send_indices(self, chunk: int) -> None:
+        """Exchange only the requests addressed to this rank, with bounded workspace.
+
+        NCCL transfers use two small CUDA buffers; indices and sender positions
+        remain on the CPU. Only the world-size-squared length table is gathered.
+        Ownership errors are reported after all transfers finish on every rank.
+        """
+        dist = _dist()
+        if not (dist.is_available() and dist.is_initialized()):
+            raise RuntimeError(
+                "a multi-rank StagedPairExchange needs an initialized process group "
+                "(torch.distributed.init_process_group)"
+            )
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if dist.get_backend(self.group) == "nccl"
+            else torch.device("cpu")
+        )
+        lengths = torch.tensor([item.numel() for item in self.needed], device=device)
+        gathered = [torch.empty_like(lengths) for _ in range(self.world_size)]
+        dist.all_gather(gathered, lengths, group=self.group)
+        counts = torch.stack(gathered).cpu().tolist()
+        del gathered, lengths
+        buffer_size = min(chunk, max(row[s] for row in counts for s in range(1, self.world_size)))
+        send_buffer = torch.empty(buffer_size, dtype=torch.int64, device=device)
+        recv_buffer = torch.empty_like(send_buffer)
+        bad_request = False
+        for stage in range(1, self.world_size):
+            owner = (self.rank + stage) % self.world_size
+            requester = (self.rank - stage) % self.world_size
+            n_send, n_recv = counts[self.rank][stage], counts[requester][stage]
+            if self.group is not None:
+                owner = dist.get_global_rank(self.group, owner)
+                requester = dist.get_global_rank(self.group, requester)
+            full_tile = n_recv == self.local_index.numel()
+            invalid = n_recv > self.local_index.numel()
+            positions = (
+                None
+                if full_tile or invalid
+                else torch.empty(n_recv, dtype=torch.int64, device="cpu")
+            )
+            # A shared round count keeps asymmetric/empty ranks in the same stage order.
+            for start in range(0, max(row[stage] for row in counts), chunk):
+                send_size = min(chunk, max(0, n_send - start))
+                recv_size = min(chunk, max(0, n_recv - start))
+                ops = []
+                if send_size:
+                    send_buffer[:send_size].copy_(self.needed[stage][start : start + send_size])
+                    ops.append(
+                        dist.P2POp(
+                            dist.isend,
+                            send_buffer[:send_size],
+                            owner,
+                            group=self.group,
+                            tag=self._tag + stage,
+                        )
+                    )
+                if recv_size:
+                    ops.append(
+                        dist.P2POp(
+                            dist.irecv,
+                            recv_buffer[:recv_size],
+                            requester,
+                            group=self.group,
+                            tag=self._tag + stage,
+                        )
+                    )
+                for request in dist.batch_isend_irecv(ops) if ops else []:
+                    request.wait()
+                if recv_size and not invalid:
+                    requested = recv_buffer[:recv_size].cpu()
+                    stop = start + recv_size
+                    if full_tile:
+                        invalid = not torch.equal(requested, self.local_index[start:stop])
+                    else:
+                        try:
+                            mapped = self._positions(requested)
+                        except RuntimeError:
+                            invalid = True
+                        else:
+                            assert mapped is not None and positions is not None
+                            positions[start:stop].copy_(mapped)
+                            del mapped
+                    del requested
+            self._send_index[stage] = positions
+            bad_request |= invalid
+        failed = torch.tensor(int(bad_request), device=device)
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=self.group)
+        if int(failed.item()):
+            raise RuntimeError("a peer requested pair indices this tile does not own")
 
     def _positions(self, requested: Tensor) -> Optional[Tensor]:
         """Positions in this tile of the requested global indices.
@@ -970,15 +1077,93 @@ class StagedPairExchange:
             raise RuntimeError("a peer requested pair indices this tile does not own")
         return position
 
+    def _single_buffer_required(self, reference: Tensor, sizes: Sequence[int]) -> bool:
+        """Keep room for send packing, amplitude gathers and lookup workspace on CUDA."""
+        if reference.device.type != "cuda" or sum(sizes) <= self._max_recv:
+            return False
+        free, _total = torch.cuda.mem_get_info(reference.device)
+        # Cached, unallocated storage is also reusable by this allocator.
+        available = (
+            free
+            + torch.cuda.memory_reserved(reference.device)
+            - torch.cuda.memory_allocated(reference.device)
+        )
+        # The estimate includes the full receive capacity below. Count existing
+        # buffers as reusable so later matvecs do not charge that capacity twice.
+        available += sum(buffer.numel() * buffer.element_size() for buffer in self._buffers or ())
+        element_bytes = reference.element_size()
+        # A non-aliasing send needs both int64 positions and packed values.
+        send_bytes = max(
+            (
+                positions.numel() * (8 + element_bytes)
+                for positions in self._send_index.values()
+                if positions is not None
+            ),
+            default=0,
+        )
+        # A gathered rectangle can overlap a contiguous slice for a slab kernel.
+        # Lookup batches also hold several int64 index arrays and gathered values.
+        gather_bytes = 2 * self._workspace_elements * element_bytes
+        lookup_bytes = min(self._workspace_elements, _RECT_LOOKUP_CHUNK_ELEMENTS) * (
+            32 + element_bytes
+        )
+        # The sorted remote ordering array is uploaded whole alongside the
+        # bounded query batch. It cannot share the receive's amplitude storage.
+        order_bytes = self._max_recv * self._lookup_index_bytes
+        headroom = send_bytes + order_bytes + max(
+            256 << 20, self._max_recv * element_bytes, gather_bytes + lookup_bytes
+        )
+        return sum(sizes) * element_bytes + headroom > available
+
     def _ensure_buffers(self, reference: Tensor) -> None:
-        """Allocate the two flat receive buffers for this dtype/device."""
+        """Choose one common schedule and allocate only its required receive capacity.
+
+        CUDA ranks reassess at each matvec while using two buffers: Davidson
+        storage and move tables can grow after the first call. One pressured
+        rank selects serial reuse for all peers, retained until buffers are
+        rebuilt. CPU ranks reuse the original schedule without repeated checks.
+        """
         key = (reference.dtype, reference.device)
-        if self._buffers is None or self._buffer_key != key:
+        rebuild = self._buffers is None or self._buffer_key != key
+        if not rebuild and (reference.device.type != "cuda" or self._single_buffer):
+            return
+        if rebuild:
+            # Release old precision buffers before measuring available space.
+            self._buffers = None
+        sizes = [
+            max(
+                (self.needed[s].numel() for s in range(1, self.world_size) if s % 2 == parity),
+                default=0,
+            )
+            for parity in range(2)
+        ]
+        single = torch.tensor(
+            int(self._single_buffer_required(reference, sizes)),
+            dtype=torch.int32,
+            device=reference.device,
+        )
+        dist = _dist()
+        dist.all_reduce(single, op=dist.ReduceOp.MAX, group=self.group)
+        self._single_buffer = bool(single.item())
+        if self._single_buffer:
+            logging.getLogger(__name__).warning(
+                "GDB rank %s: GPU memory pressure selects one receive buffer; "
+                "disabling prefetch between remote stages and saving %.1f MiB of receive storage.",
+                self.rank,
+                (sum(sizes) - self._max_recv) * reference.element_size() / (1 << 20),
+            )
+            if not rebuild:
+                # Reuse the largest buffer; allocating another under pressure
+                # would briefly retain all three buffers and could itself OOM.
+                assert self._buffers is not None
+                self._buffers = [max(self._buffers, key=lambda buffer: buffer.numel())]
+                return
+            sizes = [self._max_recv]
+        if rebuild:
             width = 2 if reference.dtype.is_complex else 1
             dtype = reference.dtype.to_real() if reference.dtype.is_complex else reference.dtype
             self._buffers = [
-                torch.empty(self._max_recv * width, dtype=dtype, device=reference.device)
-                for _ in range(2)
+                torch.empty(size * width, dtype=dtype, device=reference.device) for size in sizes
             ]
             self._buffer_key = key
 
@@ -1011,7 +1196,8 @@ class StagedPairExchange:
         recv: Optional[Tensor] = None
         if n_recv:
             width = 2 if x_local.dtype.is_complex else 1
-            recv = self._buffers[stage % 2][: n_recv * width]  # type: ignore[index]
+            slot = 0 if self._single_buffer else stage % 2
+            recv = self._buffers[slot][: n_recv * width]  # type: ignore[index]
             ops.append(
                 dist.P2POp(
                     dist.irecv,
@@ -1061,11 +1247,19 @@ class StagedPairExchange:
                 requests, _sends, recv = pending.pop(stage)
                 for request in requests:
                     request.wait()
+                    del request
+                # Completed sends need not overlap the next stage's payload;
+                # drop the work handles too, since they may retain its storage.
+                del requests, _sends
                 # Post the next stage before yielding this one so it overlaps
                 # the caller's kernels; its parity differs from this stage's.
-                if stage + 1 < self.world_size:
+                if not self._single_buffer and stage + 1 < self.world_size:
                     pending[stage + 1] = self._post_stage(stage + 1, x_local)
                 yield stage, self._decode(recv, x_local)
+                if self._single_buffer and stage + 1 < self.world_size:
+                    # Reuse only after the caller consumes this stage. NCCL
+                    # orders the receive after kernels on the current stream.
+                    pending[stage + 1] = self._post_stage(stage + 1, x_local)
         finally:
             # Early close still owns posted requests; draining them keeps the
             # process group consistent for the caller's next collective.
@@ -1307,6 +1501,7 @@ class LocalPairTileOperator:
                         )
                         .detach()
                         .cpu()
+                        .to(torch.int64)
                         for rect in self._beta_rects[stage]
                     ]
                     needed = (
@@ -1327,6 +1522,29 @@ class LocalPairTileOperator:
             world_size=self._world_size,
             group=group,
             tag=int(tag),
+            lookup_index_bytes=torch.empty(
+                (), dtype=_pair_index_dtype(self.n)
+            ).element_size(),
+            workspace_elements=max(
+                max(
+                    (
+                        rect.n_rows * rect.n_cols
+                        for stage in self._beta_rects
+                        for rect in stage
+                        if rect.alpha_dests or rect.ab_dests
+                    ),
+                    default=0,
+                ),
+                max(
+                    (
+                        rect.n_rows * rect.n_cols
+                        for stage in self._alpha_rects
+                        for rect in stage
+                        if rect.beta_dests
+                    ),
+                    default=0,
+                ),
+            ),
         )
 
     def _rect_values(
@@ -1343,14 +1561,64 @@ class LocalPairTileOperator:
         stage maps the rectangle's global pair indices into the received sorted
         list with ``searchsorted`` and gathers the buffer.
         """
+        if rect.n_rows * rect.n_cols * 16 > _RECT_LOOKUP_MIN_BYTES:
+            return self._rect_values_bounded(stage, buffer, x_local, group, rect)
         pair_index = _rect_pair_index(
             group, rect.row_start, rect.row_stop, rect.col_start, rect.col_stop
         )
         if stage == 0:
             local = self.bounds.local_of_global(pair_index.to(self.bounds.pair_index.device))
             return x_local[local.to(x_local.device)]
-        order = self._needed_stages[stage].to(buffer.device)
-        return buffer[torch.searchsorted(order, pair_index.to(order.device))]
+        order = self._stage_order(stage, buffer)
+        return buffer[torch.searchsorted(order, pair_index.to(device=order.device, dtype=order.dtype))]
+
+    def _stage_order(self, stage: int, buffer: Tensor) -> Tensor:
+        """Upload exact remote IDs in their smallest supported storage width.
+
+        The global pair count bounds every ID. The common storage policy keeps
+        small bases and counts above int32 on int64. Convert on the CPU before
+        uploading so narrowing never retains a full int64 GPU copy.
+        """
+        order = self._needed_stages[stage]
+        if buffer.device.type == "cuda":
+            order = order.to(dtype=_pair_index_dtype(self.bounds.n_pairs))
+        return order.to(buffer.device)
+
+    def _rect_values_bounded(
+        self,
+        stage: int,
+        buffer: Tensor,
+        x_local: Tensor,
+        group: _Group,
+        rect: _ByBetaRect | _ByAlphaRect,
+    ) -> Tensor:
+        """Fill a large amplitude rectangle with bounded index and gather workspace."""
+        source = x_local if stage == 0 else buffer
+        order = (
+            self.bounds.pair_index if stage == 0 else self._stage_order(stage, buffer)
+        )
+        if stage == 0 and not order.numel():
+            raise ValueError("global pair index outside this tile")
+        count = rect.n_rows * rect.n_cols
+        values = torch.empty(count, dtype=source.dtype, device=source.device)
+        invalid = torch.zeros((), dtype=torch.bool, device=order.device) if stage == 0 else None
+        for start in range(0, count, _RECT_LOOKUP_CHUNK_ELEMENTS):
+            stop = min(start + _RECT_LOOKUP_CHUNK_ELEMENTS, count)
+            pair_index = _rect_pair_index_chunk(group, rect, start, stop).to(
+                device=order.device, dtype=order.dtype
+            )
+            local = torch.searchsorted(order, pair_index)
+            if invalid is not None:
+                # Check every owned index, with one scalar synchronization after
+                # all batches. Clamp only to make the failure check safe to read.
+                invalid.logical_or_((local >= order.numel()).any())
+                local.clamp_max_(order.numel() - 1)
+                invalid.logical_or_((order[local] != pair_index).any())
+            values[start:stop].copy_(source[local.to(source.device)])
+            del local, pair_index
+        if invalid is not None and bool(invalid):
+            raise ValueError("global pair index outside this tile")
+        return values
 
     def _apply_stage(
         self,
@@ -1415,6 +1683,9 @@ class LocalPairTileOperator:
                     memo=self._ab_move_cache,
                     memo_key=("ab", dest, beta_rect.group),
                 )
+            # The view also owns the rectangle; release both before gathering
+            # the next rectangle's amplitudes and lookup workspace.
+            del values_2d, values
 
         for alpha_rect in self._alpha_rects[stage]:
             if not alpha_rect.beta_dests:
@@ -1444,6 +1715,30 @@ class LocalPairTileOperator:
                     memo_key=("ss", dest, alpha_rect.group),
                     triton_matvec=self._triton_matvec,
                 )
+            del values_2d, values
+
+    def release_receive_buffers(self) -> int:
+        """Release staged values between completed matvecs, retaining the exchange plan.
+
+        The next matvec recreates the buffers and selects its memory schedule
+        collectively. Return the released allocation size in bytes.
+        """
+        buffers = self._exchange._buffers
+        released = sum(buffer.numel() * buffer.element_size() for buffer in buffers or ())
+        self._exchange._buffers = None
+        self._exchange._buffer_key = None
+        return released
+
+    def release_move_caches(self) -> int:
+        """Retire reusable move tables; subsequent component solves rebuild them lazily."""
+        released = self._pair_helpers.release_caches()
+        for cache in (self._ss_move_cache, self._ab_move_cache):
+            if cache is not None:
+                released += cache.used_bytes
+                cache.entries.clear()
+                cache.used_bytes = 0
+                cache.full = False
+        return released
 
     def __call__(self, x_local: Tensor) -> Tensor:
         """Return this rank's owned output block ``H @ x``.
@@ -1457,11 +1752,10 @@ class LocalPairTileOperator:
         _check_local_block(x_local, self.N_local, "x_local")
         if profile_enabled():
             reset_block_profile()
-        y = self._hii_local * x_local
         # The slab kernels accumulate in the operator's precision (the diagonal
         # and integral dtype), so a narrow (fp32/complex64) subspace input must
         # not force these buffers down to its own dtype.
-        out_dtype = y.dtype
+        out_dtype = torch.result_type(self._hii_local, x_local)
         y_alpha = [
             torch.zeros(frag.n_rows * frag.n_cols, dtype=out_dtype, device=x_local.device)
             for frag in self._alpha_frags
@@ -1472,6 +1766,9 @@ class LocalPairTileOperator:
         ]
         for stage, buffer in self._exchange.stages(x_local):
             self._apply_stage(stage, buffer, x_local, y_alpha, y_beta)
+        # Keep the diagonal output out of the staged gather/kernel peak while
+        # preserving diagonal-first accumulation into the final result.
+        y = self._hii_local * x_local
         for frag, out in zip(self._alpha_frags, y_alpha):
             y.index_add_(0, self.bounds.local_of_global(frag.pair_index), out)
         for frag, out in zip(self._beta_frags, y_beta):
@@ -1708,12 +2005,16 @@ def pair_tile_init_vector_local(
 
     if isinstance(device, str):
         device = torch.device(device)
-    global_index = bounds.pair_index.detach().to(device=device, dtype=torch.int64).reshape(-1)
-    local = SEED_NOISE_SCALE * hash_uniform(global_index, salt=0).to(dtype)
+    bounded = bounds.local_size * 8 > _SEED_CHUNK_MIN_BYTES
+    global_index = bounds.pair_index.detach().reshape(-1)
+    if not bounded:
+        global_index = global_index.to(device=device, dtype=torch.int64)
+    local = _local_seed_noise(global_index, device=device, dtype=dtype, scale=SEED_NOISE_SCALE)
     probe = torch.tensor([int(seed_index)], dtype=torch.int64, device=global_index.device)
     position = int(torch.searchsorted(global_index, probe).item())
     if position < bounds.local_size and int(global_index[position]) == int(seed_index):
         local[int(bounds.local_of_global(probe.to(bounds.pair_index.device)).item())] += 1.0
 
     norm_sq = GlobalSum(group).all_reduce(torch.vdot(local, local).real)
-    return local / torch.sqrt(norm_sq.clamp_min(0.0))
+    norm = torch.sqrt(norm_sq.clamp_min(0.0))
+    return local.div_(norm) if bounded else local / norm

@@ -71,6 +71,7 @@ nav:
       - Overview and examples: torch-sci-solver.md
       - Solver options: solvers/torch_sci.md
       - Distributed solving: distributed_state_vector.md
+  - Truncated Davidson: solvers/truncated_davidson.md
   - Solver integrations:
       - Overview and feature matrix: solvers/index.md
       - PySCF: solvers/pyscf.md
@@ -78,7 +79,6 @@ nav:
       - Dice: solvers/dice.md
       - General-algebra solvers: solvers/general_algebra.md
       - fulqrum backend: solvers/fulqrum.md
-      - Truncated Davidson: solvers/truncated_davidson.md
       - External builds: external-solvers.md
   - API reference:
       - Package index: api/index.md

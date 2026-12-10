@@ -25,6 +25,9 @@ from torch_sci_solver.torch_impl.pair_helpers import _sort_strings
 
 _WORKSPACE_BYTES = 16 << 20
 _BLOCK = 256
+# Keep small target sorts unchanged. At 64 MiB per target table, avoiding the
+# sorted copy and its int64 permutation saves substantial setup scratch.
+_SORT_TARGET_MIN_BYTES = 64 << 20
 
 try:
     import triton
@@ -61,6 +64,57 @@ def _layout(n_orb: int, n_particles: int, order: int, n_dst: int) -> tuple[int, 
 
 
 if _HAVE_TRITON:
+
+    @triton.jit
+    def _target_word(
+        U,
+        Uids,
+        row,
+        active,
+        limb: tl.constexpr,
+        N_UNIQUE,
+        LIMBS: tl.constexpr,
+        UID_STRIDE: tl.constexpr,
+        INDEXED: tl.constexpr,
+    ):
+        """Read a target directly or through its caller-owned, possibly strided UID list."""
+        if INDEXED:
+            uid = tl.load(Uids + row * UID_STRIDE, active, other=0).to(tl.int64)
+            uid = tl.where(uid < 0, uid + N_UNIQUE, uid)
+            active &= (uid >= 0) & (uid < N_UNIQUE)
+        else:
+            uid = row
+        return tl.load(U + uid * LIMBS + limb, active, other=0)
+
+    @triton.jit
+    def _ordered_targets_kernel(
+        U,
+        Uids,
+        Invalid,
+        N,
+        N_UNIQUE,
+        LIMBS: tl.constexpr,
+        UID_STRIDE: tl.constexpr,
+        INDEXED: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Prove strict signed lexicographic order with one small count per tile."""
+        row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        active = (row > 0) & (row < N)
+        invalid = tl.full((BLOCK,), False, tl.int1)
+        if INDEXED:
+            uid = tl.load(Uids + row * UID_STRIDE, row < N, other=0).to(tl.int64)
+            invalid = (row < N) & ((uid < -N_UNIQUE) | (uid >= N_UNIQUE))
+        less = tl.full((BLOCK,), False, tl.int1)
+        equal = tl.full((BLOCK,), True, tl.int1)
+        for limb in tl.static_range(LIMBS):
+            previous = _target_word(
+                U, Uids, row - 1, active, limb, N_UNIQUE, LIMBS, UID_STRIDE, INDEXED
+            )
+            current = _target_word(U, Uids, row, active, limb, N_UNIQUE, LIMBS, UID_STRIDE, INDEXED)
+            less |= equal & (previous < current)
+            equal &= previous == current
+        tl.store(Invalid + tl.program_id(0), tl.sum((invalid | (active & ~less)).to(tl.int32), 0))
 
     @triton.jit
     def _pair_indices(rank, size: tl.constexpr):
@@ -133,6 +187,7 @@ if _HAVE_TRITON:
         U,
         Src,
         Dst,
+        DstUids,
         Positions,
         Counts,
         Offsets,
@@ -140,6 +195,7 @@ if _HAVE_TRITON:
         Targets,
         START,
         N_DST,
+        N_UNIQUE,
         TILES,
         WORK,
         FIRST_TILE,
@@ -150,6 +206,8 @@ if _HAVE_TRITON:
         ORDER: tl.constexpr,
         PAIRWISE: tl.constexpr,
         WRITE: tl.constexpr,
+        TARGET_UID_STRIDE: tl.constexpr,
+        INDEXED_TARGETS: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         """Count or compact one source/target tile; no candidate arrays reach global memory."""
@@ -174,9 +232,27 @@ if _HAVE_TRITON:
                 cr1 = tl.full((BLOCK,), NORB, tl.int64)
             for limb in tl.static_range(LIMBS):
                 source = tl.load(U + uid * LIMBS + limb).to(tl.int64)
-                target = tl.load(Dst + candidate * LIMBS + limb, active, other=0).to(tl.int64)
-                previous = tl.load(
-                    Dst + tl.maximum(candidate - 1, 0) * LIMBS + limb, active, other=0
+                target = _target_word(
+                    Dst,
+                    DstUids,
+                    candidate,
+                    active,
+                    limb,
+                    N_UNIQUE,
+                    LIMBS,
+                    TARGET_UID_STRIDE,
+                    INDEXED_TARGETS,
+                ).to(tl.int64)
+                previous = _target_word(
+                    Dst,
+                    DstUids,
+                    tl.maximum(candidate - 1, 0),
+                    active,
+                    limb,
+                    N_UNIQUE,
+                    LIMBS,
+                    TARGET_UID_STRIDE,
+                    INDEXED_TARGETS,
                 ).to(tl.int64)
                 distinct |= target != previous
                 an_word, cr_word = source & ~target, target & ~source
@@ -222,7 +298,17 @@ if _HAVE_TRITON:
                         change ^= tl.where(an1 // 64 == limb, one << (an1 & 63), 0)
                         change ^= tl.where(cr1 // 64 == limb, one << (cr1 & 63), 0)
                     query = (source ^ change).to(tl.int64)
-                    value = tl.load(Dst + mid * LIMBS + limb, mid < N_DST, other=0)
+                    value = _target_word(
+                        Dst,
+                        DstUids,
+                        mid,
+                        mid < N_DST,
+                        limb,
+                        N_UNIQUE,
+                        LIMBS,
+                        TARGET_UID_STRIDE,
+                        INDEXED_TARGETS,
+                    )
                     less |= equal & (value < query)
                     equal &= value == query
                 searching = lo < hi
@@ -238,7 +324,17 @@ if _HAVE_TRITON:
                 if ORDER == 2:
                     change ^= tl.where(an1 // 64 == limb, one << (an1 & 63), 0)
                     change ^= tl.where(cr1 // 64 == limb, one << (cr1 & 63), 0)
-                value = tl.load(Dst + lo * LIMBS + limb, found, other=0).to(tl.uint64)
+                value = _target_word(
+                    Dst,
+                    DstUids,
+                    lo,
+                    found,
+                    limb,
+                    N_UNIQUE,
+                    LIMBS,
+                    TARGET_UID_STRIDE,
+                    INDEXED_TARGETS,
+                ).to(tl.uint64)
                 found &= value == (source ^ change)
             ordinal = candidate
         if WRITE:
@@ -267,6 +363,7 @@ if _HAVE_TRITON:
         ORDER: tl.constexpr,
         SPIN: tl.constexpr,
         PAIRWISE: tl.constexpr,
+        ORDERED_TARGETS: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         """Restore portable move order and emit only the six/four required int64 arrays."""
@@ -279,7 +376,7 @@ if _HAVE_TRITON:
         n_per: tl.constexpr = NP * empty if ORDER == 1 else NP * (NP - 1) * empty * (empty - 1) // 4
         row, ordinal = key // n_per, key % n_per
         an0, an1, cr0, cr1 = _endpoints(Positions, row, ordinal, NP, NORB, ORDER, active)
-        dst = tl.load(TargetOrder + target, active, other=0)
+        dst = target if ORDERED_TARGETS else tl.load(TargetOrder + target, active, other=0)
         tl.store(Output + BASE + move, START + row, active)
         tl.store(Output + TOTAL + BASE + move, dst, active)
         tl.store(Output + 2 * TOTAL + BASE + move, 2 * cr0 + SPIN, active)
@@ -289,6 +386,50 @@ if _HAVE_TRITON:
             tl.store(Output + 3 * TOTAL + BASE + move, 2 * cr1 + SPIN, active)
             tl.store(Output + 4 * TOTAL + BASE + move, 2 * an0 + SPIN, active)
             tl.store(Output + 5 * TOTAL + BASE + move, 2 * an1 + SPIN, active)
+
+
+def _targets_are_sorted(strings: Tensor, indices: Tensor | None = None) -> bool:
+    """Prove strict target order; duplicates retain the original sorting tie behavior."""
+    n = strings.shape[0] if indices is None else indices.numel()
+    if n <= 1:
+        return indices is None or n == 0 or -strings.shape[0] <= int(indices[0]) < strings.shape[0]
+    counts = torch.empty(triton.cdiv(n, _BLOCK), dtype=torch.int32, device=strings.device)
+    limbs = 1 if strings.ndim == 1 else strings.shape[1]
+    _ordered_targets_kernel[(counts.numel(),)](
+        strings,
+        strings if indices is None else indices,
+        counts,
+        n,
+        strings.shape[0],
+        limbs,
+        1 if indices is None else indices.stride(0),
+        indices is not None,
+        _BLOCK,
+    )
+    return not bool(counts.any())
+
+
+def _target_values(unique: Tensor, target_uids: Tensor) -> tuple[Tensor, bool, bool]:
+    """Reuse slices or indexed ordered targets; unordered sets keep the original gather/sort."""
+    limbs = 1 if unique.ndim == 1 else unique.shape[1]
+    n = target_uids.numel()
+    if n * limbs * unique.element_size() < _SORT_TARGET_MIN_BYTES:
+        return unique[target_uids], False, False
+    first, last = int(target_uids[0]), int(target_uids[-1])
+    # N distinct increasing integer uids spanning N positions must be consecutive.
+    contiguous = (
+        target_uids.is_contiguous()
+        and 0 <= first <= last < unique.shape[0]
+        and last - first + 1 == n
+        and _targets_are_sorted(target_uids)
+    )
+    if contiguous:
+        dst = unique[first : last + 1]
+        # Structural uid order need not be bitstring order, so check the values too.
+        return dst, _targets_are_sorted(dst), False
+    if _targets_are_sorted(unique, target_uids):
+        return unique, True, True
+    return unique[target_uids], False, False
 
 
 def enumerate_moves(
@@ -306,7 +447,8 @@ def enumerate_moves(
     The 16 MiB cap covers position tables and tile counts/offsets; input/target
     tables, survivors and library sorting scratch are separate. Pairwise output
     is sorted by excitation ordinal so forward and inverse consumers retain
-    the portable enumerator's summation order.
+    the portable enumerator's summation order. Large strictly ordered targets
+    use a slice or UID-indexed reads without gathered/sorted copies or a permutation array.
     """
     if not _HAVE_TRITON or (not unique.is_cuda and os.environ.get("TRITON_INTERPRET") != "1"):
         raise RuntimeError("Triton move discovery requires CUDA")
@@ -321,7 +463,11 @@ def enumerate_moves(
     unique = unique.contiguous()
     source_uids = source_uids.to(device=unique.device, dtype=torch.int64).contiguous()
     target_uids = target_uids.to(device=unique.device, dtype=torch.int64)
-    dst, target_order = _sort_strings(unique[target_uids])
+    dst, ordered_targets, indexed_targets = _target_values(unique, target_uids)
+    if ordered_targets:
+        target_order = target_uids  # unused: target positions already match the caller's order
+    else:
+        dst, target_order = _sort_strings(dst)
     limbs = 1 if unique.ndim == 1 else unique.shape[1]
     work = n_dst if pairwise else n_per
     tiles = triton.cdiv(work, _BLOCK)
@@ -347,6 +493,7 @@ def enumerate_moves(
             unique,
             source_uids,
             dst,
+            target_uids,
             positions,
             counts,
             counts,
@@ -354,6 +501,7 @@ def enumerate_moves(
             counts,
             start,
             n_dst,
+            unique.shape[0],
             tiles,
             work,
             first_tile,
@@ -364,6 +512,8 @@ def enumerate_moves(
             order,
             pairwise,
             False,
+            target_uids.stride(0),
+            indexed_targets,
             _BLOCK,
         )
         return counts
@@ -413,6 +563,7 @@ def enumerate_moves(
                 unique,
                 source_uids,
                 dst,
+                target_uids,
                 positions,
                 counts,
                 offsets,
@@ -420,6 +571,7 @@ def enumerate_moves(
                 targets,
                 start,
                 n_dst,
+                unique.shape[0],
                 tiles,
                 work,
                 first,
@@ -430,6 +582,8 @@ def enumerate_moves(
                 order,
                 pairwise,
                 True,
+                target_uids.stride(0),
+                indexed_targets,
                 _BLOCK,
             )
             local_base += window_size
@@ -451,6 +605,7 @@ def enumerate_moves(
             order,
             spin_offset,
             pairwise,
+            ordered_targets,
             _BLOCK,
         )
         base += size

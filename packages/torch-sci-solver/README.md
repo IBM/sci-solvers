@@ -6,6 +6,12 @@ MPS, with TPB, GDB and spinless bases, real or complex integrals, and multiple r
 The Hamiltonian-vector product builds on RIKEN's
 [SBD](https://github.com/r-ccs-cms/sbd) implementation.
 
+**Paper: [Eigensolvers for sample-based quantum diagonalization: a controlled
+benchmark](https://arxiv.org/abs/2612.10528).** The paper introduces TorchSCISolver
+and compares eight eigensolver backends on fixed subspaces generated from quantum
+circuit samples and Hartree–Fock expansions. Please [cite it](#citation) when using
+TorchSCISolver.
+
 ## Main features
 
 - [Distributed solving: one subspace across GPUs](#feature-distributed)
@@ -288,3 +294,36 @@ uv run pytest packages/torch-sci-solver/tests
 
 GPU tests skip when the device is unavailable. `torch-sci-solver-smoke` checks
 CPU/CUDA agreement on the bundled molecular data.
+
+## Citation
+
+**If you use TorchSCISolver in your work, please cite our benchmark paper:**
+
+Alex Golts et al., [*Eigensolvers for sample-based quantum diagonalization: a
+controlled benchmark*](https://arxiv.org/abs/2612.10528) (2026).
+
+```bibtex
+@article{golts2026eigensolvers,
+  title = {Eigensolvers for sample-based quantum diagonalization: a controlled benchmark},
+  author = {Golts, Alex and
+            Shoshan, Yoel and
+            Levine, Yishai and
+            Hamri, May and
+            Born, Jannis and
+            Ruch, Patrick and
+            Ratner, Vadim and
+            Raboh, Moshiko and
+            Van Elst, Anna and
+            Zipoli, Federico and
+            Cadow-Gossweiler, Joris and
+            Kosugi, Akihiro and
+            Schaller, Joris and
+            Hexter, Efrat and
+            Manica, Matteo},
+  year = {2026},
+  eprint = {2612.10528},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.MS},
+  url = {https://arxiv.org/abs/2612.10528}
+}
+```

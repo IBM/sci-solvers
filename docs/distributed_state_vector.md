@@ -115,12 +115,16 @@ Hamiltonian is rejected.
 
 ## Capacity and memory
 
-| Basis | Subspace dimension | Runtime |
-|---|---|---|
-| **TPB** | **1 billion** | **≈30 min** |
-| **GDB** | **300 million** | **≈13 h** |
+Largest completed single-node benchmarks:
 
-TPB uses a conservative rounded Davidson time; GDB reports the full solver call.
+| Basis | Subspace dimension | Runtime | Peak GPU allocated | Peak GPU device used | Peak host memory |
+|---|---|---|---|---|---|
+| **TPB** | **3 billion** | **1 h** | **71 GiB** | **77 GiB** | **123 GiB** |
+| **GDB** | **800 million** | **10 h** | **64 GiB** | **78 GiB** | **456 GiB** |
+
+Times cover the full run and values are rounded from single measurements. GPU
+allocation is the maximum PyTorch peak across ranks; device usage is sampled.
+Host memory is the whole-pod cgroup peak, including file cache and preflight.
 
 **Hardware and system:** **8 NVIDIA A100-SXM4-80GB GPUs**
 ground state of **molecule 751** from the
@@ -128,15 +132,12 @@ ground state of **molecule 751** from the
 (120 bits), a real Hamiltonian and **41α + 41β electrons**. Bases were generated
 from Hartree–Fock excitation levels.
 
-GDB used FP32 arithmetic and Davidson storage, Davidson size 20, residual tolerance
-**5e-3**, a **2×4 grid**, an **8 GiB scratch budget per rank**, and **800 GiB host
-RAM** allocated to the job. Full RDMs, S² diagnostics and alpha–beta projection
+GDB used FP32 arithmetic and Davidson storage; TPB used FP64 arithmetic and FP32
+Davidson storage. Both used Davidson size **4**, residual tolerance **5e-3**, a
+**2×4 grid**, and **800 GiB host RAM** allocated to the job. GDB had an **8 GiB
+scratch budget per rank**. Full RDMs, S² diagnostics and alpha–beta projection
 were disabled. Wall-clock time includes input loading, basis generation, setup,
 connectivity, Davidson and result return; scheduling and installation are excluded.
-TPB used FP64 arithmetic and FP32 Davidson storage, Davidson size **9** and
-residual tolerance **1e-5**.
-
-The 300M runtime was reported separately; its memory peaks are not recorded here.
 
 See the [engine API](api/torch_sci_solver/torch_impl/qiskit_adapter.md) for complete
 option definitions and return types.
