@@ -148,7 +148,7 @@ from torch_sci_solver.torch_impl.pair_tiles import (
     PairTileBounds,
     pair_tile_fragments,
 )
-from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
+from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis, _pair_index_dtype
 
 # One send and one receive buffer for the one-time exchange of int64 pair requests.
 _PAIR_REQUEST_CHUNK_BYTES = 16 << 20
@@ -884,6 +884,8 @@ class StagedPairExchange:
         tag: Base P2P tag; stage ``s`` uses ``tag + s``.
         workspace_elements: Largest amplitude rectangle gathered by the caller;
             reserve room for its values, contiguous slice and bounded lookup.
+        lookup_index_bytes: Bytes per uploaded remote ordering ID; zero when
+            the caller uses a precomputed stage plan without an ordering upload.
 
     Attributes:
         needed: The per-stage index lists, entry ``s`` being stage ``s``'s order.
@@ -912,6 +914,7 @@ class StagedPairExchange:
         group: Optional[Any] = None,
         tag: int = 0,
         workspace_elements: int = 0,
+        lookup_index_bytes: int = 0,
     ) -> None:
         """Compute the per-stage send positions and receive lengths."""
         self.rank = int(rank)
@@ -923,6 +926,7 @@ class StagedPairExchange:
         self.group = group
         self._tag = int(tag)
         self._workspace_elements = int(workspace_elements)
+        self._lookup_index_bytes = int(lookup_index_bytes)
         self.local_index = (
             torch.as_tensor(local_index, dtype=torch.int64).reshape(-1).detach().cpu()
         )
@@ -1103,7 +1107,10 @@ class StagedPairExchange:
         lookup_bytes = min(self._workspace_elements, _RECT_LOOKUP_CHUNK_ELEMENTS) * (
             32 + element_bytes
         )
-        headroom = send_bytes + max(
+        # The sorted remote ordering array is uploaded whole alongside the
+        # bounded query batch. It cannot share the receive's amplitude storage.
+        order_bytes = self._max_recv * self._lookup_index_bytes
+        headroom = send_bytes + order_bytes + max(
             256 << 20, self._max_recv * element_bytes, gather_bytes + lookup_bytes
         )
         return sum(sizes) * element_bytes + headroom > available
@@ -1515,6 +1522,9 @@ class LocalPairTileOperator:
             world_size=self._world_size,
             group=group,
             tag=int(tag),
+            lookup_index_bytes=torch.empty(
+                (), dtype=_pair_index_dtype(self.n)
+            ).element_size(),
             workspace_elements=max(
                 max(
                     (
@@ -1559,8 +1569,20 @@ class LocalPairTileOperator:
         if stage == 0:
             local = self.bounds.local_of_global(pair_index.to(self.bounds.pair_index.device))
             return x_local[local.to(x_local.device)]
-        order = self._needed_stages[stage].to(buffer.device)
-        return buffer[torch.searchsorted(order, pair_index.to(order.device))]
+        order = self._stage_order(stage, buffer)
+        return buffer[torch.searchsorted(order, pair_index.to(device=order.device, dtype=order.dtype))]
+
+    def _stage_order(self, stage: int, buffer: Tensor) -> Tensor:
+        """Upload exact remote IDs in their smallest supported storage width.
+
+        The global pair count bounds every ID. The common storage policy keeps
+        small bases and counts above int32 on int64. Convert on the CPU before
+        uploading so narrowing never retains a full int64 GPU copy.
+        """
+        order = self._needed_stages[stage]
+        if buffer.device.type == "cuda":
+            order = order.to(dtype=_pair_index_dtype(self.bounds.n_pairs))
+        return order.to(buffer.device)
 
     def _rect_values_bounded(
         self,
@@ -1573,7 +1595,7 @@ class LocalPairTileOperator:
         """Fill a large amplitude rectangle with bounded index and gather workspace."""
         source = x_local if stage == 0 else buffer
         order = (
-            self.bounds.pair_index if stage == 0 else self._needed_stages[stage].to(buffer.device)
+            self.bounds.pair_index if stage == 0 else self._stage_order(stage, buffer)
         )
         if stage == 0 and not order.numel():
             raise ValueError("global pair index outside this tile")
@@ -1582,7 +1604,9 @@ class LocalPairTileOperator:
         invalid = torch.zeros((), dtype=torch.bool, device=order.device) if stage == 0 else None
         for start in range(0, count, _RECT_LOOKUP_CHUNK_ELEMENTS):
             stop = min(start + _RECT_LOOKUP_CHUNK_ELEMENTS, count)
-            pair_index = _rect_pair_index_chunk(group, rect, start, stop).to(order.device)
+            pair_index = _rect_pair_index_chunk(group, rect, start, stop).to(
+                device=order.device, dtype=order.dtype
+            )
             local = torch.searchsorted(order, pair_index)
             if invalid is not None:
                 # Check every owned index, with one scalar synchronization after
@@ -1703,6 +1727,17 @@ class LocalPairTileOperator:
         released = sum(buffer.numel() * buffer.element_size() for buffer in buffers or ())
         self._exchange._buffers = None
         self._exchange._buffer_key = None
+        return released
+
+    def release_move_caches(self) -> int:
+        """Retire reusable move tables; subsequent component solves rebuild them lazily."""
+        released = self._pair_helpers.release_caches()
+        for cache in (self._ss_move_cache, self._ab_move_cache):
+            if cache is not None:
+                released += cache.used_bytes
+                cache.entries.clear()
+                cache.used_bytes = 0
+                cache.full = False
         return released
 
     def __call__(self, x_local: Tensor) -> Tensor:

@@ -300,6 +300,17 @@ class PairHelpers:
                 "explicit per-pair arrays it does not store."
             )
 
+    def release_caches(self) -> int:
+        """Drop survivor payloads without changing helpers or future streamed excitation sets."""
+        released = 0
+        for cache in (self._ab_cache, self._same_spin_cache):
+            if cache is not None:
+                released += cache.used_bytes
+                cache.entries.clear()
+                cache.used_bytes = 0
+                cache.full = False
+        return released
+
     # ---- same-spin -----------------------------------------------------
     def asingles(self, pair_range: tuple[int, int] | None = None) -> Iterator[dict[str, Tensor]]:
         """Stream α single excitations, chunk by chunk.

@@ -10,6 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 
 import weakref
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1687,7 +1688,7 @@ def test_bounded_rectangle_gather_preserves_values_and_limits_indices(
         )
     rect = dpt._ByBetaRect(0, 1, 5, 1, 6, (), ())
     order = grid.flatten()
-    tile = _lookup_tile(order)
+    tile = replace(_lookup_tile(order), n_pairs=base + 90)
     operator = object.__new__(dpt.LocalPairTileOperator)
     operator.bounds = tile
     operator._needed_stages = [order.cpu(), order.cpu()]
@@ -1777,6 +1778,9 @@ def test_bounded_rectangles_tiled_matvec_matches_reference(
         )
         actual = operator(vector[bounds.pair_index])
         torch.testing.assert_close(actual, expected[bounds.pair_index])
+        operator.release_move_caches()
+        rebuilt = operator(vector[bounds.pair_index])
+        torch.testing.assert_close(rebuilt, expected[bounds.pair_index])
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -1963,6 +1967,7 @@ def test_exchange_pressure_counts_reusable_cache_and_send_workspace(
     exchange = object.__new__(dpt.StagedPairExchange)
     exchange._max_recv = 100 << 20
     exchange._workspace_elements = 0
+    exchange._lookup_index_bytes = 0
     exchange._buffers = None
     exchange._send_index = {1: torch.empty(0, dtype=torch.int64)}
     reference = SimpleNamespace(device=torch.device("cuda", 0), element_size=lambda: 4)
@@ -1981,6 +1986,7 @@ def test_exchange_pressure_reserves_gathers_and_credits_existing_buffers(
     exchange = object.__new__(dpt.StagedPairExchange)
     exchange._max_recv = 100 << 20
     exchange._workspace_elements = 0
+    exchange._lookup_index_bytes = 0
     exchange._buffers = None
     exchange._send_index = {1: None}
     reference = SimpleNamespace(device=torch.device("cuda", 0), element_size=lambda: 4)
@@ -2010,6 +2016,7 @@ def test_exchange_reassesses_cuda_and_reuses_largest_buffer(
     exchange.needed = [torch.empty(n) for n in (0, 3, 11, 5)]
     exchange._max_recv = 11
     exchange._workspace_elements = 0
+    exchange._lookup_index_bytes = 0
     exchange._send_index = {1: None}
     exchange._buffers = exchange._buffer_key = None
     element_bytes = torch.empty((), dtype=dtype).element_size()
@@ -2459,10 +2466,12 @@ def test_released_receive_buffers_rebuild_gloo(
 
 @pytest.mark.parametrize("complex_values", [False, True])
 @pytest.mark.parametrize("n_roots", [1, 2])
+@pytest.mark.parametrize("pressure", [False, True])
 def test_receive_buffers_release_before_connectivity(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, complex_values: bool, n_roots: int
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, complex_values: bool, n_roots: int,
+    pressure: bool,
 ) -> None:
-    """Release staged values before the exact component check without changing solver energies."""
+    """Retire receives and pressured caches without changing real/complex multiroot energies."""
     if not (dist.is_available() and dist.is_gloo_available()):
         pytest.skip("gloo is required")
     h1, eri, strings = _synthetic_h4()
@@ -2497,6 +2506,7 @@ def test_receive_buffers_release_before_connectivity(
     engine._inside_distributed = True
     operators = []
     refs = []
+    move_refs = []
     checked = False
     constructor = dpt.LocalPairTileOperator
     run = engine._run_davidson_distributed_local
@@ -2513,18 +2523,33 @@ def test_receive_buffers_release_before_connectivity(
         exchange._buffers = [torch.empty(3), torch.empty(7)]
         exchange._buffer_key = (torch.float32, torch.device("cpu"))
         refs.extend(weakref.ref(buffer) for buffer in exchange._buffers)
+        for cache in (operators[-1]._ss_move_cache, operators[-1]._ab_move_cache):
+            assert cache is not None
+            payload = torch.empty(7)
+            cache.entries[("lifetime",)] = (payload,)
+            cache.used_bytes += payload.numel() * payload.element_size()
+            cache.full = True
+            move_refs.append(weakref.ref(payload))
         return result
 
     def check_components(*args: Any, **kw: Any) -> Any:
         nonlocal checked
         assert refs and all(ref() is None for ref in refs)
         assert operators[-1]._exchange._buffers is None
+        assert all((ref() is None) == pressure for ref in move_refs)
+        if pressure:
+            assert all(not cache.full and cache.used_bytes == 0 for cache in (
+                operators[-1]._ss_move_cache, operators[-1]._ab_move_cache
+            ))
         checked = True
         return components(*args, **kw)
 
     monkeypatch.setattr(dpt, "LocalPairTileOperator", capture)
     monkeypatch.setattr(engine, "_run_davidson_distributed_local", seed_buffers)
     monkeypatch.setattr(engine, "_pair_blocks", check_components)
+    if pressure:
+        monkeypatch.setattr(qiskit_adapter, "_pair_connectivity_budget",
+                            lambda _n, budget, _device, _context: min(budget, 32 << 10))
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
     try:
         actual = engine(basis, h1, eri, 4, (2, 2))
@@ -2534,3 +2559,158 @@ def test_receive_buffers_release_before_connectivity(
         )
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("count,expected", [
+    (10_000_000, torch.int64), (16_777_216, torch.int32),
+    (1_100_000_000, torch.int32), (2**31 - 1, torch.int32),
+    (2**31, torch.int64), (3_000_000_000, torch.int64),
+])
+def test_remote_order_narrows_before_upload_without_overflow(
+    count: int, expected: torch.dtype
+) -> None:
+    """Virtual large bases retain terminal IDs and never upload a wide intermediate."""
+    ids = torch.tensor([0, count // 2, count - 1], dtype=torch.int64)
+    operator = object.__new__(dpt.LocalPairTileOperator)
+    operator.bounds = SimpleNamespace(n_pairs=count)
+    operator._needed_stages = [ids, ids]
+    uploads = []
+    original_to = torch.Tensor.to
+
+    def to(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if args and args[0] == torch.device("cuda", 0):
+            uploads.append((tensor.dtype, tensor.numel()))
+            return tensor
+        return original_to(tensor, *args, **kwargs)
+
+    with patch.object(torch.Tensor, "to", to):
+        got = operator._stage_order(1, SimpleNamespace(device=torch.device("cuda", 0)))
+    assert uploads == [(expected, 3)] and got.dtype == expected
+    assert torch.equal(got.to(torch.int64), ids) and ids.dtype == torch.int64
+    assert operator._stage_order(1, torch.empty(0)).data_ptr() == ids.data_ptr()
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_remote_rectangle_uses_matching_narrow_ids(
+    monkeypatch: pytest.MonkeyPatch, bounded: bool, dtype: torch.dtype
+) -> None:
+    """Both gather paths keep exact complex amplitudes with IDs near the int32 bound."""
+    grid = 2**31 - 100 + torch.arange(12, dtype=torch.int64)
+    group = pair_blocks._Group(torch.arange(3), torch.arange(4), pair_idx=grid)
+    rect = dpt._ByBetaRect(0, 1, 3, 1, 4, (), ())
+    operator = object.__new__(dpt.LocalPairTileOperator)
+    source = torch.randn(12, dtype=dtype)
+    monkeypatch.setattr(operator, "_stage_order", lambda _stage, _buffer: grid.to(torch.int32))
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_MIN_BYTES", 0 if bounded else 1 << 30)
+    monkeypatch.setattr(dpt, "_RECT_LOOKUP_CHUNK_ELEMENTS", 2)
+    searchsorted = torch.searchsorted
+    seen = []
+
+    def search(order: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
+        assert order.dtype == query.dtype == torch.int32
+        seen.append(query.numel())
+        return searchsorted(order, query)
+
+    monkeypatch.setattr(torch, "searchsorted", search)
+    got = operator._rect_values(1, source, source, group, rect)
+    assert torch.equal(got, source.reshape(3, 4)[1:3, 1:4].flatten())
+    assert seen and (max(seen) <= 2 if bounded else seen == [6])
+
+
+def test_exchange_pressure_includes_full_remote_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A whole ordering upload can require one receive even when query batches are small."""
+    exchange = object.__new__(dpt.StagedPairExchange)
+    exchange._max_recv = 100 << 20
+    exchange._workspace_elements = 1
+    exchange._buffers = None
+    exchange._send_index = {1: None}
+    reference = SimpleNamespace(device=torch.device("cuda", 0), element_size=lambda: 4)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (1400 << 20, 8 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 0)
+    sizes = [100 << 20, 100 << 20]
+    exchange._lookup_index_bytes = 0
+    assert not exchange._single_buffer_required(reference, sizes)
+    for width in (4, 8):
+        exchange._lookup_index_bytes = width
+        assert exchange._single_buffer_required(reference, sizes)
+
+
+@pytest.mark.parametrize("count", [10_000_000, 1_000_000_000, 2**31])
+def test_connectivity_budget_preserves_forest_headroom_and_peer_minimum(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    """The budget tracks free/reusable GPU bytes and the exact distributed ID width."""
+    from torch_sci_solver.torch_impl import hamiltonian_blocks as hb
+
+    device = torch.device("cuda", 0)
+    context = SimpleNamespace(world_size=8)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (70 << 30, 80 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 2 << 30)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 3 << 30)
+    tensor = torch.tensor
+    monkeypatch.setattr(torch, "tensor", lambda value, **kw: tensor(value, **(kw | {"device": "cpu"})))
+    peer = 8 << 30
+    monkeypatch.setattr(hb, "all_reduce_fn", lambda _ctx, _op: lambda v: v.clamp_max_(peer))
+    assert qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context) == 8 << 30
+    peer = 64 << 20
+    assert qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context) == peer
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (count * 16 + (512 << 20), 80 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 2 << 30)
+    peer = 8 << 30
+    budget = qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context)
+    forest_bytes = count * (16 if count < 2**31 else 24)
+    if count < 2**31:
+        assert 2 * budget + forest_bytes + (128 << 20) <= count * 16 + (512 << 20)
+        assert budget < 8 << 30
+    else:
+        assert budget == 32 << 10
+    assert qiskit_adapter._pair_connectivity_budget(count, 8 << 30, torch.device("cpu")) == 8 << 30
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_pressured_pair_fallback_keeps_exact_components_and_cache_ownership(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    """Smaller uncached chunks preserve disconnected blocks, seeds and complex weights."""
+    from test_cold_seed_blocks import NORB, PAIRS
+    from torch_sci_solver.torch_impl import connectivity
+
+    basis = pair_basis_from_arrays(*PAIRS, n_orb=NORB)
+    helpers = generate_pair_helpers(basis, NORB, block_matvec="off", budget_bytes=1 << 20,
+                                    use_triton=False)
+    engine = make_torch_sci_solver(device="cpu", mode="gdb", matvec_impl="torch", dtype=dtype,
+                                  apply_ab_projection=False)
+    monkeypatch.setattr(connectivity, "is_connected", lambda *_args, **_kw: False)
+    diagonal = torch.linspace(-1, 1, basis.n_pairs, dtype=dtype.to_real())
+    try:
+        reference = engine._pair_blocks(basis, helpers, NORB, diagonal)
+        assert reference is not None and reference.n_nonempty == 4
+        saved = (helpers._same_spin_cache, helpers._ab_cache, helpers.budget_bytes)
+        calls = []
+        original = pair_helpers._stream_same_spin_dedup
+
+        def stream(**kw: Any) -> Any:
+            calls.append(kw["budget_bytes"])
+            assert kw["cache"] is None
+            return original(**kw)
+
+        monkeypatch.setattr(qiskit_adapter, "_pair_connectivity_budget", lambda *_args: 32 << 10)
+        monkeypatch.setattr(pair_helpers, "_stream_same_spin_dedup", stream)
+        actual = engine._pair_blocks(basis, helpers, NORB, diagonal)
+        assert actual is not None and calls == [32 << 10] * 4
+        for field in ("labels", "minima", "seeds", "trivial", "sizes"):
+            assert torch.equal(getattr(actual, field), getattr(reference, field))
+        assert saved == (helpers._same_spin_cache, helpers._ab_cache, helpers.budget_bytes)
+        vector = torch.randn(basis.n_pairs, dtype=dtype)
+        torch.testing.assert_close(actual.weights(vector), reference.weights(vector))
+        helpers.release_caches()
+        assert helpers._same_spin_cache is not None and helpers._same_spin_cache.used_bytes == 0
+        # Rebuilding a cleared cache must enumerate precisely the original graph.
+        monkeypatch.setattr(pair_helpers, "_stream_same_spin_dedup", original)
+        monkeypatch.setattr(qiskit_adapter, "_pair_connectivity_budget", lambda _n, cap, *_args: cap)
+        rebuilt = engine._pair_blocks(basis, helpers, NORB, diagonal)
+        assert rebuilt is not None and torch.equal(rebuilt.labels, reference.labels)
+    finally:
+        engine.close()

@@ -506,6 +506,33 @@ def _validate_ci_basis_limbs(
             )
 
 
+def _pair_connectivity_budget(
+    n_pairs: int, budget_bytes: int, device: torch.device, context: Any = None
+) -> int:
+    """Leave room for the exact pair forest and its distributed merge buffers.
+
+    A parent occupies eight bytes per determinant. Distributed merging adds
+    two four-byte labels below 2**31 determinants, or two eight-byte labels
+    above it. Half the remaining usable memory is available for enumeration;
+    the other half and 128 MiB cover overlapping chunks and allocator overhead.
+    Ample-memory and CPU calls retain the caller's budget.
+    """
+    if device.type != "cuda":
+        return budget_bytes
+    free, _total = torch.cuda.mem_get_info(device)
+    available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    label_bytes = 4 if n_pairs < 2**31 else 8
+    ranks = 1 if context is None else context.world_size
+    forest_bytes = n_pairs * (8 + (2 * label_bytes if ranks > 1 else 0))
+    budget = min(budget_bytes, max(32 << 10, (available - forest_bytes - (128 << 20)) // 2))
+    if ranks > 1:
+        from torch_sci_solver.torch_impl.hamiltonian_blocks import all_reduce_fn
+
+        value = torch.tensor(budget, dtype=torch.int64, device=device)
+        budget = int(all_reduce_fn(context, "min")(value))
+    return budget
+
+
 def _rank_consistent_memory_budget(dist_ctx) -> "Optional[int]":
     """Usable device-memory estimate, agreed across all ranks.
 
@@ -6330,6 +6357,21 @@ class TorchSCISolver:
                 n * (context.rank + 1) // context.world_size,
             )
         if forest is None:
+            budget = _pair_connectivity_budget(
+                n, pair_helpers.budget_bytes, diagonal.device, context
+            )
+            if budget < pair_helpers.budget_bytes:
+                _LOGGER.warning(
+                    "GDB connectivity: reducing fallback workspace from %.1f to %.1f MiB; "
+                    "survivor caching is disabled for this check.",
+                    pair_helpers.budget_bytes / (1 << 20),
+                    budget / (1 << 20),
+                )
+                # A separate view preserves the matvec's budget and cache
+                # ownership if another disconnected component needs a solve.
+                pair_helpers = dataclasses.replace(
+                    pair_helpers, budget_bytes=budget, string_cache_bytes=0
+                )
             streams = (
                 pair_helpers.asingles,
                 pair_helpers.bsingles,
@@ -11118,6 +11160,23 @@ class TorchSCISolver:
         if local_gdb and tiled:
             assert local_operator is not None
             released = local_operator.release_receive_buffers()
+            # Component seeds are generated separately; the initial seed is
+            # no longer needed after the first solve.
+            W = None
+            budget = _pair_connectivity_budget(
+                orig_pair_basis.n_pairs, orig_pair_helpers.budget_bytes, dev, dist_ctx
+            )
+            if budget < orig_pair_helpers.budget_bytes:
+                cache_bytes = local_operator.release_move_caches()
+                if orig_pair_helpers is not pair_helpers:
+                    cache_bytes += orig_pair_helpers.release_caches()
+                released += cache_bytes
+                if cache_bytes:
+                    _LOGGER.warning(
+                        "GDB connectivity: released %.1f MiB of GPU move-cache storage; "
+                        "component solves rebuild it if needed.",
+                        cache_bytes / (1 << 20),
+                    )
             if released and dev.type == "cuda":
                 # Connectivity needs no staged amplitudes. Return their unused
                 # storage to CUDA here; other component solves rebuild it lazily.
