@@ -538,8 +538,9 @@ def test_cgs2_reuses_owned_vector(
     projections = []
     addmv = torch.addmv
 
-    def project(input: torch.Tensor, matrix: torch.Tensor, coefficients: torch.Tensor,
-                **kwargs: Any) -> torch.Tensor:
+    def project(
+        input: torch.Tensor, matrix: torch.Tensor, coefficients: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
         assert input is vector and kwargs["out"] is vector
         projections.append(coefficients.numel())
         return addmv(input, matrix, coefficients, **kwargs)
@@ -638,15 +639,18 @@ def test_owned_corrections_preserve_davidson(
     actual_energies = torch.as_tensor(actual[0]).reshape(-1)
     reference_energies = torch.as_tensor(reference[0]).reshape(-1)
     torch.testing.assert_close(actual_energies, reference_energies, rtol=0, atol=eps)
-    torch.testing.assert_close(actual_energies, exact[:1].to(actual_energies.dtype),
-                               rtol=0, atol=eps)
+    torch.testing.assert_close(
+        actual_energies, exact[:1].to(actual_energies.dtype), rtol=0, atol=eps
+    )
     actual_vectors = actual[1].reshape(1, n)
     reference_vectors = reference[1].reshape(1, n)
     overlap = (reference_vectors.conj() * actual_vectors).sum(dim=1, keepdim=True)
     aligned = actual_vectors * overlap.conj() / overlap.abs()
     torch.testing.assert_close(aligned, reference_vectors, rtol=0, atol=2 * eps / gap)
-    for energies, vectors in ((actual_energies, actual_vectors),
-                             (reference_energies, reference_vectors)):
+    for energies, vectors in (
+        (actual_energies, actual_vectors),
+        (reference_energies, reference_vectors),
+    ):
         residuals = vectors @ hamiltonian.T - energies.to(dtype).unsqueeze(1) * vectors
         # Fresh products can differ slightly from the carried Ritz products
         # after a restart, in both the reference and the fused path.
@@ -2124,7 +2128,10 @@ def test_private_seed_released_before_local_matvec(
     )
     assert torch.equal(actual[1].reshape(n_roots, count), expected[1])
     torch.testing.assert_close(
-        expected[0], torch.linalg.eigvalsh(hamiltonian)[:n_roots].to(torch.float64), rtol=0, atol=eps
+        expected[0],
+        torch.linalg.eigvalsh(hamiltonian)[:n_roots].to(torch.float64),
+        rtol=0,
+        atol=eps,
     )
     assert torch.equal(start, original_start) and torch.equal(diagonal, original_diagonal)
 
