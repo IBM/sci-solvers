@@ -882,6 +882,8 @@ class StagedPairExchange:
         world_size: Number of ranks.
         group: Process group used by every collective and P2P op.
         tag: Base P2P tag; stage ``s`` uses ``tag + s``.
+        workspace_elements: Largest amplitude rectangle gathered by the caller;
+            reserve room for its values, contiguous slice and bounded lookup.
 
     Attributes:
         needed: The per-stage index lists, entry ``s`` being stage ``s``'s order.
@@ -909,6 +911,7 @@ class StagedPairExchange:
         world_size: int,
         group: Optional[Any] = None,
         tag: int = 0,
+        workspace_elements: int = 0,
     ) -> None:
         """Compute the per-stage send positions and receive lengths."""
         self.rank = int(rank)
@@ -919,6 +922,7 @@ class StagedPairExchange:
             raise ValueError(f"rank must be in [0, {self.world_size}), got {self.rank}")
         self.group = group
         self._tag = int(tag)
+        self._workspace_elements = int(workspace_elements)
         self.local_index = (
             torch.as_tensor(local_index, dtype=torch.int64).reshape(-1).detach().cpu()
         )
@@ -1070,7 +1074,7 @@ class StagedPairExchange:
         return position
 
     def _single_buffer_required(self, reference: Tensor, sizes: Sequence[int]) -> bool:
-        """Keep room for send packing and one stage-sized kernel workspace on CUDA."""
+        """Keep room for send packing, amplitude gathers and lookup workspace on CUDA."""
         if reference.device.type != "cuda" or sum(sizes) <= self._max_recv:
             return False
         free, _total = torch.cuda.mem_get_info(reference.device)
@@ -1080,6 +1084,9 @@ class StagedPairExchange:
             + torch.cuda.memory_reserved(reference.device)
             - torch.cuda.memory_allocated(reference.device)
         )
+        # The estimate includes the full receive capacity below. Count existing
+        # buffers as reusable so later matvecs do not charge that capacity twice.
+        available += sum(buffer.numel() * buffer.element_size() for buffer in self._buffers or ())
         element_bytes = reference.element_size()
         # A non-aliasing send needs both int64 positions and packed values.
         send_bytes = max(
@@ -1090,41 +1097,62 @@ class StagedPairExchange:
             ),
             default=0,
         )
-        headroom = send_bytes + max(256 << 20, self._max_recv * element_bytes)
+        # A gathered rectangle can overlap a contiguous slice for a slab kernel.
+        # Lookup batches also hold several int64 index arrays and gathered values.
+        gather_bytes = 2 * self._workspace_elements * element_bytes
+        lookup_bytes = min(self._workspace_elements, _RECT_LOOKUP_CHUNK_ELEMENTS) * (
+            32 + element_bytes
+        )
+        headroom = send_bytes + max(
+            256 << 20, self._max_recv * element_bytes, gather_bytes + lookup_bytes
+        )
         return sum(sizes) * element_bytes + headroom > available
 
     def _ensure_buffers(self, reference: Tensor) -> None:
         """Choose one common schedule and allocate only its required receive capacity.
 
-        The decision is made once per dtype/device, avoiding a collective in
-        every matvec. One pressured rank selects serial reuse for all peers.
+        CUDA ranks reassess at each matvec while using two buffers: Davidson
+        storage and move tables can grow after the first call. One pressured
+        rank selects serial reuse for all peers, retained until buffers are
+        rebuilt. CPU ranks reuse the original schedule without repeated checks.
         """
         key = (reference.dtype, reference.device)
-        if self._buffers is None or self._buffer_key != key:
+        rebuild = self._buffers is None or self._buffer_key != key
+        if not rebuild and (reference.device.type != "cuda" or self._single_buffer):
+            return
+        if rebuild:
             # Release old precision buffers before measuring available space.
             self._buffers = None
-            sizes = [
-                max(
-                    (self.needed[s].numel() for s in range(1, self.world_size) if s % 2 == parity),
-                    default=0,
-                )
-                for parity in range(2)
-            ]
-            single = torch.tensor(
-                int(self._single_buffer_required(reference, sizes)),
-                dtype=torch.int32,
-                device=reference.device,
+        sizes = [
+            max(
+                (self.needed[s].numel() for s in range(1, self.world_size) if s % 2 == parity),
+                default=0,
             )
-            dist = _dist()
-            dist.all_reduce(single, op=dist.ReduceOp.MAX, group=self.group)
-            self._single_buffer = bool(single.item())
-            if self._single_buffer:
-                sizes = [self._max_recv]
-                logging.getLogger(__name__).warning(
-                    "GDB rank %s: GPU memory pressure selects one receive buffer; "
-                    "disabling prefetch between remote stages.",
-                    self.rank,
-                )
+            for parity in range(2)
+        ]
+        single = torch.tensor(
+            int(self._single_buffer_required(reference, sizes)),
+            dtype=torch.int32,
+            device=reference.device,
+        )
+        dist = _dist()
+        dist.all_reduce(single, op=dist.ReduceOp.MAX, group=self.group)
+        self._single_buffer = bool(single.item())
+        if self._single_buffer:
+            logging.getLogger(__name__).warning(
+                "GDB rank %s: GPU memory pressure selects one receive buffer; "
+                "disabling prefetch between remote stages and saving %.1f MiB of receive storage.",
+                self.rank,
+                (sum(sizes) - self._max_recv) * reference.element_size() / (1 << 20),
+            )
+            if not rebuild:
+                # Reuse the largest buffer; allocating another under pressure
+                # would briefly retain all three buffers and could itself OOM.
+                assert self._buffers is not None
+                self._buffers = [max(self._buffers, key=lambda buffer: buffer.numel())]
+                return
+            sizes = [self._max_recv]
+        if rebuild:
             width = 2 if reference.dtype.is_complex else 1
             dtype = reference.dtype.to_real() if reference.dtype.is_complex else reference.dtype
             self._buffers = [
@@ -1487,6 +1515,26 @@ class LocalPairTileOperator:
             world_size=self._world_size,
             group=group,
             tag=int(tag),
+            workspace_elements=max(
+                max(
+                    (
+                        rect.n_rows * rect.n_cols
+                        for stage in self._beta_rects
+                        for rect in stage
+                        if rect.alpha_dests or rect.ab_dests
+                    ),
+                    default=0,
+                ),
+                max(
+                    (
+                        rect.n_rows * rect.n_cols
+                        for stage in self._alpha_rects
+                        for rect in stage
+                        if rect.beta_dests
+                    ),
+                    default=0,
+                ),
+            ),
         )
 
     def _rect_values(

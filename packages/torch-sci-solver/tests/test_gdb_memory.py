@@ -1962,6 +1962,8 @@ def test_exchange_pressure_counts_reusable_cache_and_send_workspace(
     """Use GPU bytes, including reusable allocator storage, rather than determinant thresholds."""
     exchange = object.__new__(dpt.StagedPairExchange)
     exchange._max_recv = 100 << 20
+    exchange._workspace_elements = 0
+    exchange._buffers = None
     exchange._send_index = {1: torch.empty(0, dtype=torch.int64)}
     reference = SimpleNamespace(device=torch.device("cuda", 0), element_size=lambda: 4)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (1 << 30, 8 << 30))
@@ -1970,6 +1972,88 @@ def test_exchange_pressure_counts_reusable_cache_and_send_workspace(
     assert exchange._single_buffer_required(reference, [100 << 20, 100 << 20])
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 2 << 30)
     assert not exchange._single_buffer_required(reference, [100 << 20, 100 << 20])
+
+
+def test_exchange_pressure_reserves_gathers_and_credits_existing_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Account for a full amplitude rectangle without charging live receives twice."""
+    exchange = object.__new__(dpt.StagedPairExchange)
+    exchange._max_recv = 100 << 20
+    exchange._workspace_elements = 0
+    exchange._buffers = None
+    exchange._send_index = {1: None}
+    reference = SimpleNamespace(device=torch.device("cuda", 0), element_size=lambda: 4)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (1 << 30, 8 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 0)
+    sizes = [100 << 20, 100 << 20]
+    assert exchange._single_buffer_required(reference, sizes)
+    # Meta tensors model receive capacities without allocating hundreds of MiB.
+    exchange._buffers = [torch.empty(size, device="meta") for size in sizes]
+    assert not exchange._single_buffer_required(reference, sizes)
+    exchange._workspace_elements = 150 << 20
+    assert exchange._single_buffer_required(reference, sizes)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64, torch.complex128])
+@pytest.mark.parametrize("pressure_source", ["local", "peer"])
+def test_exchange_reassesses_cuda_and_reuses_largest_buffer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    dtype: torch.dtype, pressure_source: str,
+) -> None:
+    """Growing local or peer pressure downgrades collectively without a third allocation."""
+    exchange = object.__new__(dpt.StagedPairExchange)
+    exchange.rank, exchange.world_size, exchange.group = 1, 4, None
+    exchange.needed = [torch.empty(n) for n in (0, 3, 11, 5)]
+    exchange._max_recv = 11
+    exchange._workspace_elements = 0
+    exchange._send_index = {1: None}
+    exchange._buffers = exchange._buffer_key = None
+    element_bytes = torch.empty((), dtype=dtype).element_size()
+    reference = SimpleNamespace(
+        device=torch.device("cuda", 0), dtype=dtype, element_size=lambda: element_bytes,
+    )
+    free_bytes = 1 << 30
+    calls, allocations = [], []
+    original_empty, original_tensor = torch.empty, torch.tensor
+
+    def cpu_empty(size: int, **kwargs: Any) -> torch.Tensor:
+        allocations.append(size)
+        return original_empty(size, **(kwargs | {"device": "cpu"}))
+
+    def cpu_tensor(value: Any, **kwargs: Any) -> torch.Tensor:
+        return original_tensor(value, **(kwargs | {"device": "cpu"}))
+
+    def reduce(flag: torch.Tensor, **kwargs: Any) -> None:
+        assert kwargs["op"] == dist.ReduceOp.MAX
+        calls.append(flag.item())
+        if pressure_source == "peer" and len(calls) == 3:
+            flag.fill_(1)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch, "tensor", cpu_tensor)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (free_bytes, 8 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 0)
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    exchange._ensure_buffers(reference)
+    assert not exchange._single_buffer
+    refs = [weakref.ref(buffer) for buffer in exchange._buffers]
+    exchange._ensure_buffers(reference)
+    assert len(calls) == 2 and len(allocations) == 2
+    assert all(ref() is buffer for ref, buffer in zip(refs, exchange._buffers))
+    if pressure_source == "local":
+        free_bytes = (256 << 20) - (64 << 10)
+    exchange._ensure_buffers(reference)
+    assert calls == [0, 0, int(pressure_source == "local")]
+    assert exchange._single_buffer and len(exchange._buffers) == 1
+    assert exchange._buffers[0] is refs[0]() and refs[1]() is None
+    assert len(allocations) == 2  # Downgrade reuses storage rather than allocating a third buffer.
+    assert "one receive buffer" in caplog.text
+    free_bytes = 1 << 30
+    exchange._ensure_buffers(reference)
+    assert exchange._single_buffer and len(calls) == 3 and len(allocations) == 2
 
 
 def _serial_tile_operator_worker(
