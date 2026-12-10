@@ -2025,6 +2025,137 @@ def test_ab_slab_releases_previous_chunk_before_next_factors(
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("n_roots", [1, 2])
+def test_private_seed_released_before_local_matvec(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, n_roots: int
+) -> None:
+    """Free normalized seeds before H @ C while preserving starts and convergence."""
+    count = 8
+    diagonal = torch.arange(1, count + 1, dtype=dtype.to_real())
+    hamiltonian = torch.diag(diagonal).to(dtype)
+    coupling = 0.05j if dtype.is_complex else 0.05
+    for i in range(count - 1):
+        hamiltonian[i, i + 1] = coupling
+        hamiltonian[i + 1, i] = hamiltonian[i, i + 1].conj()
+    start = torch.eye(count, dtype=dtype)[:n_roots].clone()
+    original_start, original_diagonal = start.clone(), diagonal.clone()
+    refs: list[weakref.ReferenceType[torch.Tensor]] = []
+    build = davidson._make_local_seed_block
+
+    def tracked_seed(*args: Any, **kwargs: Any) -> torch.Tensor:
+        seed = build(*args, **kwargs)
+        refs.append(weakref.ref(seed))
+        return seed
+
+    calls = 0
+
+    def matvec(vector: torch.Tensor) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        assert refs and all(ref() is None for ref in refs)
+        return hamiltonian @ vector
+
+    monkeypatch.setattr(davidson, "_make_local_seed_block", tracked_seed)
+    context = DistributedContext(0, 1, "gloo", torch.device("cpu"))
+    block_size = 2 if n_roots == 1 else 5
+    eps = 2e-5 if dtype.to_real() == torch.float32 else 1e-9
+    actual = davidson.davidson_distributed_local(
+        diagonal,
+        start,
+        matvec,
+        davidson.partition_vector(count, 1, 0),
+        n=count,
+        context=context,
+        max_iters=200,
+        block_size=block_size,
+        eps=eps,
+        n_roots=n_roots,
+    )
+    expected = davidson._solve_local_core(
+        diagonal,
+        start,
+        lambda vector: hamiltonian @ vector,
+        n_roots=n_roots,
+        block_size=block_size,
+        max_iters=200,
+        eps=eps,
+        de_tol=None,
+        project_fn=None,
+        reduce=lambda x: x,
+        context=context,
+        verbose=False,
+    )
+    assert len(refs) == 1 and calls > n_roots
+    assert actual[2]["converged"] and expected[2]["converged"]
+    assert actual[2]["history"] == expected[2]["history"]
+    assert actual[2]["n_matvecs"] == expected[2]["n_matvecs"]
+    torch.testing.assert_close(
+        torch.as_tensor(actual[0], dtype=torch.float64).reshape(-1), expected[0], rtol=0, atol=0
+    )
+    assert torch.equal(actual[1].reshape(n_roots, count), expected[1])
+    torch.testing.assert_close(
+        expected[0], torch.linalg.eigvalsh(hamiltonian)[:n_roots].to(torch.float64), rtol=0, atol=eps
+    )
+    assert torch.equal(start, original_start) and torch.equal(diagonal, original_diagonal)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_missed_root_seed_released_before_local_matvec(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    """Free both private seed blocks when a missed root starts another solve."""
+    count = 8
+    diagonal = torch.arange(1, count + 1, dtype=dtype.to_real())
+    start = torch.eye(count, dtype=dtype)[1:3].clone()
+    original_start = start.clone()
+    refs: list[weakref.ReferenceType[torch.Tensor]] = []
+    build, cat = davidson._make_local_seed_block, torch.cat
+    checks = 0
+
+    def tracked_seed(*args: Any, **kwargs: Any) -> torch.Tensor:
+        seed = build(*args, **kwargs)
+        refs.append(weakref.ref(seed))
+        return seed
+
+    def tracked_cat(*args: Any, **kwargs: Any) -> torch.Tensor:
+        seed = cat(*args, **kwargs)
+        assert seed.shape == (2, count)
+        refs.append(weakref.ref(seed))
+        return seed
+
+    def missed_root(*_args: Any, **_kwargs: Any) -> tuple:
+        nonlocal checks
+        checks += 1
+        return checks == 1, torch.eye(count, dtype=dtype)[0], 1.0, 0
+
+    def matvec(vector: torch.Tensor) -> torch.Tensor:
+        assert refs and all(ref() is None for ref in refs)
+        return diagonal * vector
+
+    monkeypatch.setattr(davidson, "_make_local_seed_block", tracked_seed)
+    monkeypatch.setattr(davidson, "_missed_root_local", missed_root)
+    with patch.object(torch, "cat", tracked_cat):
+        energies, _, info = davidson.davidson_distributed_local(
+            diagonal,
+            start,
+            matvec,
+            davidson.partition_vector(count, 1, 0),
+            n=count,
+            context=DistributedContext(0, 1, "gloo", torch.device("cpu")),
+            max_iters=20,
+            block_size=3,
+            eps=1e-5,
+            n_roots=2,
+            missed_root_check=True,
+        )
+    assert checks == 2 and len(refs) == 2 and all(ref() is None for ref in refs)
+    assert info["converged"] and info["n_matvecs"] == 4
+    assert [check["found"] for check in info["missed_root_checks"]] == [True, False]
+    torch.testing.assert_close(energies, diagonal[:2].to(torch.float64), rtol=0, atol=0)
+    assert torch.equal(start, original_start)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("n_roots", [1, 2])
 def test_initial_ritz_storage_is_deferred(dtype: torch.dtype, n_roots: int) -> None:
     """Real/complex multi-root seeds converge without allocating unused initial Ritz blocks."""
     count = 8

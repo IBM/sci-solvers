@@ -3887,6 +3887,7 @@ def _solve_local_core(
         assert seed_block is not None
         seed_size = seed_block.shape[0]
         C[:seed_size] = seed_block
+        del seed_block  # C now owns the start; release the private copy before the matvec.
         for index in range(seed_size):
             HC[index] = apply_op(C[index])
         n_matvecs = seed_size
@@ -4550,21 +4551,23 @@ def davidson_distributed_local(
         loaded = checkpoint.load()
         if loaded is not None:
             resume = loaded["state"]
-    seed_block = None
-    if resume is None:
-        seed_block = _make_local_seed_block(
-            hii_local,
-            W_local,
-            n_roots,
-            project_fn,
-            reduce,
-            layout,
-            context,
-            seed_salt,
-        )
+    # Pass the private seed directly so this frame does not retain it during the solve.
     energies, vectors, info = _solve_local_core(
         hii_local,
-        seed_block,
+        (
+            _make_local_seed_block(
+                hii_local,
+                W_local,
+                n_roots,
+                project_fn,
+                reduce,
+                layout,
+                context,
+                seed_salt,
+            )
+            if resume is None
+            else None
+        ),
         matvec_local,
         n_roots=n_roots,
         block_size=block_size,
@@ -4604,10 +4607,9 @@ def davidson_distributed_local(
                 break
             # The missed vector first (it lies below the highest root), then
             # the roots found, as in ``davidson_torch``.
-            seed = torch.cat([missed.unsqueeze(0).to(W_local.dtype), vectors[: n_roots - 1]])
             energies, vectors, info = _solve_local_core(
                 hii_local,
-                seed,
+                torch.cat([missed.unsqueeze(0).to(W_local.dtype), vectors[: n_roots - 1]]),
                 matvec_local,
                 n_roots=n_roots,
                 block_size=block_size,
