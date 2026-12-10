@@ -1999,8 +1999,10 @@ def test_exchange_pressure_reserves_gathers_and_credits_existing_buffers(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64, torch.complex128])
 @pytest.mark.parametrize("pressure_source", ["local", "peer"])
 def test_exchange_reassesses_cuda_and_reuses_largest_buffer(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-    dtype: torch.dtype, pressure_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    dtype: torch.dtype,
+    pressure_source: str,
 ) -> None:
     """Growing local or peer pressure downgrades collectively without a third allocation."""
     exchange = object.__new__(dpt.StagedPairExchange)
@@ -2012,7 +2014,9 @@ def test_exchange_reassesses_cuda_and_reuses_largest_buffer(
     exchange._buffers = exchange._buffer_key = None
     element_bytes = torch.empty((), dtype=dtype).element_size()
     reference = SimpleNamespace(
-        device=torch.device("cuda", 0), dtype=dtype, element_size=lambda: element_bytes,
+        device=torch.device("cuda", 0),
+        dtype=dtype,
+        element_size=lambda: element_bytes,
     )
     free_bytes = 1 << 30
     calls, allocations = [], []
