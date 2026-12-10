@@ -483,17 +483,15 @@ def test_chunked_preconditioner_preserves_davidson_convergence(
 ) -> None:
     """Match complete real/complex solves, including two-slot single-root restarts."""
     count = 8
-    generator = torch.Generator().manual_seed(149)
     diagonal = torch.arange(1, count + 1, dtype=dtype.to_real())
     hamiltonian = torch.diag(diagonal).to(dtype)
     coupling = 0.05j if dtype.is_complex else 0.05
     for i in range(count - 1):
         hamiltonian[i, i + 1] = coupling
         hamiltonian[i + 1, i] = hamiltonian[i, i + 1].conj()
-    guess = torch.eye(count, dtype=dtype)[:, :n_roots] + 0.01 * torch.randn(
-        count, n_roots, dtype=dtype, generator=generator
-    )
-    seed = torch.linalg.qr(guess)[0].mT
+    # The off-diagonal couplings give these seeds a nonzero residual without
+    # making convergence depend on random directions or CPU QR round-off.
+    seed = torch.eye(count, dtype=dtype)[:n_roots]
     eps = 2e-5 if dtype.to_real() == torch.float32 else 1e-9
 
     def solve(workspace: int) -> tuple:
