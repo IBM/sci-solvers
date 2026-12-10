@@ -572,7 +572,9 @@ def test_owned_corrections_preserve_davidson(
 
     def solve(allocate: bool) -> tuple:
         monkeypatch.setattr(
-            davidson, "_PRECONDITION_WORKSPACE_BYTES", 1 << 20 if allocate else 4 * dtype.itemsize + 1
+            davidson,
+            "_PRECONDITION_WORKSPACE_BYTES",
+            1 << 20 if allocate else 4 * dtype.itemsize + 1,
         )
         calls = 0
 
