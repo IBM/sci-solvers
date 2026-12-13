@@ -56,6 +56,8 @@ from torch_sci_solver.torch_impl.helpers import _as_string_limbs, _n_limbs
 # Narrow only when one int64 index table would occupy at least 128 MiB
 # (16,777,216 determinants). Smaller bases keep their existing storage.
 _PAIR_INDEX_MIN_BYTES = 128 << 20
+# Eight MiB int64 conversion tiles keep compact UID widening and its final
+# key output from retaining a second length-N temporary.
 _PAIR_KEY_CHUNK_ELEMENTS = 1 << 20
 
 

@@ -110,6 +110,11 @@ _EXPANDABLE_SEGMENTS_REFERENCE_BYTES = 80 << 30
 _EXPANDABLE_SEGMENTS_THRESHOLDS = {"gdb": 62_500_000, "tpb": 250_000_000}
 _CUDA_ALLOCATOR_SETTINGS_LOCK = threading.Lock()
 _CUDA_ALLOCATOR_LOGGED = False
+# Runtime allocator settings are process-wide. Remember the configuration this
+# module observed or installed so repeated subspaces do not revisit the private
+# PyTorch setter. ``None`` means no attempt has completed yet.
+_CUDA_ALLOCATOR_CONFIG: "Optional[str]" = None
+_CUDA_ALLOCATOR_UNAVAILABLE = False
 
 if TYPE_CHECKING:
     from torch_sci_solver.torch_impl.hamiltonian_blocks import DiagonalBlocks
@@ -506,6 +511,18 @@ def _validate_ci_basis_limbs(
             )
 
 
+# Below this, the portable connectivity fallback turns its streamed move tables
+# into thousands of tiny launches on large pair bases. This is a viability
+# floor for memory-derived reductions, not a restriction on an explicit
+# caller-provided smaller pair-helper budget.
+_MIN_CONNECTIVITY_FALLBACK_WORKSPACE_BYTES = 128 << 20
+
+# The string-only connectivity proof performs one dense Hamming-graph pass per
+# spin sector. Cap their combined pairwise work at 2**26 comparisons so this
+# cheap shortcut cannot overtake the selected-pair forest it is meant to avoid.
+_STRING_FOREST_MAX_COMPARISONS = 1 << 26
+
+
 def _pair_connectivity_budget(
     n_pairs: int, budget_bytes: int, device: torch.device, context: Any = None
 ) -> int:
@@ -515,21 +532,38 @@ def _pair_connectivity_budget(
     two four-byte labels below 2**31 determinants, or two eight-byte labels
     above it. Half the remaining usable memory is available for enumeration;
     the other half and 128 MiB cover overlapping chunks and allocator overhead.
-    Ample-memory and CPU calls retain the caller's budget.
+    Ample-memory and CPU calls retain the caller's budget. A CUDA fallback
+    raises before reducing a memory-derived workspace below the minimum
+    viable size, rather than silently entering a prohibitively small-chunk
+    enumeration.
     """
     if device.type != "cuda":
         return budget_bytes
+    from torch_sci_solver.torch_impl.connectivity import CONNECTIVITY_HEADROOM_BYTES
+
     free, _total = torch.cuda.mem_get_info(device)
-    available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    reusable = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    available = free + reusable
     label_bytes = 4 if n_pairs < 2**31 else 8
     ranks = 1 if context is None else context.world_size
     forest_bytes = n_pairs * (8 + (2 * label_bytes if ranks > 1 else 0))
-    budget = min(budget_bytes, max(32 << 10, (available - forest_bytes - (128 << 20)) // 2))
+    memory_limited_budget = (available - forest_bytes - CONNECTIVITY_HEADROOM_BYTES) // 2
+    budget = min(budget_bytes, memory_limited_budget)
     if ranks > 1:
         from torch_sci_solver.torch_impl.hamiltonian_blocks import all_reduce_fn
 
         value = torch.tensor(budget, dtype=torch.int64, device=device)
         budget = int(all_reduce_fn(context, "min")(value))
+    minimum = min(_MIN_CONNECTIVITY_FALLBACK_WORKSPACE_BYTES, budget_bytes)
+    if budget < minimum:
+        raise RuntimeError(
+            "not enough reusable GPU memory for exact GDB connectivity: after reserving "
+            f"{forest_bytes / (1 << 20):.1f} MiB for the forest and merge labels plus "
+            f"{CONNECTIVITY_HEADROOM_BYTES / (1 << 20):.0f} MiB headroom, the "
+            f"enumeration workspace is at most {max(budget, 0) / (1 << 20):.1f} MiB "
+            f"on a rank; need at least {minimum / (1 << 20):.0f} MiB. Release GPU "
+            "memory or reduce the problem size."
+        )
     return budget
 
 
@@ -2575,6 +2609,7 @@ class TorchSCISolver:
         triton_block: Optional[int] = None,
         diagnostics: "Optional[dict[str, Any]]" = None,
         deterministic: bool = False,
+        cuda_expandable_segments: Optional[bool] = None,
         ab_factorization: Literal["off", "cholesky"] = "off",
         ab_factorization_tol: float = 1e-10,
     ) -> None:
@@ -2589,7 +2624,9 @@ class TorchSCISolver:
                               helpers+integrals are on device — far more
                               accurate than scaling from total device RAM,
                               especially at 100M+ basis sizes where helpers
-                              are non-trivial.
+                              are non-trivial. An explicit multi-rank value
+                              must be at least ``n_roots + 1``, leaving a
+                              correction slot for a possible restart.
             max_davidson_iters: Outer Davidson restart count per diagonalization
                 (default ``20``). Total matvec work scales as
                 ``max_davidson_iters * davidson_block_size``. Used when a per-call
@@ -2997,6 +3034,13 @@ class TorchSCISolver:
                               run solvers with different settings concurrently in
                               threads of one process. Slower on CUDA; a debugging
                               aid.
+            cuda_expandable_segments: ``None`` (default) enables PyTorch's
+                              expandable CUDA allocator segments automatically
+                              for sufficiently large solves. ``False`` disables
+                              this optional, process-wide allocator change;
+                              ``True`` requests it for every CUDA solve. An
+                              explicit ``expandable_segments:False`` in
+                              ``PYTORCH_CUDA_ALLOC_CONF`` always takes priority.
             ab_factorization: ``"off"`` (default) or ``"cholesky"``. With
                               ``"cholesky"`` the TPB αβ doubles pass runs in
                               factorized form, ``Σ_P A^α_P C (A^β_P)^T``, from a
@@ -3077,6 +3121,11 @@ class TorchSCISolver:
                 diagnostics[flag] = bool(diagnostics[flag])
         if not isinstance(deterministic, bool):
             raise TypeError(f"deterministic must be a bool, got {type(deterministic).__name__}")
+        if cuda_expandable_segments is not None and not isinstance(cuda_expandable_segments, bool):
+            raise TypeError(
+                "cuda_expandable_segments must be True, False, or None, got "
+                f"{cuda_expandable_segments!r}"
+            )
         if deterministic:
             # cuBLAS GEMMs are reproducible only with a fixed workspace, which it
             # reads when a process creates its first handle; ranks and pool
@@ -3134,6 +3183,7 @@ class TorchSCISolver:
         self.triton_block = triton_block
         self.diagnostics = diagnostics
         self.deterministic = deterministic
+        self.cuda_expandable_segments = cuda_expandable_segments
         if ab_factorization not in AB_FACTORIZATION_MODES:
             raise ValueError(
                 f"ab_factorization must be one of {AB_FACTORIZATION_MODES}, "
@@ -3426,6 +3476,14 @@ class TorchSCISolver:
         self._distributed_session = None
         self._distributed_session_finalizer = None
         if self._distributed_config is not None:
+            if (
+                self.davidson_block_size is not None
+                and int(self.davidson_block_size) < int(self.n_roots) + 1
+            ):
+                raise ValueError(
+                    "distributed Davidson needs davidson_block_size >= n_roots + 1 "
+                    "so a restart can retain the new correction"
+                )
             if len(self.devices) > 1:
                 raise ValueError(
                     "devices= (batch-parallel multi-GPU) and distributed= are mutually exclusive"
@@ -3505,6 +3563,7 @@ class TorchSCISolver:
             "triton_block": knobs["triton_block"],
             "diagnostics": knobs["diagnostics"],
             "deterministic": knobs["deterministic"],
+            "cuda_expandable_segments": knobs["cuda_expandable_segments"],
             "ab_factorization": knobs["ab_factorization"],
             "ab_factorization_tol": knobs["ab_factorization_tol"],
         })
@@ -3584,6 +3643,7 @@ class TorchSCISolver:
             "triton_block": knobs["triton_block"],
             "diagnostics": dict(knobs["diagnostics"]),
             "deterministic": knobs["deterministic"],
+            "cuda_expandable_segments": knobs["cuda_expandable_segments"],
             "ab_factorization": knobs["ab_factorization"],
             "ab_factorization_tol": knobs["ab_factorization_tol"],
         }
@@ -6316,13 +6376,12 @@ class TorchSCISolver:
         # one half and keeps the other fixed, so a path in each half composes into
         # a path in the product. Prove it on the strings (M_a^2 + M_b^2) instead
         # of running the exact N = M_a*M_b pair analysis.
-        string_forest_max_pairs = 1 << 26
         if pair_helpers.blocks is not None:
             groups = pair_helpers.blocks.by_beta.groups
             if len(groups) == 1 and int(groups[0].n_pairs) == int(pair_basis.n_pairs):
                 group = groups[0]
                 n_alpha, n_beta = int(group.alpha_uids.numel()), int(group.beta_uids.numel())
-                if n_alpha * n_alpha + n_beta * n_beta <= string_forest_max_pairs:
+                if n_alpha * n_alpha + n_beta * n_beta <= _STRING_FOREST_MAX_COMPARISONS:
                     device = pair_basis.device
                     alphas = pair_basis.unique_alphas[group.alpha_uids.to(device)].cpu().numpy()
                     betas = pair_basis.unique_betas[group.beta_uids.to(device)].cpu().numpy()
@@ -7691,7 +7750,7 @@ class TorchSCISolver:
         perf["peak_gpu_reserved_gib"] = torch.cuda.max_memory_reserved(dev) / 1024**3
 
     def _maybe_enable_expandable_segments(self, dimension: int, *, world_size: int = 1) -> None:
-        """Reduce fragmentation for large per-GPU subspaces, preserving caller settings.
+        """Reduce fragmentation for large per-GPU subspaces when policy permits.
 
         ``dimension`` is global; ``world_size`` counts ranks partitioning the
         work, or one for a replicated solve / independent batch worker. The
@@ -7701,12 +7760,15 @@ class TorchSCISolver:
         using total rather than free memory keeps it independent of live tensors.
         Enable before large setup allocations, and retain the process-wide
         setting for later calls. Existing CUDA/NCCL initialization is allowed.
+        PyTorch has no public runtime allocator setter, so the optional private
+        setter is isolated here and failures leave the existing allocator intact.
         """
-        global _CUDA_ALLOCATOR_LOGGED
+        global _CUDA_ALLOCATOR_CONFIG, _CUDA_ALLOCATOR_LOGGED, _CUDA_ALLOCATOR_UNAVAILABLE
 
-        if self.device.type != "cuda":
+        if self.device.type != "cuda" or self.cuda_expandable_segments is False:
             return
         local_dimension = -(-int(dimension) // int(world_size))
+        config: Optional[str] = None
         try:
             total_memory = int(torch.cuda.get_device_properties(self.device).total_memory)
             reference_bytes = _EXPANDABLE_SEGMENTS_REFERENCE_BYTES
@@ -7715,57 +7777,82 @@ class TorchSCISolver:
                 (_EXPANDABLE_SEGMENTS_THRESHOLDS[self.mode] * total_memory + reference_bytes - 1)
                 // reference_bytes,
             )
-            if local_dimension < threshold:
+            if self.cuda_expandable_segments is None and local_dimension < threshold:
                 return
             with _CUDA_ALLOCATOR_SETTINGS_LOCK:
-                backend = torch.cuda.memory.get_allocator_backend()
-                if backend != "native":
-                    # cudaMallocAsync ignores this native-only option.
-                    config = f"backend:{backend}"
+                if _CUDA_ALLOCATOR_CONFIG is not None:
+                    config = _CUDA_ALLOCATOR_CONFIG
+                elif _CUDA_ALLOCATOR_UNAVAILABLE:
+                    return
                 else:
-                    getter = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
-                    if getter is not None:
-                        config = getter()
+                    backend = torch.cuda.memory.get_allocator_backend()
+                    if backend != "native":
+                        # cudaMallocAsync ignores this native-only option.
+                        config = f"backend:{backend}"
                     else:
-                        # PyTorch 2.3+ exposes the last runtime configuration in
-                        # snapshots, including settings changed after import.
-                        config = torch.cuda.memory._snapshot()["allocator_settings"][
-                            "PYTORCH_CUDA_ALLOC_CONF"
-                        ]
-                    explicit = re.search(
-                        r"(?:^|,)\s*expandable_segments\s*:\s*(True|False)\s*(?=,|$)", config
-                    )
-                    if explicit is None:
-                        # The setter resets omitted split/rounding/GC options.
-                        # Append to the full runtime config to preserve them.
-                        config = config.rstrip(" ,")
-                        config += ("," if config else "") + "expandable_segments:True"
-                        setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
-                        if setter is None:
-                            setter = torch.cuda.memory._set_allocator_settings
-                        setter(config)
-                        if not _CUDA_ALLOCATOR_LOGGED:
-                            print(
-                                "  [sci_solver] enabled expandable CUDA allocator segments "
-                                f"for {self.mode.upper()}: approximately {local_dimension:,} "
-                                f"determinants/GPU ({total_memory / 2**30:.1f} GiB total, "
-                                f"threshold {threshold:,}); "
-                                "applies to future allocations throughout this process.",
-                                flush=True,
+                        # _snapshot() serializes every allocator segment, block and
+                        # optional history trace. Prefer the lightweight getter on
+                        # PyTorch versions that have it; older versions fall back
+                        # to the caller-controlled environment setting.
+                        getter = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+                        config = (
+                            getter()
+                            if getter is not None
+                            else os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").strip()
+                        )
+                        if not isinstance(config, str):
+                            raise TypeError(
+                                "PyTorch returned a non-string CUDA allocator configuration"
                             )
-                            _CUDA_ALLOCATOR_LOGGED = True
-                    # An explicit False is respected; an existing True needs
-                    # no setter call, even when another solver enabled it.
-        except RuntimeError as exc:
-            warnings.warn(
+                        explicit = re.search(
+                            r"(?:^|,)\s*expandable_segments\s*:\s*(True|False)\s*(?=,|$)",
+                            config,
+                            flags=re.IGNORECASE,
+                        )
+                        if explicit is None:
+                            config = config.rstrip(" ,")
+                            config += ("," if config else "") + "expandable_segments:True"
+                            # No public PyTorch API changes allocator settings at
+                            # runtime. Prefer the CUDA-specific compatibility hook,
+                            # then the newer generic accelerator hook when present.
+                            setter = getattr(torch.cuda.memory, "_set_allocator_settings", None)
+                            if setter is None:
+                                setter = getattr(
+                                    torch._C, "_accelerator_setAllocatorSettings", None
+                                )
+                            if setter is None:
+                                raise RuntimeError(
+                                    "this PyTorch build does not expose a runtime CUDA allocator setter"
+                                )
+                            setter(config)
+                            if not _CUDA_ALLOCATOR_LOGGED:
+                                _LOGGER.info(
+                                    "enabled expandable CUDA allocator segments for %s: "
+                                    "approximately %s determinants/GPU (%.1f GiB total, threshold %s); "
+                                    "applies to future allocations throughout this process.",
+                                    self.mode.upper(),
+                                    f"{local_dimension:,}",
+                                    total_memory / 2**30,
+                                    f"{threshold:,}",
+                                )
+                                _CUDA_ALLOCATOR_LOGGED = True
+                        # An explicit False is respected; an existing True needs
+                        # no setter call.
+                    _CUDA_ALLOCATOR_CONFIG = config
+        except Exception as exc:
+            # This changes only an optional allocator policy. Builds without a
+            # private setter, incompatible configuration schemas and allocator
+            # failures must not turn an otherwise valid SCI solve into an error.
+            with _CUDA_ALLOCATOR_SETTINGS_LOCK:
+                _CUDA_ALLOCATOR_UNAVAILABLE = True
+            _LOGGER.warning(
                 "large CUDA SCI solve could not configure expandable segments; "
                 f"continuing with the existing allocator ({exc}).",
-                RuntimeWarning,
-                stacklevel=3,
             )
             return
-        self.stats["cuda_allocator_config"] = config
-        self._resolved_config["cuda_allocator_config"] = config
+        if config is not None:
+            self.stats["cuda_allocator_config"] = config
+            self._resolved_config["cuda_allocator_config"] = config
 
     def _configure_cuda_allocator_for_call(self, ci_strings: Any) -> None:
         """Apply the per-GPU allocation policy before a rank's large setup buffers."""

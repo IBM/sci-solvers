@@ -27,7 +27,11 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from torch_sci_solver.torch_impl.connectivity import CONNECTIVITY_HEADROOM_BYTES
+
 _BLOCK = 256
+# Fixed discovery scratch cap: endpoint tiles and their prefix/count arrays.
+# The exact forest is accounted separately by ``_ready``.
 _WORKSPACE_BYTES = 16 << 20
 _SOURCE_ROWS = 128
 _CHECKPOINT_ROWS = 4096
@@ -592,7 +596,7 @@ def _ready(strings: Tensor, n_orb: int, n: int, budget: int, context: Any) -> bo
         ranks = 1 if context is None else context.world_size
         label_bytes = 4 if _merge_label_dtype(n) == torch.int32 else 8
         forest_bytes = n * (8 + (2 * label_bytes if ranks > 1 else 0))
-        required = forest_bytes + min(budget, _WORKSPACE_BYTES) + (128 << 20)
+        required = forest_bytes + min(budget, _WORKSPACE_BYTES) + CONNECTIVITY_HEADROOM_BYTES
         ready = free + reusable >= required
     if context is not None and context.world_size > 1:
         from torch_sci_solver.torch_impl.hamiltonian_blocks import all_reduce_fn

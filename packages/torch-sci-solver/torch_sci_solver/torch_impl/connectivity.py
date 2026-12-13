@@ -24,8 +24,14 @@ from torch import Tensor
 from torch_sci_solver.torch_impl.helpers import _popcount_u64
 
 _MASKS = tuple(sum(1 << bit for bit in range(group, 64, 5)) for group in range(5))
+# One projected-key table. It bounds the certificate's sorted lookup scratch,
+# independently of the determinant count.
 _INDEX_BYTES = 64 << 20
+# Total certificate budget: reached-state bits, projected keys and probe rows.
 _BUDGET_BYTES = 256 << 20
+# Every CUDA connectivity route reserves this beyond its forest/state and
+# enumerator workspace for overlapping allocator and collective temporaries.
+CONNECTIVITY_HEADROOM_BYTES = 128 << 20
 _MAX_COMPARISONS = 1 << 27
 _MAX_ROUNDS = 16
 _MAX_NEIGHBORS = 128
@@ -388,8 +394,10 @@ def is_connected(
     ready = (a.device.type == "cpu" or gpu) and index_bytes >= 160
     if a.is_cuda and ready:
         free, _ = torch.cuda.mem_get_info(a.device)
-        reusable = torch.cuda.memory_reserved(a.device) - torch.cuda.memory_allocated(a.device)
-        ready = free + reusable >= state_bytes + index_bytes + (128 << 20)
+        reusable = max(
+            0, torch.cuda.memory_reserved(a.device) - torch.cuda.memory_allocated(a.device)
+        )
+        ready = free + reusable >= state_bytes + index_bytes + CONNECTIVITY_HEADROOM_BYTES
     vote = torch.tensor(int(ready), dtype=torch.int32, device=a.device)
     if not int(_collective(vote, context, "min")):
         return False

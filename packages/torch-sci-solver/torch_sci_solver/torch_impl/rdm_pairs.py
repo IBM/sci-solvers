@@ -65,6 +65,8 @@ from torch_sci_solver.torch_impl.pair_helpers import (
 from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
 
 DEFAULT_CHUNK_SIZE = 2_000_000
+# Per-spin diagonal 1-RDM occupancy expansion. A chunk can hold occupancy
+# bits, complex coefficient weights and the weighted reduction at once.
 _DIAG_WORKSPACE_BYTES = 256 << 20
 
 # Pairs per interleaved-Wick → spin-block sign chunk. Bounds the transient

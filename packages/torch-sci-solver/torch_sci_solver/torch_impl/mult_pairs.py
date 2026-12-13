@@ -82,6 +82,9 @@ DEFAULT_CHUNK_SIZE = 2_000_000
 # the budget.
 _BYTES_PER_SINGLE_ENTRY = 3200
 _BYTES_PER_DOUBLE_ENTRY = 64
+# Memory-derived diagonal batches must make steady progress: at most this many
+# occupancy launches cover one caller-owned pair list before setup reports OOM.
+_MAX_DIAGONAL_CHUNKS = 4096
 
 
 def _entry_chunk(chunk_size: int, budget_bytes: int, bytes_per_entry: int) -> int:
@@ -89,20 +92,42 @@ def _entry_chunk(chunk_size: int, budget_bytes: int, bytes_per_entry: int) -> in
     return max(1, min(int(chunk_size), int(budget_bytes) // bytes_per_entry))
 
 
-def _diagonal_chunk(chunk_size: int, n_spinorb: int, device: torch.device) -> int:
-    """Keep diagonal setup below half the free CUDA memory; retain smaller caller batches.
+def _diagonal_chunk(chunk_size: int, n_spinorb: int, device: torch.device, n_pairs: int) -> int:
+    """Keep diagonal setup below half the reusable CUDA memory.
 
     Occupancy extraction can hold five int64 values per spin-orbital at once
     (two bit indices, the selected limb, its shift and mask result). Allow
-    additional determinant/vector scratch, and leave half the free memory
-    for allocator fragmentation and library workspaces. CPU batches are unchanged.
+    additional determinant/vector scratch, and leave half the available memory
+    for allocator fragmentation and library workspaces. CUDA allocator cache
+    that PyTorch can reuse counts as available. For a large pair list, fail
+    before reducing to a tiny chunk that would make setup impractically slow.
+    CPU batches are unchanged.
     """
     chunk = max(1, int(chunk_size))
     if device.type != "cuda":
         return chunk
     free, _ = torch.cuda.mem_get_info(device)
+    reusable = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    available = free + reusable
     bytes_per_pair = 40 * n_spinorb + 32 * ((n_spinorb + 63) // 64) + 32
-    return min(chunk, max(1, (free // 2) // bytes_per_pair))
+    fitting_chunk = (available // 2) // bytes_per_pair
+    # A one-pair floor turns a large diagonal into millions of launches. When
+    # the caller's cap permits it, require enough room to finish in at most
+    # this many chunks; small inputs and explicit small caps retain their
+    # requested behavior.
+    minimum = min(
+        chunk,
+        max(1, (int(n_pairs) + _MAX_DIAGONAL_CHUNKS - 1) // _MAX_DIAGONAL_CHUNKS),
+    )
+    if fitting_chunk < minimum:
+        required = 2 * minimum * bytes_per_pair
+        raise RuntimeError(
+            "not enough reusable GPU memory for GDB diagonal setup: "
+            f"{available / (1 << 20):.1f} MiB is available, but at least "
+            f"{required / (1 << 20):.1f} MiB is needed to process {minimum:,} pairs "
+            "per chunk. Release GPU memory or reduce the problem size."
+        )
+    return min(chunk, fitting_chunk)
 
 
 def make_diag_terms_pair_torch(
@@ -207,7 +232,7 @@ def _pair_diag_terms(
     beta_of_pair = beta_of_pair.to(device)
 
     hii = torch.empty(n_pairs, dtype=hii_dtype, device=device)
-    chunk = _diagonal_chunk(chunk_size, integrals.n_spinorb, device)
+    chunk = _diagonal_chunk(chunk_size, integrals.n_spinorb, device, n_pairs)
     for start in range(0, n_pairs, chunk):
         end = min(start + chunk, n_pairs)
         alpha_chunk = alpha_of_pair[start:end]

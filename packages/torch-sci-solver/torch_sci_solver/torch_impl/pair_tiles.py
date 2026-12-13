@@ -393,8 +393,9 @@ def pair_tile_partition(
     model. Slabs may contain very different numbers of unique strings: a
     string with many partners consumes more vector memory than one with few.
     Capping the string count would force too many pairs onto a dense slab.
-    Each cut chooses the nearer pair-count prefix, with no string-count cap;
-    an indivisible heavily populated string can still limit balance.
+    Each cut chooses the nearer pair-count prefix, while retaining one uid per
+    slab when the axis is at least as long as the grid. An indivisible heavily
+    populated string can still limit balance.
     With verified Cartesian groups, retain the existing cuts unless the new
     cuts reduce the largest exact tile, including correlations between axes.
 
@@ -474,6 +475,11 @@ def _pair_axis_boundaries(weights: Tensor, parts: int) -> list[int]:
         right = int(torch.searchsorted(prefix, target))
         left = max(0, right - 1)
         cut = left if target - float(prefix[left]) <= float(prefix[right]) - target else right
+        if count >= parts:
+            # A nearest-prefix cut can otherwise skip a slab next to one
+            # exceptionally heavy uid. Keep empty slabs only when there are
+            # fewer uids than parts, where they cannot be avoided.
+            cut = min(max(cut, part), count - (parts - part))
         cuts.append(cut)
     cuts.append(count)
     return cuts

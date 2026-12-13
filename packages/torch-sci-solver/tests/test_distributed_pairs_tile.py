@@ -33,8 +33,10 @@ SPDX-License-Identifier: Apache-2.0
 import itertools
 import math
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -46,6 +48,7 @@ from test_mult_pair_blocks import _complex_integrals, _real_integrals  # noqa: E
 from test_pair_blocks import _full_product, _tier_blocks  # noqa: E402
 from torch import Tensor
 from torch_sci_solver.torch_impl.distributed_davidson import TilePartition, partition_tiles
+from torch_sci_solver.torch_impl.distributed_solver import _prepare_pair_nccl
 from torch_sci_solver.torch_impl.mult_pairs import (
     make_diag_terms_pair_torch,
     mult_pair_torch,
@@ -370,6 +373,113 @@ def test_tile_operator_gloo_two_by_two(complex_values: bool, tmp_path: Path) -> 
         (complex_values,),
         tmp_path,
         f"pair_tile_2x2_{'complex' if complex_values else 'real'}",
+    )
+
+
+def _single_receive_tile_operator_worker(
+    rank: int,
+    world_size: int,
+    complex_values: bool,
+    init_file: str,
+    out_file: str,
+) -> None:
+    """One pressured peer switches a full tiled Gloo matvec to serial receive reuse."""
+    with patch.object(dpt.StagedPairExchange, "_single_buffer_required", return_value=rank == 0):
+        _tile_operator_worker(rank, world_size, complex_values, init_file, out_file)
+
+
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_tile_operator_single_receive_gloo(complex_values: bool, tmp_path: Path) -> None:
+    """A four-rank one-buffer Gloo exchange reproduces the full real/complex matvec."""
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("torch.distributed with the gloo backend is required")
+    _run_spawned(
+        _single_receive_tile_operator_worker,
+        4,
+        (complex_values,),
+        tmp_path,
+        f"pair_tile_single_receive_{'complex' if complex_values else 'real'}",
+    )
+
+
+def _single_receive_tile_operator_nccl_worker(
+    rank: int,
+    world_size: int,
+    complex_values: bool,
+    init_file: str,
+    out_file: str,
+) -> None:
+    """A real NCCL one-buffer tile matvec matches a local full-space reference."""
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        _prepare_pair_nccl(
+            {"backend": "nccl", "world_size": world_size, "matvec": "local", "tile": [1, 2]},
+            mode="gdb",
+            rank=rank,
+            dev=device,
+        )
+        cpu_basis, norb = _basis("tier")
+        basis = pair_basis_from_arrays(
+            cpu_basis.alpha_of_pair.cpu().numpy(),
+            cpu_basis.beta_of_pair.cpu().numpy(),
+            n_orb=norb,
+            device=device,
+        )
+        integrals = (
+            _complex_integrals(norb, device=device)
+            if complex_values
+            else _real_integrals(norb, device=device)
+        )
+        helpers = generate_pair_helpers(
+            basis, norb, device=device, block_matvec="on", use_triton=False
+        )
+        partition = partition_tiles(
+            basis.n_unique_alphas, basis.n_unique_betas, world_size, grid=(1, world_size)
+        )
+        bounds = pair_tile_bounds(partition, basis, rank)
+        x = _random_vector(basis.n_pairs, 7, complex_values=complex_values).to(device)
+        hii, expected = _reference(basis, norb, integrals, helpers, x)
+        with patch.object(dpt.StagedPairExchange, "_single_buffer_required", return_value=True):
+            operator = dpt.LocalPairTileOperator(
+                hii[bounds.pair_index],
+                basis,
+                helpers,
+                norb,
+                integrals,
+                bounds,
+                partition,
+                rank=rank,
+                world_size=world_size,
+            )
+            got = operator(x[bounds.pair_index])
+        assert operator._exchange._single_buffer
+        _assert_pair_slice(got, expected[bounds.pair_index], f"NCCL one-buffer rank={rank}")
+        if rank == 0:
+            Path(out_file).write_text("ok")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_tile_operator_single_receive_nccl(complex_values: bool, tmp_path: Path) -> None:
+    """Two-GPU NCCL one-buffer exchange reproduces the real and complex full matvec."""
+    if not (dist.is_available() and dist.is_nccl_available() and torch.cuda.device_count() >= 2):
+        pytest.skip("two CUDA GPUs and NCCL are required")
+    _run_spawned(
+        _single_receive_tile_operator_nccl_worker,
+        2,
+        (complex_values,),
+        tmp_path,
+        f"pair_tile_single_receive_nccl_{'complex' if complex_values else 'real'}",
     )
 
 

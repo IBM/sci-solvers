@@ -36,7 +36,6 @@ from torch_sci_solver.torch_impl import (
     distributed_pairs,
     distributed_pairs_tile,
     mult_pair_blocks,
-    mult_pairs,
     pair_blocks,
     pair_helpers,
     pair_tiles,
@@ -47,7 +46,6 @@ from torch_sci_solver.torch_impl import distributed_solver as solver
 from torch_sci_solver.torch_impl.davidson import SEED_NOISE_SCALE
 from torch_sci_solver.torch_impl.distributed_davidson import DistributedContext
 from torch_sci_solver.torch_impl.distributed_solver import _prepare_pair_nccl
-from torch_sci_solver.torch_impl.integrals import TorchIntegrals
 from torch_sci_solver.torch_impl.mult_pairs import make_diag_terms_pair_torch, mult_pair_torch
 from torch_sci_solver.torch_impl.pair_helpers import generate_pair_helpers
 from torch_sci_solver.torch_impl.pair_tiles import PairTileBounds, pair_tile_bounds
@@ -152,6 +150,12 @@ def test_pair_count_cuts_ignore_unique_string_cap() -> None:
     assert current_peak == 106 and previous_peak == 201
     assert pair_tiles._pair_axis_boundaries(torch.zeros(3), 4) == [0, 0, 1, 2, 3]
     assert pair_tiles._pair_axis_boundaries(torch.ones(1), 4) == [0, 0, 0, 1, 1]
+
+
+def test_pair_count_cuts_keep_slabs_nonempty_when_feasible() -> None:
+    """A heavy uid cannot cause an avoidable idle tiled rank."""
+    weights = torch.tensor([10, 1, 1], dtype=torch.float64)
+    assert pair_tiles._pair_axis_boundaries(weights, 3) == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize("layout", ["tier", "irregular", "multilimb", "collision"])
@@ -893,112 +897,6 @@ def test_bounded_build_still_honors_table_byte_cap(monkeypatch: pytest.MonkeyPat
     """Direct index generation does not bypass the existing decomposition-size cap."""
     monkeypatch.setattr(pair_blocks, "_PAIR_SORT_LABEL_BYTES", 0)
     assert pair_blocks.build_pair_blocks(_block_index_basis("tier"), mode="on", byte_cap=1) is None
-
-
-# Adaptive diagonal construction
-
-
-@pytest.mark.parametrize("n_spinorb", [8, 120, 260])
-@pytest.mark.parametrize("free_bytes", [0, 1 << 30, 60 << 30])
-def test_diagonal_batch_fits_free_memory_and_keeps_caller_cap(
-    n_spinorb: int, free_bytes: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Tight devices get smaller batches; ample memory retains the original two-million cap."""
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free_bytes, 80 << 30))
-    device = torch.device("cuda")
-    chunk = mult_pairs._diagonal_chunk(2_000_000, n_spinorb, device)
-    estimated_bytes = 40 * n_spinorb + 32 * ((n_spinorb + 63) // 64) + 32
-    assert 1 <= chunk <= 2_000_000
-    if free_bytes:
-        assert chunk * estimated_bytes <= free_bytes // 2
-    if free_bytes == 60 << 30:
-        assert chunk == 2_000_000
-    assert mult_pairs._diagonal_chunk(7, n_spinorb, device) <= 7
-
-
-def test_cpu_diagonal_does_not_query_cuda_memory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Portable CPU batching retains its original behavior and never initializes CUDA."""
-
-    def forbidden(_device: torch.device) -> None:
-        raise AssertionError("A CPU diagonal must not query CUDA")
-
-    monkeypatch.setattr(torch.cuda, "mem_get_info", forbidden)
-    assert mult_pairs._diagonal_chunk(123, 120, torch.device("cpu")) == 123
-
-
-@pytest.mark.parametrize("norb", [4, 65])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex128])
-@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
-def test_adaptive_diagonal_keeps_scalar_energies_and_input_buffers(
-    norb: int, dtype: torch.dtype, device_name: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Short/tail batches match an independent occupied-orbital sum, including wide strings."""
-    if device_name == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required")
-    device = torch.device(device_name)
-    alphas = [3, (1 << (norb - 1)) | 1, (1 << (norb - 1)) | 2]
-    betas = [5, 3, (1 << (norb - 1)) | 1]
-    basis = pair_basis_from_arrays(alphas, betas, n_orb=norb, device=device)
-    n_spinorb = 2 * norb
-    generator = torch.Generator().manual_seed(51)
-    one = torch.randn(n_spinorb, dtype=torch.float64, generator=generator)
-    direct = torch.randn((n_spinorb, n_spinorb), dtype=torch.float64, generator=generator)
-    exchange = torch.randn((n_spinorb, n_spinorb), dtype=torch.float64, generator=generator)
-    # A diagonal uses only these two-index coefficients, not the four-index ERI tensor.
-    integrals = TorchIntegrals(
-        I0=0.25,
-        I1=torch.diag(one).to(device=device, dtype=dtype),
-        I2_eri=torch.empty((0, 0, 0, 0), device=device, dtype=dtype),
-        I1_diag=one.to(device=device, dtype=dtype),
-        I2_direct=direct.to(device=device, dtype=dtype),
-        I2_exchange=exchange.to(device=device, dtype=dtype),
-        n_spinorb=n_spinorb,
-        device=device,
-        dtype=dtype,
-    )
-    expected_by_pair = {}
-    for alpha, beta in zip(alphas, betas, strict=True):
-        occupied = [
-            p for p in range(n_spinorb) if ((alpha if p % 2 == 0 else beta) >> (p // 2)) & 1
-        ]
-        energy = 0.25 + sum(float(one[p]) for p in occupied)
-        energy += sum(
-            float(direct[p, q]) - (float(exchange[p, q]) if p % 2 == q % 2 else 0.0)
-            for p in occupied
-            for q in occupied
-            if p < q
-        )
-        expected_by_pair[alpha, beta] = energy
-    snapshot_a, snapshot_b = basis.alpha_of_pair.clone(), basis.beta_of_pair.clone()
-    if device_name == "cuda":
-        # Simulate enough free memory for exactly two entries, without allocating a large fixture.
-        estimated_bytes = 40 * n_spinorb + 32 * ((n_spinorb + 63) // 64) + 32
-        monkeypatch.setattr(
-            torch.cuda, "mem_get_info", lambda device: (4 * estimated_bytes, 80 << 30)
-        )
-    else:
-        choose_chunk = mult_pairs._diagonal_chunk
-        monkeypatch.setattr(
-            mult_pairs, "_diagonal_chunk", lambda *args: min(2, choose_chunk(*args))
-        )
-    actual = mult_pairs.make_diag_terms_pair_local(
-        basis.alpha_of_pair, basis.beta_of_pair, norb, integrals, chunk_size=100
-    )
-    expected = []
-    for a, b in zip(
-        snapshot_a.cpu().reshape(3, -1).tolist(),
-        snapshot_b.cpu().reshape(3, -1).tolist(),
-        strict=True,
-    ):
-        alpha = sum((word & ((1 << 64) - 1)) << (64 * limb) for limb, word in enumerate(a))
-        beta = sum((word & ((1 << 64) - 1)) << (64 * limb) for limb, word in enumerate(b))
-        expected.append(expected_by_pair[alpha, beta])
-    tolerance = 2e-5 if dtype == torch.float32 else 1e-12
-    torch.testing.assert_close(
-        actual.cpu(), torch.tensor(expected, dtype=actual.dtype), rtol=tolerance, atol=tolerance
-    )
-    torch.testing.assert_close(basis.alpha_of_pair, snapshot_a, rtol=0, atol=0)
-    torch.testing.assert_close(basis.beta_of_pair, snapshot_b, rtol=0, atol=0)
 
 
 # Bounded exchange metadata
@@ -2067,22 +1965,6 @@ def test_exchange_reassesses_cuda_and_reuses_largest_buffer(
     assert exchange._single_buffer and len(calls) == 3 and len(allocations) == 2
 
 
-def _serial_tile_operator_worker(
-    rank: int, world_size: int, complex_values: bool, init_file: str, out_file: str
-) -> None:
-    """One pressured peer switches the full tiled matvec to serial receive reuse."""
-    with patch.object(dpt.StagedPairExchange, "_single_buffer_required", return_value=rank == 0):
-        _tile_operator_worker(rank, world_size, complex_values, init_file, out_file)
-
-
-@pytest.mark.parametrize("complex_values", [False, True])
-def test_single_receive_full_matvec_gloo(complex_values: bool, tmp_path: Path) -> None:
-    """Four-rank serial reuse matches the full Hamiltonian for real and complex inputs."""
-    if not (dist.is_available() and dist.is_gloo_available()):
-        pytest.skip("gloo is required")
-    _run_spawned(_serial_tile_operator_worker, 4, (complex_values,), tmp_path, "serial_matvec")
-
-
 @pytest.mark.parametrize("complex_values", [False, True])
 def test_ab_slab_releases_previous_chunk_before_next_factors(
     monkeypatch: pytest.MonkeyPatch, complex_values: bool
@@ -2648,90 +2530,3 @@ def test_exchange_pressure_includes_full_remote_order(monkeypatch: pytest.Monkey
     for width in (4, 8):
         exchange._lookup_index_bytes = width
         assert exchange._single_buffer_required(reference, sizes)
-
-
-@pytest.mark.parametrize("count", [10_000_000, 1_000_000_000, 2**31])
-def test_connectivity_budget_preserves_forest_headroom_and_peer_minimum(
-    monkeypatch: pytest.MonkeyPatch, count: int
-) -> None:
-    """The budget tracks free/reusable GPU bytes and the exact distributed ID width."""
-    from torch_sci_solver.torch_impl import hamiltonian_blocks as hb
-
-    device = torch.device("cuda", 0)
-    context = SimpleNamespace(world_size=8)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (70 << 30, 80 << 30))
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 2 << 30)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 3 << 30)
-    tensor = torch.tensor
-    monkeypatch.setattr(
-        torch, "tensor", lambda value, **kw: tensor(value, **(kw | {"device": "cpu"}))
-    )
-    peer = 8 << 30
-    monkeypatch.setattr(hb, "all_reduce_fn", lambda _ctx, _op: lambda v: v.clamp_max_(peer))
-    assert qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context) == 8 << 30
-    peer = 64 << 20
-    assert qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context) == peer
-    monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda _device: (count * 16 + (512 << 20), 80 << 30)
-    )
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 2 << 30)
-    peer = 8 << 30
-    budget = qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context)
-    forest_bytes = count * (16 if count < 2**31 else 24)
-    if count < 2**31:
-        assert 2 * budget + forest_bytes + (128 << 20) <= count * 16 + (512 << 20)
-        assert budget < 8 << 30
-    else:
-        assert budget == 32 << 10
-    assert qiskit_adapter._pair_connectivity_budget(count, 8 << 30, torch.device("cpu")) == 8 << 30
-
-
-@pytest.mark.parametrize("dtype", DTYPES)
-def test_pressured_pair_fallback_keeps_exact_components_and_cache_ownership(
-    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
-) -> None:
-    """Smaller uncached chunks preserve disconnected blocks, seeds and complex weights."""
-    from test_cold_seed_blocks import NORB, PAIRS
-    from torch_sci_solver.torch_impl import connectivity
-
-    basis = pair_basis_from_arrays(*PAIRS, n_orb=NORB)
-    helpers = generate_pair_helpers(
-        basis, NORB, block_matvec="off", budget_bytes=1 << 20, use_triton=False
-    )
-    engine = make_torch_sci_solver(
-        device="cpu", mode="gdb", matvec_impl="torch", dtype=dtype, apply_ab_projection=False
-    )
-    monkeypatch.setattr(connectivity, "is_connected", lambda *_args, **_kw: False)
-    diagonal = torch.linspace(-1, 1, basis.n_pairs, dtype=dtype.to_real())
-    try:
-        reference = engine._pair_blocks(basis, helpers, NORB, diagonal)
-        assert reference is not None and reference.n_nonempty == 4
-        saved = (helpers._same_spin_cache, helpers._ab_cache, helpers.budget_bytes)
-        calls = []
-        original = pair_helpers._stream_same_spin_dedup
-
-        def stream(**kw: Any) -> Any:
-            calls.append(kw["budget_bytes"])
-            assert kw["cache"] is None
-            return original(**kw)
-
-        monkeypatch.setattr(qiskit_adapter, "_pair_connectivity_budget", lambda *_args: 32 << 10)
-        monkeypatch.setattr(pair_helpers, "_stream_same_spin_dedup", stream)
-        actual = engine._pair_blocks(basis, helpers, NORB, diagonal)
-        assert actual is not None and calls == [32 << 10] * 4
-        for field in ("labels", "minima", "seeds", "trivial", "sizes"):
-            assert torch.equal(getattr(actual, field), getattr(reference, field))
-        assert saved == (helpers._same_spin_cache, helpers._ab_cache, helpers.budget_bytes)
-        vector = torch.randn(basis.n_pairs, dtype=dtype)
-        torch.testing.assert_close(actual.weights(vector), reference.weights(vector))
-        helpers.release_caches()
-        assert helpers._same_spin_cache is not None and helpers._same_spin_cache.used_bytes == 0
-        # Rebuilding a cleared cache must enumerate precisely the original graph.
-        monkeypatch.setattr(pair_helpers, "_stream_same_spin_dedup", original)
-        monkeypatch.setattr(
-            qiskit_adapter, "_pair_connectivity_budget", lambda _n, cap, *_args: cap
-        )
-        rebuilt = engine._pair_blocks(basis, helpers, NORB, diagonal)
-        assert rebuilt is not None and torch.equal(rebuilt.labels, reference.labels)
-    finally:
-        engine.close()

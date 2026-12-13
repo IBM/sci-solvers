@@ -17,13 +17,15 @@ SPDX-License-Identifier: Apache-2.0
 
 import itertools
 import json
+import logging
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from torch_sci_solver import qiskit as qiskit_shim
-from torch_sci_solver.torch_impl import distributed_solver
+from torch_sci_solver.torch_impl import distributed_solver, qiskit_adapter
 from torch_sci_solver.torch_impl.qiskit_adapter import TorchSCISolver, make_torch_sci_solver
 
 NORB = 4
@@ -203,6 +205,7 @@ def test_config_reports_distributed_and_new_knobs() -> None:
         triton_block=256,
         diagnostics={"dump_dir": "/tmp/torch_sci_probe"},
         deterministic=True,
+        cuda_expandable_segments=False,
     )
     config = solver.config
     assert json.loads(json.dumps(config)) == config
@@ -223,6 +226,98 @@ def test_config_reports_distributed_and_new_knobs() -> None:
     assert resolved["compact_eri"] == "off"
     assert resolved["triton_block"] == 256
     assert resolved["deterministic"] is True
+    assert resolved["cuda_expandable_segments"] is False
+
+
+# --------------------------------------------------------------------------- #
+# CUDA allocator policy
+# --------------------------------------------------------------------------- #
+def _mock_cuda_allocator(
+    monkeypatch: pytest.MonkeyPatch,
+    setter,
+) -> None:
+    """Mock the small allocator API surface without requiring a CUDA device."""
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(total_memory=80 << 30),
+    )
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(torch.cuda.memory, "_set_allocator_settings", setter)
+    monkeypatch.delattr(torch._C, "_accelerator_getAllocatorSettings", raising=False)
+    monkeypatch.setattr(qiskit_adapter, "_CUDA_ALLOCATOR_CONFIG", None)
+    monkeypatch.setattr(qiskit_adapter, "_CUDA_ALLOCATOR_UNAVAILABLE", False)
+    monkeypatch.setattr(qiskit_adapter, "_CUDA_ALLOCATOR_LOGGED", False)
+
+
+def test_cuda_allocator_policy_false_skips_allocator_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Applications can keep their process-wide CUDA allocator policy unchanged."""
+    solver = _base(device="cuda", matvec_impl="torch", cuda_expandable_segments=False)
+
+    def fail_if_called(*_args, **_kwargs):
+        pytest.fail("the disabled CUDA allocator policy must not inspect CUDA")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fail_if_called)
+    solver._maybe_enable_expandable_segments(1 << 60)
+
+
+def test_cuda_allocator_policy_uses_environment_without_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The large-solve policy avoids serializing allocator history and runs once."""
+    seen: list[str] = []
+    _mock_cuda_allocator(monkeypatch, seen.append)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:64")
+
+    def fail_if_called(*_args, **_kwargs):
+        pytest.fail("allocator snapshots are too expensive for the solve hot path")
+
+    monkeypatch.setattr(torch.cuda.memory, "_snapshot", fail_if_called, raising=False)
+    solver = _base(device="cuda", matvec_impl="torch", cuda_expandable_segments=True)
+    with caplog.at_level(logging.INFO, logger=qiskit_adapter.__name__):
+        solver._maybe_enable_expandable_segments(1)
+        solver._maybe_enable_expandable_segments(1)
+
+    assert seen == ["max_split_size_mb:64,expandable_segments:True"]
+    assert solver.stats["cuda_allocator_config"] == seen[0]
+    assert "enabled expandable CUDA allocator segments" in caplog.text
+
+
+def test_cuda_allocator_policy_respects_environment_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit PyTorch allocator opt-out wins over an explicit solver request."""
+
+    def fail_if_called(_config: str) -> None:
+        pytest.fail("explicit expandable_segments:False must not be overwritten")
+
+    _mock_cuda_allocator(monkeypatch, fail_if_called)
+    config = "max_split_size_mb:64,expandable_segments:False"
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", config)
+    solver = _base(device="cuda", matvec_impl="torch", cuda_expandable_segments=True)
+    solver._maybe_enable_expandable_segments(1)
+
+    assert solver.stats["cuda_allocator_config"] == config
+
+
+def test_cuda_allocator_policy_failure_does_not_abort_solve(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A private allocator API incompatibility remains an optional optimization."""
+
+    def raise_key_error(_config: str) -> None:
+        raise KeyError("allocator_settings")
+
+    _mock_cuda_allocator(monkeypatch, raise_key_error)
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    solver = _base(device="cuda", matvec_impl="torch", cuda_expandable_segments=True)
+    with caplog.at_level(logging.WARNING, logger=qiskit_adapter.__name__):
+        solver._maybe_enable_expandable_segments(1)
+
+    assert "continuing with the existing allocator" in caplog.text
+    assert "cuda_allocator_config" not in solver.stats
 
 
 # --------------------------------------------------------------------------- #
@@ -489,6 +584,7 @@ def test_qiskit_init_keys_include_misrouted_constructor_knobs() -> None:
         "davidson_restart",
         "davidson_missed_root_check",
         "davidson_de_tolerance",
+        "cuda_expandable_segments",
     }
     assert expected <= qiskit_shim._SOLVER_INIT_KEYS
     init_kwargs, call_kwargs = qiskit_shim._split_kwargs(dict.fromkeys(expected))
@@ -516,6 +612,7 @@ def test_worker_cfg_and_factory_kwargs_forward_new_knobs() -> None:
         triton_block=64,
         diagnostics={"dump_dir": "/tmp/torch_sci_probe"},
         deterministic=True,
+        cuda_expandable_segments=False,
     )
     cfg = solver._worker_cfg()
     for key in (
@@ -526,6 +623,7 @@ def test_worker_cfg_and_factory_kwargs_forward_new_knobs() -> None:
         "triton_block",
         "diagnostics",
         "deterministic",
+        "cuda_expandable_segments",
     ):
         assert key in cfg
     factory = solver._factory_kwargs
@@ -537,6 +635,7 @@ def test_worker_cfg_and_factory_kwargs_forward_new_knobs() -> None:
         "triton_block",
         "diagnostics",
         "deterministic",
+        "cuda_expandable_segments",
     ):
         assert key in factory
     assert factory["distributed"] is None
@@ -832,6 +931,17 @@ def test_distributed_block_policy_preserves_auto_and_checks_restart_space(n_root
     invalid = _base(n_roots=n_roots, davidson_block_size=n_roots)
     with pytest.raises(ValueError, match="davidson_block_size >= n_roots"):
         invalid._distributed_block_size(n_roots, 100)
+
+
+@pytest.mark.parametrize("n_roots", [1, 2])
+def test_distributed_constructor_rejects_block_without_correction(n_roots: int) -> None:
+    """A known multi-rank restart error must precede basis and helper setup."""
+    with pytest.raises(ValueError, match="davidson_block_size >= n_roots"):
+        _base(
+            n_roots=n_roots,
+            davidson_block_size=n_roots,
+            distributed={"world_size": 2, "backend": "gloo"},
+        )
 
 
 def test_preflight_capacity_terms() -> None:

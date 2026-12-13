@@ -145,6 +145,7 @@ _SOLVER_INIT_KEYS = frozenset({
     "triton_block",
     "diagnostics",
     "deterministic",
+    "cuda_expandable_segments",
     "ab_factorization",
     "ab_factorization_tol",
 })
