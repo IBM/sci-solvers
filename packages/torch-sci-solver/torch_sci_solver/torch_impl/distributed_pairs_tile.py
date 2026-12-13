@@ -1110,8 +1110,10 @@ class StagedPairExchange:
         # The sorted remote ordering array is uploaded whole alongside the
         # bounded query batch. It cannot share the receive's amplitude storage.
         order_bytes = self._max_recv * self._lookup_index_bytes
-        headroom = send_bytes + order_bytes + max(
-            256 << 20, self._max_recv * element_bytes, gather_bytes + lookup_bytes
+        headroom = (
+            send_bytes
+            + order_bytes
+            + max(256 << 20, self._max_recv * element_bytes, gather_bytes + lookup_bytes)
         )
         return sum(sizes) * element_bytes + headroom > available
 
@@ -1522,9 +1524,7 @@ class LocalPairTileOperator:
             world_size=self._world_size,
             group=group,
             tag=int(tag),
-            lookup_index_bytes=torch.empty(
-                (), dtype=_pair_index_dtype(self.n)
-            ).element_size(),
+            lookup_index_bytes=torch.empty((), dtype=_pair_index_dtype(self.n)).element_size(),
             workspace_elements=max(
                 max(
                     (
@@ -1570,7 +1570,9 @@ class LocalPairTileOperator:
             local = self.bounds.local_of_global(pair_index.to(self.bounds.pair_index.device))
             return x_local[local.to(x_local.device)]
         order = self._stage_order(stage, buffer)
-        return buffer[torch.searchsorted(order, pair_index.to(device=order.device, dtype=order.dtype))]
+        return buffer[
+            torch.searchsorted(order, pair_index.to(device=order.device, dtype=order.dtype))
+        ]
 
     def _stage_order(self, stage: int, buffer: Tensor) -> Tensor:
         """Upload exact remote IDs in their smallest supported storage width.
@@ -1594,9 +1596,7 @@ class LocalPairTileOperator:
     ) -> Tensor:
         """Fill a large amplitude rectangle with bounded index and gather workspace."""
         source = x_local if stage == 0 else buffer
-        order = (
-            self.bounds.pair_index if stage == 0 else self._stage_order(stage, buffer)
-        )
+        order = self.bounds.pair_index if stage == 0 else self._stage_order(stage, buffer)
         if stage == 0 and not order.numel():
             raise ValueError("global pair index outside this tile")
         count = rect.n_rows * rect.n_cols

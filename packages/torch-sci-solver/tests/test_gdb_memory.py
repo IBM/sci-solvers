@@ -2468,7 +2468,10 @@ def test_released_receive_buffers_rebuild_gloo(
 @pytest.mark.parametrize("n_roots", [1, 2])
 @pytest.mark.parametrize("pressure", [False, True])
 def test_receive_buffers_release_before_connectivity(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, complex_values: bool, n_roots: int,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    complex_values: bool,
+    n_roots: int,
     pressure: bool,
 ) -> None:
     """Retire receives and pressured caches without changing real/complex multiroot energies."""
@@ -2538,9 +2541,10 @@ def test_receive_buffers_release_before_connectivity(
         assert operators[-1]._exchange._buffers is None
         assert all((ref() is None) == pressure for ref in move_refs)
         if pressure:
-            assert all(not cache.full and cache.used_bytes == 0 for cache in (
-                operators[-1]._ss_move_cache, operators[-1]._ab_move_cache
-            ))
+            assert all(
+                not cache.full and cache.used_bytes == 0
+                for cache in (operators[-1]._ss_move_cache, operators[-1]._ab_move_cache)
+            )
         checked = True
         return components(*args, **kw)
 
@@ -2548,8 +2552,11 @@ def test_receive_buffers_release_before_connectivity(
     monkeypatch.setattr(engine, "_run_davidson_distributed_local", seed_buffers)
     monkeypatch.setattr(engine, "_pair_blocks", check_components)
     if pressure:
-        monkeypatch.setattr(qiskit_adapter, "_pair_connectivity_budget",
-                            lambda _n, budget, _device, _context: min(budget, 32 << 10))
+        monkeypatch.setattr(
+            qiskit_adapter,
+            "_pair_connectivity_budget",
+            lambda _n, budget, _device, _context: min(budget, 32 << 10),
+        )
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
     try:
         actual = engine(basis, h1, eri, 4, (2, 2))
@@ -2561,11 +2568,17 @@ def test_receive_buffers_release_before_connectivity(
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("count,expected", [
-    (10_000_000, torch.int64), (16_777_216, torch.int32),
-    (1_100_000_000, torch.int32), (2**31 - 1, torch.int32),
-    (2**31, torch.int64), (3_000_000_000, torch.int64),
-])
+@pytest.mark.parametrize(
+    "count,expected",
+    [
+        (10_000_000, torch.int64),
+        (16_777_216, torch.int32),
+        (1_100_000_000, torch.int32),
+        (2**31 - 1, torch.int32),
+        (2**31, torch.int64),
+        (3_000_000_000, torch.int64),
+    ],
+)
 def test_remote_order_narrows_before_upload_without_overflow(
     count: int, expected: torch.dtype
 ) -> None:
@@ -2650,13 +2663,17 @@ def test_connectivity_budget_preserves_forest_headroom_and_peer_minimum(
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 2 << 30)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 3 << 30)
     tensor = torch.tensor
-    monkeypatch.setattr(torch, "tensor", lambda value, **kw: tensor(value, **(kw | {"device": "cpu"})))
+    monkeypatch.setattr(
+        torch, "tensor", lambda value, **kw: tensor(value, **(kw | {"device": "cpu"}))
+    )
     peer = 8 << 30
     monkeypatch.setattr(hb, "all_reduce_fn", lambda _ctx, _op: lambda v: v.clamp_max_(peer))
     assert qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context) == 8 << 30
     peer = 64 << 20
     assert qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context) == peer
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (count * 16 + (512 << 20), 80 << 30))
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda _device: (count * 16 + (512 << 20), 80 << 30)
+    )
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 2 << 30)
     peer = 8 << 30
     budget = qiskit_adapter._pair_connectivity_budget(count, 8 << 30, device, context)
@@ -2678,10 +2695,12 @@ def test_pressured_pair_fallback_keeps_exact_components_and_cache_ownership(
     from torch_sci_solver.torch_impl import connectivity
 
     basis = pair_basis_from_arrays(*PAIRS, n_orb=NORB)
-    helpers = generate_pair_helpers(basis, NORB, block_matvec="off", budget_bytes=1 << 20,
-                                    use_triton=False)
-    engine = make_torch_sci_solver(device="cpu", mode="gdb", matvec_impl="torch", dtype=dtype,
-                                  apply_ab_projection=False)
+    helpers = generate_pair_helpers(
+        basis, NORB, block_matvec="off", budget_bytes=1 << 20, use_triton=False
+    )
+    engine = make_torch_sci_solver(
+        device="cpu", mode="gdb", matvec_impl="torch", dtype=dtype, apply_ab_projection=False
+    )
     monkeypatch.setattr(connectivity, "is_connected", lambda *_args, **_kw: False)
     diagonal = torch.linspace(-1, 1, basis.n_pairs, dtype=dtype.to_real())
     try:
@@ -2709,7 +2728,9 @@ def test_pressured_pair_fallback_keeps_exact_components_and_cache_ownership(
         assert helpers._same_spin_cache is not None and helpers._same_spin_cache.used_bytes == 0
         # Rebuilding a cleared cache must enumerate precisely the original graph.
         monkeypatch.setattr(pair_helpers, "_stream_same_spin_dedup", original)
-        monkeypatch.setattr(qiskit_adapter, "_pair_connectivity_budget", lambda _n, cap, *_args: cap)
+        monkeypatch.setattr(
+            qiskit_adapter, "_pair_connectivity_budget", lambda _n, cap, *_args: cap
+        )
         rebuilt = engine._pair_blocks(basis, helpers, NORB, diagonal)
         assert rebuilt is not None and torch.equal(rebuilt.labels, reference.labels)
     finally:
