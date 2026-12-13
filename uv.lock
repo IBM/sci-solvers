@@ -3931,7 +3931,7 @@ requires-dist = [
     { name = "nvidia-ml-py", specifier = ">=12.0" },
     { name = "pyscf", marker = "extra == 'pyscf'", specifier = ">=2.5" },
     { name = "qiskit-addon-sqd", marker = "extra == 'sqd'", specifier = ">=0.10" },
-    { name = "torch", specifier = ">=2.0" },
+    { name = "torch", specifier = ">=2.3" },
 ]
 provides-extras = ["pyscf", "sqd"]
 

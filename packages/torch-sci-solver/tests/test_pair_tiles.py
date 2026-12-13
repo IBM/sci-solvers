@@ -410,11 +410,11 @@ def test_resolve_auto_pair_tiling_keeps_one_d_when_it_fits() -> None:
 
 
 def test_pair_replicated_bytes_counts_the_basis_and_helper_arrays() -> None:
-    """The estimate sums the nine per-pair arrays plus the uid/offset arrays."""
+    """The estimate counts eight distinct per-pair arrays plus uid/offset arrays."""
     basis = _full_product(4, 2)
     helpers = generate_pair_helpers(basis, 4, device="cpu", block_matvec="off")
     n_pairs = basis.n_pairs
-    expected = 9 * n_pairs * 8 + 16 * (basis.n_unique_alphas + basis.n_unique_betas + 1)
+    expected = 8 * n_pairs * 8 + 16 * (basis.n_unique_alphas + basis.n_unique_betas + 1)
     assert pair_replicated_bytes(helpers) == expected
 
 

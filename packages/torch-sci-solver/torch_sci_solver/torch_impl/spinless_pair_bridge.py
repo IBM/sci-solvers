@@ -251,7 +251,7 @@ def _max_abs(array: np.ndarray) -> float:
     arr = np.asarray(array)
     if arr.size == 0:
         return 0.0
-    if arr.size <= _MAX_ABS_CHUNK:
+    if arr.ndim == 0:
         return float(np.max(np.abs(arr)))
     trailing = int(np.prod(arr.shape[1:])) if arr.ndim > 1 else 1
     rows = max(1, _MAX_ABS_CHUNK // max(1, trailing))

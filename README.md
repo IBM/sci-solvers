@@ -126,21 +126,29 @@ vectors and matrix-vector work are partitioned across ranks. This increases the
 size of an individual diagonalization. It differs from `devices=[...]`, which
 assigns independent batches to separate GPUs.
 
-Single-node size and runtime summary:
+Largest completed benchmarks (1 or 8 NVIDIA A100):
 
-| Basis | Subspace dimension | Runtime |
-|---|---|---|
-| **TPB** | **1 billion** | **≈30 min** |
-| **GDB** | **300 million** | **≈13 h** |
+| GPUs | Basis | Subspace dimension | Runtime | Peak GPU allocated | Peak host memory |
+|---|---|---|---|---|---|
+| **1** | **TPB** | **700 million** | **1 h** | **68 GiB** | **22 GiB** |
+| **1** | **GDB** | **300 million** | **13 h** | **76 GiB** | **41 GiB** |
+| **8** | **TPB** | **3 billion** | **1 h** | **70 GiB** | **127 GiB** |
+| **8** | **GDB** | **1 billion** | **14 h** | **75 GiB** | **532 GiB** |
 
-TPB uses a conservative rounded Davidson time; GDB reports the full solver call.
+All runtimes cover the full run, including input loading, basis generation, solver
+setup and result return; queueing and installation are excluded. GPU memory is
+the largest PyTorch allocation peak across ranks; host memory is the whole-pod
+peak.
 
--**Hardware and system:** 8 **NVIDIA A100-SXM4-80GB** GPUs, ground state of
+**Hardware and system:** one or eight **NVIDIA A100-SXM4-80GB** GPUs, as shown
+in the table; ground state of
 transition-metal complex **molecule 751** from the
 [benchmark dataset](https://zenodo.org/records/23042438): 60 spatial orbitals
 (120 bits), a real Hamiltonian and **41α + 41β electrons**. Bases were generated
 from Hartree–Fock excitation levels. GDB used FP32 arithmetic and Davidson storage;
-TPB used FP64 arithmetic and FP32 Davidson storage.
+TPB used FP64 arithmetic and FP32 Davidson storage. Davidson size was 20 for
+single-GPU GDB, 2 for eight-GPU GDB, and 4 for TPB. All runs used residual
+tolerance 5e-3.
 See the [distributed guide](docs/distributed_state_vector.md#capacity-and-memory)
 for settings and memory guidance.
 
@@ -285,11 +293,11 @@ copyright holders. The bundled test data is from the SQD molecules dataset
 
 **If you use sci-solvers in your work, please cite our benchmark paper:**
 
-Alex Golts et al., *Eigensolvers for sample-based quantum diagonalization: a
-controlled benchmark* (2026). Manuscript last updated November 21, 2026.
+Alex Golts et al., [*Eigensolvers for sample-based quantum diagonalization: a
+controlled benchmark*](https://arxiv.org/abs/2612.10528) (2026).
 
 ```bibtex
-@unpublished{golts2026eigensolvers,
+@article{golts2026eigensolvers,
   title = {Eigensolvers for sample-based quantum diagonalization: a controlled benchmark},
   author = {Golts, Alex and
             Shoshan, Yoel and
@@ -307,7 +315,10 @@ controlled benchmark* (2026). Manuscript last updated November 21, 2026.
             Hexter, Efrat and
             Manica, Matteo},
   year = {2026},
-  note = {Manuscript}
+  eprint = {2612.10528},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.MS},
+  url = {https://arxiv.org/abs/2612.10528}
 }
 ```
 

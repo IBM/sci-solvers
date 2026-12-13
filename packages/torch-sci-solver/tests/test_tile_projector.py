@@ -76,6 +76,9 @@ def _init_gloo(rank: int, world_size: int, init_file: str) -> None:
         rank=rank,
         world_size=world_size,
     )
+    # A diagonal tile can finish without peer traffic; wait for every rank
+    # to finish connecting before any worker can reach group teardown.
+    dist.barrier()
 
 
 def _run_spawned(fn, world_size: int, args: tuple, tmp_path, name: str) -> None:
@@ -138,6 +141,8 @@ def _projector_worker(
         assert got.shape == want.shape
         diff = float((got - want).abs().max()) if got.numel() else 0.0
         assert diff <= 1e-12, (rank, grid, n_strings, complex_dtype, diff)
+        # Keep fast and empty tiles alive until all peer exchanges and checks finish.
+        dist.barrier()
         if rank == 0:
             Path(out_file).write_text("ok")
     finally:

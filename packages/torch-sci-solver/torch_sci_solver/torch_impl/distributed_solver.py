@@ -1475,6 +1475,37 @@ def _worker_matvec_impl(
     return "triton"
 
 
+def _prepare_pair_nccl(cfg: dict, *, mode: str, rank: int, dev: torch.device) -> None:
+    """Initialize tiled GDB peer connections before allocating the large basis.
+
+    NCCL allocates peer-communication buffers lazily, outside Torch's allocator.
+    Touch the same cyclic peer pairs as the tile exchange, using one int64 per
+    direction, so adaptive diagonal batches see the remaining free GPU memory.
+    CPU, single-rank and non-tiled solvers do no extra communication.
+    """
+    if (
+        cfg["backend"] != "nccl"
+        or mode != "gdb"
+        or cfg["matvec"] != "local"
+        or cfg.get("tile") is None
+    ):
+        return
+    world_size = cfg["world_size"]
+    if world_size <= 1:
+        return
+    dist = _dist()
+    send = torch.zeros(1, dtype=torch.int64, device=dev)
+    recv = torch.empty_like(send)
+    for stage in range(1, world_size):
+        ops = [
+            dist.P2POp(dist.isend, send, (rank + stage) % world_size),
+            dist.P2POp(dist.irecv, recv, (rank - stage) % world_size),
+        ]
+        for request in dist.batch_isend_irecv(ops):
+            request.wait()
+    torch.cuda.synchronize(dev)
+
+
 def _run_in_process(
     solver: Any,
     cfg: dict,
@@ -1497,6 +1528,7 @@ def _run_in_process(
     )
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
+    _prepare_pair_nccl(cfg, mode=getattr(solver, "mode", "tpb"), rank=rank, dev=dev)
 
     saved = (
         solver.device,
@@ -1602,6 +1634,7 @@ def _build_rank_solver(rank: int, cfg: dict, factory_kwargs: dict) -> tuple[Any,
             table_dtype=kwargs.get("table_dtype", "auto"),
             dtype=kwargs.get("dtype", torch.float64),
         )
+        _prepare_pair_nccl(cfg, mode=kwargs.get("mode", "tpb"), rank=rank, dev=dev)
 
         from torch_sci_solver.torch_impl.qiskit_adapter import TorchSCISolver
 

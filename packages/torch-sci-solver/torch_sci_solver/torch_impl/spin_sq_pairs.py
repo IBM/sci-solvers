@@ -49,7 +49,7 @@ from torch_sci_solver.torch_impl.pair_helpers import (
     _bit_mask_rows,
     _dispatch_found_in,
 )
-from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
+from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis, _pair_keys_from_uids
 from torch_sci_solver.torch_impl.spin_sq import _popcount_tensor
 
 
@@ -256,7 +256,7 @@ def _build_swap_triples(
     valid_a, a_uid = _dispatch_found_in(unique_alphas, J_a)
     valid_b, b_uid = _dispatch_found_in(unique_betas, J_b)
 
-    pair_key = alpha_uid_of_pair * n_unique_betas + beta_uid_of_pair
+    pair_key = _pair_keys_from_uids(alpha_uid_of_pair, beta_uid_of_pair, n_unique_betas)
     cand_key = a_uid * n_unique_betas + b_uid
     k_tgt = torch.searchsorted(pair_key, cand_key).clamp(max=N - 1)
     valid_pair = pair_key[k_tgt] == cand_key
