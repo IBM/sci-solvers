@@ -59,7 +59,10 @@ from torch_sci_solver.torch_impl.mult_pairs import (
     mult_pair_local_torch,
     mult_pair_torch,
 )
-from torch_sci_solver.torch_impl.pair_helpers import generate_pair_helpers
+from torch_sci_solver.torch_impl.pair_helpers import (
+    _stream_same_spin_dedup,
+    generate_pair_helpers,
+)
 from torch_sci_solver.torch_impl.pairs import (
     pair_basis_from_arrays,
     pair_basis_from_full_product,
@@ -312,6 +315,41 @@ def test_pair_range_streams_are_exact(name: str) -> None:
         part = _sorted_rows(_stream_rows(stream(pair_range=(start, stop)), keys))
         expected = [row for row in full if start <= row[0] < stop]
         assert part == expected, (name, start, stop)
+
+
+def test_same_spin_dedup_int32_source_uids_do_not_overflow() -> None:
+    """Narrow ``source_uids`` give the same rows as int64 when ``uid * stride`` exceeds 2^31."""
+    _, helpers, _, _ = _pair_setup()
+    assert helpers.partners_a_offsets is not None
+    assert helpers.partners_a_spectator_key is not None
+    # Rebase the global spectator keys from stride m_beta to a stride large
+    # enough that uid * stride passes 2^31 for every source uid >= 2.
+    stride = 1 << 30
+    counts = helpers.partners_a_offsets[1:] - helpers.partners_a_offsets[:-1]
+    block = torch.repeat_interleave(torch.arange(helpers.m_alpha, dtype=torch.int64), counts)
+    key = helpers.partners_a_spectator_key + block * (stride - helpers.m_beta)
+
+    def rows(uid_dtype: torch.dtype) -> list[tuple[int, ...]]:
+        stream = _stream_same_spin_dedup(
+            unique_source=helpers.unique_alphas,
+            partners_offsets=helpers.partners_a_offsets,
+            partners_pair_idx=helpers.partners_a_pair_idx,
+            partners_spectator_key=key,
+            spectator_stride=stride,
+            n_orb=helpers.n_orb,
+            n_particles=helpers.n_a,
+            is_alpha=True,
+            order=1,
+            device=helpers.device,
+            budget_bytes=helpers.budget_bytes,
+            pair_range=(0, N_PAIRS),
+            source_uids=torch.arange(helpers.m_alpha, dtype=uid_dtype),
+        )
+        return _sorted_rows(_stream_rows(stream, _ROW_KEYS["asingles"]))
+
+    reference = rows(torch.int64)
+    assert reference
+    assert rows(torch.int32) == reference
 
 
 def test_pair_range_rejects_out_of_bounds() -> None:

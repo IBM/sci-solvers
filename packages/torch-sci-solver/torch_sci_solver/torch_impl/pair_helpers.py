@@ -1236,7 +1236,9 @@ def _stream_same_spin_dedup(
         if source_uids is None:
             uid_chunk = torch.arange(cs, ce, dtype=torch.int64, device=device)
         else:
-            uid_chunk = source_uids[cs:ce]
+            # Narrow uid tables must widen here: ``src_uid * stride_t`` below
+            # stays in the uid dtype against a 0-dim int64 and would wrap.
+            uid_chunk = source_uids[cs:ce].to(torch.int64)
 
         cached = None
         cache_key = None
