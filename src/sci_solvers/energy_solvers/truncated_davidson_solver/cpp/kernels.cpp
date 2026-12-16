@@ -3,13 +3,20 @@
  * ===========
  * C++17 / OpenMP translation of numba_kernels.py.
  *
+ * Every kernel is templated on the scalar value type and instantiated for
+ * double and std::complex<double>. The Python bindings dispatch on the numpy
+ * array dtype (complex128 vs float64), so the same Python function names serve
+ * both paths. The real instantiation performs exactly the same arithmetic in
+ * the same order as the former real-only kernels.
+ *
  * Exported Python symbols (via pybind11):
  *   add_basis_vector_fused(...)
  *   calc_trunc_pcr_fused(...)
  *   singles_kernel(...)
  *   doubles_same_spin_kernel(...)
  *   doubles_cross_spin_kernel(...)
- *   build_addr_dict(...)   [not needed at runtime, exported for completeness]
+ *   make_registry(...)
+ *   build_addr_maps(...)   [not needed at runtime, exported for completeness]
  *
  * Parallelization strategy mirrors the numba version:
  *   - Pass 1 (serial)  : register every determinant of new_vector.
@@ -27,14 +34,17 @@
 
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
+#include <pybind11/complex.h>
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -53,12 +63,53 @@ namespace py = pybind11;
 // ---------------------------------------------------------------------------
 using i64  = int64_t;
 using f64  = double;
+using c128 = std::complex<double>;
 using AI   = py::array_t<i64, py::array::c_style | py::array::forcecast>;
 using AI3  = py::array_t<i64, py::array::c_style | py::array::forcecast>;
 using AF   = py::array_t<f64, py::array::c_style | py::array::forcecast>;
 using AF2  = py::array_t<f64, py::array::c_style | py::array::forcecast>;
 using AF3  = py::array_t<f64, py::array::c_style | py::array::forcecast>;
 using AF4  = py::array_t<f64, py::array::c_style | py::array::forcecast>;
+
+// Scalar-generic value array: same contiguous/forcecast contract as AF*.
+template <typename T>
+using AV = py::array_t<T, py::array::c_style | py::array::forcecast>;
+
+// Convert an untyped argument to the kernel's value dtype. Callers always pass
+// numeric numpy arrays, but a failed conversion must not become an unchecked
+// access: report it instead (array_t::ensure() clears the numpy error).
+template <typename T>
+inline AV<T> ensure_value_array(const py::array& src) {
+    auto arr = AV<T>::ensure(src);
+    if (!arr)
+        throw std::runtime_error(
+            "kernels_cpp: an argument could not be converted to the kernel's "
+            "value dtype (expected float64 or complex128 numeric arrays).");
+    return arr;
+}
+
+// True when any value array carries a complex dtype; drives the pybind-level
+// dispatch so a complex array is never silently force-cast to real.
+inline bool any_complex(std::initializer_list<py::array> arrays) {
+    for (const auto& a : arrays)
+        if (a.dtype().kind() == 'c') return true;
+    return false;
+}
+
+// Conjugation of a bra coefficient: conj(x) for complex, identity for real (a
+// no-op that leaves the real path's arithmetic and rounding unchanged).
+template <typename T>
+inline T conj_scalar(T x) {
+    if constexpr (std::is_same_v<T, c128>) return std::conj(x);
+    else return x;
+}
+
+// Real part: std::real(x) for complex, identity for real.
+template <typename T>
+inline f64 real_scalar(T x) {
+    if constexpr (std::is_same_v<T, c128>) return std::real(x);
+    else return x;
+}
 
 // ---------------------------------------------------------------------------
 // Flat hash table (mirrors hash_table.py)
@@ -85,15 +136,16 @@ inline i64 ht_cap_for(i64 capacity) {
     return cap;
 }
 
+template <typename T>
 struct HT {
     std::vector<i64> keys;
-    std::vector<f64> vals;
+    std::vector<T> vals;
     i64 cnt = 0;
 
     explicit HT(i64 capacity) {
         i64 cap = ht_cap_for(std::max(capacity, i64(1)));
         keys.assign(cap, EMPTY);
-        vals.assign(cap, 0.0);
+        vals.assign(cap, T(0));
     }
 
     i64 mask() const { return (i64)keys.size() - 1; }
@@ -110,7 +162,7 @@ struct HT {
         i64 old_cap = (i64)keys.size();
         i64 new_cap = old_cap * 2;
         std::vector<i64> nk(new_cap, EMPTY);
-        std::vector<f64> nv(new_cap, 0.0);
+        std::vector<T> nv(new_cap, T(0));
         i64 nm = new_cap - 1;
         for (i64 i = 0; i < old_cap; ++i) {
             i64 k = keys[i];
@@ -125,14 +177,14 @@ struct HT {
     }
 
     // accumulate delta into key; grow if needed.
-    void add(i64 key, f64 delta) {
+    void add(i64 key, T delta) {
         if ((cnt + 1) * 2 > (i64)keys.size()) grow();
         i64 s = slot(key);
         if (keys[s] == EMPTY) { keys[s] = key; ++cnt; }
         vals[s] += delta;
     }
 
-    f64 get(i64 key, f64 def = 0.0) const {
+    T get(i64 key, T def = T(0)) const {
         i64 s = slot(key);
         return (keys[s] == key) ? vals[s] : def;
     }
@@ -145,10 +197,86 @@ struct HT {
 
 // ---------------------------------------------------------------------------
 // Registry: flat_det_idx  ->  {basis_idx -> coeff}
-// Mirrors the NumbaDict[int64, DictType(int64,float64)] registry.
+// Mirrors the NumbaDict[int64, DictType(int64,value_dtype)] registry.
+// The value dtype is fixed when the capsule is created (make_registry) so a
+// complex builder never stores its coefficients through a real map; the
+// kernels verify the match at the call boundary.
 // ---------------------------------------------------------------------------
-using InnerMap = std::unordered_map<i64, f64>;
-using Registry = std::unordered_map<i64, InnerMap>;
+struct RegistryCapsule {
+    bool is_complex = false;
+    std::unordered_map<i64, std::unordered_map<i64, f64>>  reg_real;
+    std::unordered_map<i64, std::unordered_map<i64, c128>> reg_complex;
+    // Sparse address maps for norb > 24 (use_dense_addr=false).
+    // Built once via build_addr_maps(); empty when use_dense_addr=true.
+    std::unordered_map<i64,i64> addr_map_a, addr_map_b;
+    // GDB pair-list mode: built once via build_pair_addr_maps(). The stored
+    // parallel pair arrays let calc_trunc_pcr_fused recover the (alpha, beta)
+    // pair of a flat index without new Python call arguments (its shared
+    // caller only forwards the registry).
+    bool pair_mode = false;
+    std::vector<i64> pair_a, pair_b;
+    std::unordered_map<i64, std::unordered_map<i64, i64>> pair_addr_map;
+};
+
+template <typename T>
+inline auto& registry_ref(RegistryCapsule& rc) {
+    if constexpr (std::is_same_v<T, c128>) return rc.reg_complex;
+    else return rc.reg_real;
+}
+
+// GDB pair-list addressing: a flat index is a pair index, and (alpha, beta)
+// bitmask pairs resolve through the registry's pair map instead of the
+// product-space ia*nb+ib layout.
+struct PairContext {
+    bool enabled = false;
+    const i64* a = nullptr;
+    const i64* b = nullptr;
+    i64 size = 0;
+    const std::unordered_map<i64, std::unordered_map<i64, i64>>* addr = nullptr;
+
+    inline i64 find(i64 ba, i64 bb) const {
+        auto ia = addr->find(ba);
+        if (ia == addr->end()) return i64(-1);
+        auto ib = ia->second.find(bb);
+        return (ib == ia->second.end()) ? i64(-1) : ib->second;
+    }
+};
+
+// Resolve the target flat index for the three connection shapes. In pair mode
+// the target is the pair index; otherwise it is the product-space address
+// ia*nb+ib (or its transposed form). A negative result means "not in space".
+inline i64 target_alpha_only(
+    const PairContext& pair, i64 new_ba, i64 bb0,
+    const i64* addr_a, i64 addr_a_size, bool use_dense_addr,
+    const std::unordered_map<i64,i64>* map_a, i64 nb, i64 ib)
+{
+    if (pair.enabled) return pair.find(new_ba, bb0);
+    i64 na = addr_lookup(addr_a, addr_a_size, new_ba, use_dense_addr, map_a);
+    return (na < 0) ? i64(-1) : na * nb + ib;
+}
+
+inline i64 target_beta_only(
+    const PairContext& pair, i64 ba0, i64 new_bb,
+    const i64* addr_b, i64 addr_b_size, bool use_dense_addr,
+    const std::unordered_map<i64,i64>* map_b, i64 nb, i64 ia)
+{
+    if (pair.enabled) return pair.find(ba0, new_bb);
+    i64 nbb = addr_lookup(addr_b, addr_b_size, new_bb, use_dense_addr, map_b);
+    return (nbb < 0) ? i64(-1) : ia * nb + nbb;
+}
+
+inline i64 target_cross(
+    const PairContext& pair, i64 new_ba, i64 new_bb,
+    const i64* addr_a, i64 addr_a_size,
+    const i64* addr_b, i64 addr_b_size, bool use_dense_addr,
+    const std::unordered_map<i64,i64>* map_a,
+    const std::unordered_map<i64,i64>* map_b, i64 nb)
+{
+    if (pair.enabled) return pair.find(new_ba, new_bb);
+    i64 na = addr_lookup(addr_a, addr_a_size, new_ba, use_dense_addr, map_a);
+    i64 nbb = addr_lookup(addr_b, addr_b_size, new_bb, use_dense_addr, map_b);
+    return (na < 0 || nbb < 0) ? i64(-1) : na * nb + nbb;
+}
 
 // ---------------------------------------------------------------------------
 // Bit utilities
@@ -187,10 +315,11 @@ inline void decode_bits(i64 bits, int norb, std::vector<int>& occ, std::vector<i
 // ---------------------------------------------------------------------------
 // Diagonal helpers
 // ---------------------------------------------------------------------------
-inline f64 hii_from_bits(
+template <typename T>
+inline T hii_from_bits(
     i64 bits_a, i64 bits_b,
-    const f64* hdiag1,
-    const f64* jdiag, const f64* kdiag,   // [norb x norb] row-major
+    const T* hdiag1,
+    const T* jdiag, const T* kdiag,   // [norb x norb] row-major
     int norb, int nelec_a, int nelec_b)
 {
     // extract occupied indices
@@ -203,7 +332,7 @@ inline f64 hii_from_bits(
         int ob = 0;
         for (int p = 0; p < norb; ++p) if ((bits_b >> p) & 1) occ_b[ob++] = p;
     }
-    f64 e = 0.0;
+    T e = T(0);
     for (int i = 0; i < nelec_a; ++i) e += hdiag1[occ_a[i]];
     for (int i = 0; i < nelec_b; ++i) e += hdiag1[occ_b[i]];
     for (int i = 0; i < nelec_a; ++i)
@@ -222,11 +351,12 @@ inline f64 hii_from_bits(
     return e;
 }
 
-inline f64 ediag(
+template <typename T>
+inline T ediag(
     bool use_dense_hdiag, i64 new_flat,
     i64 bits_a_val, i64 bits_b_val,
-    const f64* hdiag, const f64* hdiag1,
-    const f64* jdiag, const f64* kdiag,
+    const T* hdiag, const T* hdiag1,
+    const T* jdiag, const T* kdiag,
     int norb, int nelec_a, int nelec_b)
 {
     if (use_dense_hdiag) return hdiag[new_flat];
@@ -234,18 +364,20 @@ inline f64 ediag(
 }
 
 // O(1) diagonal delta helpers
-inline f64 delta_single(int i, int a,
-    const f64* hdiag1, const f64* jdiag, const f64* kdiag,
-    const f64* Sx, const f64* Ty, int norb)
+template <typename T>
+inline T delta_single(int i, int a,
+    const T* hdiag1, const T* jdiag, const T* kdiag,
+    const T* Sx, const T* Ty, int norb)
 {
     return (hdiag1[a] - hdiag1[i])
          + (Sx[a] - Sx[i] - (jdiag[a*norb+i] - kdiag[a*norb+i]))
          + (Ty[a] - Ty[i]);
 }
 
-inline f64 delta_double_same_spin(int i, int j, int a, int b,
-    const f64* hdiag1, const f64* jdiag, const f64* kdiag,
-    const f64* Sx, const f64* Ty, int norb)
+template <typename T>
+inline T delta_double_same_spin(int i, int j, int a, int b,
+    const T* hdiag1, const T* jdiag, const T* kdiag,
+    const T* Sx, const T* Ty, int norb)
 {
     return (hdiag1[a] + hdiag1[b] - hdiag1[i] - hdiag1[j])
          + (Sx[a] + Sx[b] - Sx[i] - Sx[j])
@@ -259,13 +391,14 @@ inline f64 delta_double_same_spin(int i, int j, int a, int b,
 }
 
 // Build Sa/Sb/Ta/Tb per-I rank-update arrays
+template <typename T>
 inline void build_diag_ST(
     const std::vector<int>& occ_a, const std::vector<int>& occ_b,
-    int norb, const f64* jdiag, const f64* kdiag,
-    f64* Sa, f64* Sb, f64* Ta, f64* Tb)
+    int norb, const T* jdiag, const T* kdiag,
+    T* Sa, T* Sb, T* Ta, T* Tb)
 {
     for (int p = 0; p < norb; ++p) {
-        f64 sa = 0, ta = 0, sb = 0, tb = 0;
+        T sa = T(0), ta = T(0), sb = T(0), tb = T(0);
         for (int k : occ_a) { sa += jdiag[p*norb+k] - kdiag[p*norb+k]; ta += jdiag[p*norb+k]; }
         for (int k : occ_b) { sb += jdiag[p*norb+k] - kdiag[p*norb+k]; tb += jdiag[p*norb+k]; }
         Sa[p] = sa; Ta[p] = ta; Sb[p] = sb; Tb[p] = tb;
@@ -295,15 +428,18 @@ struct AddrTable {
 // ---------------------------------------------------------------------------
 // singles_kernel
 // ---------------------------------------------------------------------------
-py::tuple singles_kernel_py(
+template <typename T>
+py::tuple singles_kernel_impl(
     AI occ_py, AI virt_py, AI occ_other_py,
-    i64 bits0, AF2 h1e_py, AF4 eri_py)
+    i64 bits0, py::array h1e_in, py::array eri_in)
 {
+    auto h1e_py = ensure_value_array<T>(h1e_in);
+    auto eri_py = ensure_value_array<T>(eri_in);
     auto occ       = occ_py.unchecked<1>();
     auto virt      = virt_py.unchecked<1>();
     auto occ_other = occ_other_py.unchecked<1>();
-    auto h1e       = h1e_py.unchecked<2>();
-    auto eri       = eri_py.unchecked<4>();
+    auto h1e       = h1e_py.template unchecked<2>();
+    auto eri       = eri_py.template unchecked<4>();
 
     int n_occ  = (int)occ.shape(0);
     int n_virt = (int)virt.shape(0);
@@ -311,12 +447,12 @@ py::tuple singles_kernel_py(
     int n      = n_occ * n_virt;
 
     AI new_bits_py((py::ssize_t)n);
-    AF elem_py((py::ssize_t)n);
+    AV<T> elem_py((py::ssize_t)n);
     AI i_arr_py((py::ssize_t)n);
     AI a_arr_py((py::ssize_t)n);
 
     auto new_bits = new_bits_py.mutable_unchecked<1>();
-    auto elem     = elem_py.mutable_unchecked<1>();
+    auto elem     = elem_py.template mutable_unchecked<1>();
     auto i_arr    = i_arr_py.mutable_unchecked<1>();
     auto a_arr    = a_arr_py.mutable_unchecked<1>();
 
@@ -332,7 +468,7 @@ py::tuple singles_kernel_py(
             i64 mask = ((i64(1)<<hi)-1) & ~((i64(1)<<(lo+1))-1);
             f64 sign = (popcount64((uint64_t)(bits0&mask))%2==0) ? 1.0 : -1.0;
 
-            f64 e = h1e(a, i);
+            T e = h1e(a, i);
             for (int ki = 0; ki < n_occ; ++ki) {
                 int k = (int)occ(ki);
                 e += eri(a, i, k, k) - eri(a, k, k, i);
@@ -352,15 +488,26 @@ py::tuple singles_kernel_py(
     return py::make_tuple(new_bits_py, elem_py, i_arr_py, a_arr_py);
 }
 
+py::tuple singles_kernel_py(
+    AI occ_py, AI virt_py, AI occ_other_py,
+    i64 bits0, py::array h1e_py, py::array eri_py)
+{
+    if (any_complex({h1e_py, eri_py}))
+        return singles_kernel_impl<c128>(occ_py, virt_py, occ_other_py, bits0, h1e_py, eri_py);
+    return singles_kernel_impl<f64>(occ_py, virt_py, occ_other_py, bits0, h1e_py, eri_py);
+}
+
 // ---------------------------------------------------------------------------
 // doubles_same_spin_kernel
 // ---------------------------------------------------------------------------
-py::tuple doubles_same_spin_kernel_py(
-    AI occ_py, AI virt_py, i64 bits0, AF4 eri_py)
+template <typename T>
+py::tuple doubles_same_spin_kernel_impl(
+    AI occ_py, AI virt_py, i64 bits0, py::array eri_in)
 {
+    auto eri_py = ensure_value_array<T>(eri_in);
     auto occ  = occ_py.unchecked<1>();
     auto virt = virt_py.unchecked<1>();
-    auto eri  = eri_py.unchecked<4>();
+    auto eri  = eri_py.template unchecked<4>();
 
     int n_occ  = (int)occ.shape(0);
     int n_virt = (int)virt.shape(0);
@@ -369,9 +516,9 @@ py::tuple doubles_same_spin_kernel_py(
     int n = n_occ_pairs * n_virt_pairs;
 
     AI new_bits_py((py::ssize_t)n);
-    AF elem_py((py::ssize_t)n);
+    AV<T> elem_py((py::ssize_t)n);
     auto new_bits = new_bits_py.mutable_unchecked<1>();
-    auto elem     = elem_py.mutable_unchecked<1>();
+    auto elem     = elem_py.template mutable_unchecked<1>();
 
     int idx = 0;
     for (int oi = 0; oi < n_occ; ++oi) {
@@ -401,7 +548,7 @@ py::tuple doubles_same_spin_kernel_py(
                     f64 s2 = (p2 % 2 == 0) ? 1.0 : -1.0;
 
                     f64 sign = s1 * s2;
-                    f64 e = sign * (eri(a,i,b,j) - eri(a,j,b,i));
+                    T e = sign * (eri(a,i,b,j) - eri(a,j,b,i));
                     new_bits(idx) = (bits0 & ~(i64(1)<<i) & ~(i64(1)<<j))
                                   | (i64(1)<<a) | (i64(1)<<b);
                     elem(idx) = e;
@@ -413,19 +560,29 @@ py::tuple doubles_same_spin_kernel_py(
     return py::make_tuple(new_bits_py, elem_py);
 }
 
+py::tuple doubles_same_spin_kernel_py(
+    AI occ_py, AI virt_py, i64 bits0, py::array eri_py)
+{
+    if (any_complex({eri_py}))
+        return doubles_same_spin_kernel_impl<c128>(occ_py, virt_py, bits0, eri_py);
+    return doubles_same_spin_kernel_impl<f64>(occ_py, virt_py, bits0, eri_py);
+}
+
 // ---------------------------------------------------------------------------
 // doubles_cross_spin_kernel
 // ---------------------------------------------------------------------------
-py::tuple doubles_cross_spin_kernel_py(
+template <typename T>
+py::tuple doubles_cross_spin_kernel_impl(
     AI occ_a_py, AI virt_a_py,
     AI occ_b_py, AI virt_b_py,
-    i64 bits_a0, i64 bits_b0, AF4 eri_py)
+    i64 bits_a0, i64 bits_b0, py::array eri_in)
 {
+    auto eri_py = ensure_value_array<T>(eri_in);
     auto occ_a  = occ_a_py.unchecked<1>();
     auto virt_a = virt_a_py.unchecked<1>();
     auto occ_b  = occ_b_py.unchecked<1>();
     auto virt_b = virt_b_py.unchecked<1>();
-    auto eri    = eri_py.unchecked<4>();
+    auto eri    = eri_py.template unchecked<4>();
 
     int n_oa = (int)occ_a.shape(0);
     int n_va = (int)virt_a.shape(0);
@@ -435,10 +592,10 @@ py::tuple doubles_cross_spin_kernel_py(
 
     AI new_bits_a_py((py::ssize_t)n);
     AI new_bits_b_py((py::ssize_t)n);
-    AF elem_py((py::ssize_t)n);
+    AV<T> elem_py((py::ssize_t)n);
     auto nba = new_bits_a_py.mutable_unchecked<1>();
     auto nbb = new_bits_b_py.mutable_unchecked<1>();
-    auto elem = elem_py.mutable_unchecked<1>();
+    auto elem = elem_py.template mutable_unchecked<1>();
 
     int idx = 0;
     for (int oi = 0; oi < n_oa; ++oi) {
@@ -467,7 +624,7 @@ py::tuple doubles_cross_spin_kernel_py(
                     f64 s2 = (p2 % 2 == 0) ? 1.0 : -1.0;
 
                     f64 sign = s1 * s2;
-                    f64 e    = sign * eri(a, i, b, j);
+                    T e = sign * eri(a, i, b, j);
                     i64 new_bb = (bits_b0 & ~(i64(1)<<j)) | (i64(1)<<b);
 
                     nba(idx)  = new_ba;
@@ -479,6 +636,18 @@ py::tuple doubles_cross_spin_kernel_py(
         }
     }
     return py::make_tuple(new_bits_a_py, new_bits_b_py, elem_py);
+}
+
+py::tuple doubles_cross_spin_kernel_py(
+    AI occ_a_py, AI virt_a_py,
+    AI occ_b_py, AI virt_b_py,
+    i64 bits_a0, i64 bits_b0, py::array eri_py)
+{
+    if (any_complex({eri_py}))
+        return doubles_cross_spin_kernel_impl<c128>(
+            occ_a_py, virt_a_py, occ_b_py, virt_b_py, bits_a0, bits_b0, eri_py);
+    return doubles_cross_spin_kernel_impl<f64>(
+        occ_a_py, virt_a_py, occ_b_py, virt_b_py, bits_a0, bits_b0, eri_py);
 }
 
 // ---------------------------------------------------------------------------
@@ -663,16 +832,9 @@ py::tuple pcr_doubles_cross_spin_kernel_py(
 // To match the numba API exactly, registry is a py::object (capsule).
 // ---------------------------------------------------------------------------
 
-// Opaque registry handle exposed to Python
-struct RegistryCapsule {
-    Registry reg;
-    // Sparse address maps for norb > 24 (use_dense_addr=false).
-    // Built once via build_addr_maps(); empty when use_dense_addr=true.
-    std::unordered_map<i64,i64> addr_map_a, addr_map_b;
-};
-
-py::capsule make_registry() {
+py::capsule make_registry(bool complex_registry) {
     auto* r = new RegistryCapsule();
+    r->is_complex = complex_registry;
     return py::capsule(r, [](void* p) { delete static_cast<RegistryCapsule*>(p); });
 }
 
@@ -687,42 +849,109 @@ void build_addr_maps(py::object registry_cap, AI bits_a_py, AI bits_b_py) {
     for (i64 i = 0; i < bits_b.shape(0); ++i) rc->addr_map_b[bits_b(i)] = i;
 }
 
+void build_pair_addr_maps(py::object registry_cap, AI pair_a_py, AI pair_b_py) {
+    py::capsule cap = registry_cap.cast<py::capsule>();
+    auto* rc = static_cast<RegistryCapsule*>(static_cast<void*>(cap));
+    if (pair_a_py.ndim() != 1 || pair_b_py.ndim() != 1 ||
+        pair_a_py.shape(0) != pair_b_py.shape(0) || pair_a_py.shape(0) == 0)
+        throw std::runtime_error(
+            "kernels_cpp: build_pair_addr_maps needs equal-length non-empty 1-D "
+            "alpha/beta pair arrays.");
+    auto pair_a = pair_a_py.unchecked<1>();
+    auto pair_b = pair_b_py.unchecked<1>();
+    i64 n = pair_a.shape(0);
+    rc->pair_mode = true;
+    rc->pair_a.assign((size_t)n, 0);
+    rc->pair_b.assign((size_t)n, 0);
+    rc->pair_addr_map.clear();
+    rc->pair_addr_map.reserve((size_t)n * 2);
+    for (i64 i = 0; i < n; ++i) {
+        rc->pair_a[(size_t)i] = pair_a(i);
+        rc->pair_b[(size_t)i] = pair_b(i);
+        rc->pair_addr_map[pair_a(i)][pair_b(i)] = i;
+    }
+}
 
-void add_basis_vector_fused_py(
-    AI new_idx_py, AF new_val_py, i64 n_new,
+
+template <typename T>
+void add_basis_vector_fused_impl(
+    AI new_idx_py, py::array new_val_in, i64 n_new,
     py::object registry_cap,
     i64 norb, i64 nb,
     i64 nelec_a, i64 nelec_b,
     AI bits_a_py, AI bits_b_py,
     AI addr_table_a_py, AI addr_table_b_py,
     bool use_dense_addr,
-    AF2 h1e_py, AF4 eri_py,
+    py::array h1e_in, py::array eri_in,
     bool use_dense_hdiag,
-    AF hdiag_py, AF hdiag1_py, AF2 jdiag_py, AF2 kdiag_py,
-    AF col_py)
+    py::array hdiag_in, py::array hdiag1_in, py::array jdiag_in, py::array kdiag_in,
+    py::array col_in,
+    bool pair_mode, py::object pair_a_obj, py::object pair_b_obj)
 {
+    auto new_val_py = ensure_value_array<T>(new_val_in);
+    auto h1e_py     = ensure_value_array<T>(h1e_in);
+    auto eri_py     = ensure_value_array<T>(eri_in);
+    auto hdiag_py   = ensure_value_array<T>(hdiag_in);
+    auto hdiag1_py  = ensure_value_array<T>(hdiag1_in);
+    auto jdiag_py   = ensure_value_array<T>(jdiag_in);
+    auto kdiag_py   = ensure_value_array<T>(kdiag_in);
+    auto col_py     = ensure_value_array<T>(col_in);
+
     py::capsule cap = registry_cap.cast<py::capsule>();
     auto* rc = static_cast<RegistryCapsule*>(static_cast<void*>(cap));
-    auto& registry = rc->reg;
+    if (rc->is_complex != std::is_same_v<T, c128>)
+        throw std::runtime_error(
+            "kernels_cpp: registry value dtype does not match the coefficient "
+            "arrays; create it with make_registry(<Hamiltonian dtype>).");
+    auto& registry = registry_ref<T>(*rc);
     const std::unordered_map<i64,i64>* map_a = use_dense_addr ? nullptr : &rc->addr_map_a;
     const std::unordered_map<i64,i64>* map_b = use_dense_addr ? nullptr : &rc->addr_map_b;
 
+    PairContext pair;
+    AI pair_a_py, pair_b_py;
+    if (pair_mode) {
+        pair_a_py = pair_a_obj.cast<AI>();
+        pair_b_py = pair_b_obj.cast<AI>();
+        if (pair_a_py.ndim() != 1 || pair_b_py.ndim() != 1 ||
+            pair_a_py.shape(0) != pair_b_py.shape(0))
+            throw std::runtime_error(
+                "kernels_cpp: pair mode needs equal-length 1-D alpha/beta pair arrays.");
+        pair.enabled = true;
+        pair.a = pair_a_py.data();
+        pair.b = pair_b_py.data();
+        pair.size = pair_a_py.shape(0);
+        pair.addr = &rc->pair_addr_map;
+    } else if (rc->pair_mode) {
+        // A registry built for a pair basis defines the addressing mode even
+        // when the caller does not forward the pair arrays (the shared PCR
+        // call site only knows about the registry).
+        pair.enabled = true;
+        pair.a = rc->pair_a.data();
+        pair.b = rc->pair_b.data();
+        pair.size = (i64)rc->pair_a.size();
+        pair.addr = &rc->pair_addr_map;
+    }
+    if (pair.enabled && rc->pair_addr_map.empty())
+        throw std::runtime_error(
+            "kernels_cpp: pair addressing requires build_pair_addr_maps(registry, "
+            "pair_a, pair_b) before the kernels run.");
+
     auto new_idx   = new_idx_py.unchecked<1>();
-    auto new_val   = new_val_py.unchecked<1>();
+    auto new_val   = new_val_py.template unchecked<1>();
     auto bits_a    = bits_a_py.unchecked<1>();
     auto bits_b    = bits_b_py.unchecked<1>();
     const i64* addr_a_p    = addr_table_a_py.data();
     const i64  addr_a_size = addr_table_a_py.shape(0);
     const i64* addr_b_p    = addr_table_b_py.data();
     const i64  addr_b_size = addr_table_b_py.shape(0);
-    auto h1e       = h1e_py.unchecked<2>();
-    auto eri       = eri_py.unchecked<4>();
-    auto col       = col_py.mutable_unchecked<1>();
+    auto h1e       = h1e_py.template unchecked<2>();
+    auto eri       = eri_py.template unchecked<4>();
+    auto col       = col_py.template mutable_unchecked<1>();
 
-    const f64* hdiag_p  = use_dense_hdiag ? hdiag_py.data()  : nullptr;
-    const f64* hdiag1_p = use_dense_hdiag ? nullptr           : hdiag1_py.data();
-    const f64* jdiag_p  = use_dense_hdiag ? nullptr           : jdiag_py.data();
-    const f64* kdiag_p  = use_dense_hdiag ? nullptr           : kdiag_py.data();
+    const T* hdiag_p  = use_dense_hdiag ? hdiag_py.data()  : nullptr;
+    const T* hdiag1_p = use_dense_hdiag ? nullptr           : hdiag1_py.data();
+    const T* jdiag_p  = use_dense_hdiag ? nullptr           : jdiag_py.data();
+    const T* kdiag_p  = use_dense_hdiag ? nullptr           : kdiag_py.data();
 
     i64 n_J = new_idx.shape(0);
     int ncol = (int)col.shape(0);
@@ -730,7 +959,7 @@ void add_basis_vector_fused_py(
     // Pass 1: serial register
     for (i64 _p = 0; _p < n_J; ++_p) {
         i64 J_idx = new_idx(_p);
-        f64 cJ    = new_val(_p);
+        T cJ      = new_val(_p);
         registry[J_idx][n_new] = cJ;
     }
 
@@ -741,7 +970,7 @@ void add_basis_vector_fused_py(
     int n_threads = 1;
 #endif
 
-    std::vector<f64> col_local((size_t)n_threads * ncol, 0.0);
+    std::vector<T> col_local((size_t)n_threads * ncol, T(0));
     i64 chunk = (n_J + n_threads - 1) / n_threads;
 
 #pragma omp parallel for schedule(static,1) num_threads(n_threads)
@@ -755,11 +984,20 @@ void add_basis_vector_fused_py(
 
         for (i64 idx = start; idx < end; ++idx) {
             i64 J_idx = new_idx(idx);
-            f64 cJ    = new_val(idx);
-            i64 ia    = J_idx / nb;
-            i64 ib    = J_idx % nb;
-            i64 ba0   = bits_a(ia);
-            i64 bb0   = bits_b(ib);
+            T cJ      = new_val(idx);
+            i64 ia    = 0;
+            i64 ib    = 0;
+            i64 ba0, bb0;
+            if (pair.enabled) {
+                // J_idx is the pair index; the pair arrays give its strings.
+                ba0 = pair.a[J_idx];
+                bb0 = pair.b[J_idx];
+            } else {
+                ia  = J_idx / nb;
+                ib  = J_idx % nb;
+                ba0 = bits_a(ia);
+                bb0 = bits_b(ib);
+            }
 
             decode_bits(ba0, (int)norb, occ_a, virt_a);
             decode_bits(bb0, (int)norb, occ_b, virt_b);
@@ -767,12 +1005,12 @@ void add_basis_vector_fused_py(
             // Diagonal
             auto it = registry.find(J_idx);
             if (it != registry.end()) {
-                f64 e_diag = ediag(
+                T e_diag = ediag(
                     use_dense_hdiag, J_idx, ba0, bb0,
                     hdiag_p, hdiag1_p, jdiag_p, kdiag_p,
                     (int)norb, (int)nelec_a, (int)nelec_b);
                 for (auto& [i_basis, ci] : it->second)
-                    col_local[(size_t)t * ncol + i_basis] += ci * cJ * e_diag;
+                    col_local[(size_t)t * ncol + i_basis] += conj_scalar(ci) * cJ * e_diag;
             }
 
             // We rebuild single/double bit arrays inline here to avoid
@@ -787,19 +1025,20 @@ void add_basis_vector_fused_py(
                     for (int x : occ_a) if (lo < x && x < hi) p++;
                     f64 sign = (p % 2 == 0) ? 1.0 : -1.0;
 
-                    f64 e = h1e(a, i);
+                    T e = h1e(a, i);
                     for (int k : occ_a) e += eri(a,i,k,k) - eri(a,k,k,i);
                     for (int k : occ_b) e += eri(a,i,k,k);
                     e *= sign;
 
                     i64 nb_bits = (ba0 & ~(i64(1)<<i)) | (i64(1)<<a);
-                    i64 na = addr_lookup(addr_a_p, addr_a_size, nb_bits, use_dense_addr, map_a);
-                    if (na < 0) continue;
-                    i64 I_idx = na * nb + ib;
+                    i64 I_idx = target_alpha_only(
+                        pair, nb_bits, bb0, addr_a_p, addr_a_size, use_dense_addr,
+                        map_a, nb, ib);
+                    if (I_idx < 0) continue;
                     auto it2 = registry.find(I_idx);
                     if (it2 == registry.end()) continue;
                     for (auto& [i_basis, cI] : it2->second)
-                        col_local[(size_t)t * ncol + i_basis] += cI * cJ * e;
+                        col_local[(size_t)t * ncol + i_basis] += conj_scalar(cI) * cJ * e;
                 }
             }
 
@@ -813,19 +1052,20 @@ void add_basis_vector_fused_py(
                     for (int x : occ_b) if (lo < x && x < hi) p++;
                     f64 sign = (p % 2 == 0) ? 1.0 : -1.0;
 
-                    f64 e = h1e(a, i);
+                    T e = h1e(a, i);
                     for (int k : occ_b) e += eri(a,i,k,k) - eri(a,k,k,i);
                     for (int k : occ_a) e += eri(a,i,k,k);
                     e *= sign;
 
                     i64 nb_bits = (bb0 & ~(i64(1)<<i)) | (i64(1)<<a);
-                    i64 nb_addr = addr_lookup(addr_b_p, addr_b_size, nb_bits, use_dense_addr, map_b);
-                    if (nb_addr < 0) continue;
-                    i64 I_idx = ia * nb + nb_addr;
+                    i64 I_idx = target_beta_only(
+                        pair, ba0, nb_bits, addr_b_p, addr_b_size, use_dense_addr,
+                        map_b, nb, ia);
+                    if (I_idx < 0) continue;
                     auto it2 = registry.find(I_idx);
                     if (it2 == registry.end()) continue;
                     for (auto& [i_basis, cI] : it2->second)
-                        col_local[(size_t)t * ncol + i_basis] += cI * cJ * e;
+                        col_local[(size_t)t * ncol + i_basis] += conj_scalar(cI) * cJ * e;
                 }
             }
 
@@ -848,16 +1088,17 @@ void add_basis_vector_fused_py(
                             if (lo2 < a && a < hi2) p2++;
                             f64 s2 = (p2 % 2 == 0) ? 1.0 : -1.0;
                             f64 sign = s1 * s2;
-                            f64 e    = sign * (eri(a,i,b,j) - eri(a,j,b,i));
+                            T e    = sign * (eri(a,i,b,j) - eri(a,j,b,i));
                             i64 nb_bits = (ba0 & ~(i64(1)<<i) & ~(i64(1)<<j))
                                         | (i64(1)<<a) | (i64(1)<<b);
-                            i64 na = addr_lookup(addr_a_p, addr_a_size, nb_bits, use_dense_addr, map_a);
-                            if (na < 0) continue;
-                            i64 I_idx = na * nb + ib;
+                            i64 I_idx = target_alpha_only(
+                                pair, nb_bits, bb0, addr_a_p, addr_a_size,
+                                use_dense_addr, map_a, nb, ib);
+                            if (I_idx < 0) continue;
                             auto it2 = registry.find(I_idx);
                             if (it2 == registry.end()) continue;
                             for (auto& [i_basis, cI] : it2->second)
-                                col_local[(size_t)t * ncol + i_basis] += cI * cJ * e;
+                                col_local[(size_t)t * ncol + i_basis] += conj_scalar(cI) * cJ * e;
                         }
                     }
                 }
@@ -882,16 +1123,17 @@ void add_basis_vector_fused_py(
                             if (lo2 < a && a < hi2) p2++;
                             f64 s2 = (p2 % 2 == 0) ? 1.0 : -1.0;
                             f64 sign = s1 * s2;
-                            f64 e    = sign * (eri(a,i,b,j) - eri(a,j,b,i));
+                            T e    = sign * (eri(a,i,b,j) - eri(a,j,b,i));
                             i64 nb_bits = (bb0 & ~(i64(1)<<i) & ~(i64(1)<<j))
                                         | (i64(1)<<a) | (i64(1)<<b);
-                            i64 nb_addr = addr_lookup(addr_b_p, addr_b_size, nb_bits, use_dense_addr, map_b);
-                            if (nb_addr < 0) continue;
-                            i64 I_idx = ia * nb + nb_addr;
+                            i64 I_idx = target_beta_only(
+                                pair, ba0, nb_bits, addr_b_p, addr_b_size,
+                                use_dense_addr, map_b, nb, ia);
+                            if (I_idx < 0) continue;
                             auto it2 = registry.find(I_idx);
                             if (it2 == registry.end()) continue;
                             for (auto& [i_basis, cI] : it2->second)
-                                col_local[(size_t)t * ncol + i_basis] += cI * cJ * e;
+                                col_local[(size_t)t * ncol + i_basis] += conj_scalar(cI) * cJ * e;
                         }
                     }
                 }
@@ -918,17 +1160,18 @@ void add_basis_vector_fused_py(
                             f64 s2 = (p2 % 2 == 0) ? 1.0 : -1.0;
 
                             f64 sign = s1 * s2;
-                            f64 e    = sign * eri(a,i,b,j);
+                            T e    = sign * eri(a,i,b,j);
                             i64 new_bb_bits = (bb0 & ~(i64(1)<<j)) | (i64(1)<<b);
 
-                            i64 na = addr_lookup(addr_a_p, addr_a_size, new_ba, use_dense_addr, map_a);
-                            i64 nb_addr = addr_lookup(addr_b_p, addr_b_size, new_bb_bits, use_dense_addr, map_b);
-                            if (na < 0 || nb_addr < 0) continue;
-                            i64 I_idx = na * nb + nb_addr;
+                            i64 I_idx = target_cross(
+                                pair, new_ba, new_bb_bits,
+                                addr_a_p, addr_a_size, addr_b_p, addr_b_size,
+                                use_dense_addr, map_a, map_b, nb);
+                            if (I_idx < 0) continue;
                             auto it2 = registry.find(I_idx);
                             if (it2 == registry.end()) continue;
                             for (auto& [i_basis, cI] : it2->second)
-                                col_local[(size_t)t * ncol + i_basis] += cI * cJ * e;
+                                col_local[(size_t)t * ncol + i_basis] += conj_scalar(cI) * cJ * e;
                         }
                     }
                 }
@@ -942,69 +1185,122 @@ void add_basis_vector_fused_py(
             col(i) += col_local[(size_t)t * ncol + i];
 }
 
+void add_basis_vector_fused_py(
+    AI new_idx_py, py::array new_val_py, i64 n_new,
+    py::object registry_cap,
+    i64 norb, i64 nb,
+    i64 nelec_a, i64 nelec_b,
+    AI bits_a_py, AI bits_b_py,
+    AI addr_table_a_py, AI addr_table_b_py,
+    bool use_dense_addr,
+    py::array h1e_py, py::array eri_py,
+    bool use_dense_hdiag,
+    py::array hdiag_py, py::array hdiag1_py, py::array jdiag_py, py::array kdiag_py,
+    py::array col_py,
+    bool pair_mode, py::object pair_a_py, py::object pair_b_py)
+{
+    if (any_complex({new_val_py, h1e_py, eri_py, hdiag_py, hdiag1_py,
+                     jdiag_py, kdiag_py, col_py})) {
+        add_basis_vector_fused_impl<c128>(
+            new_idx_py, new_val_py, n_new, registry_cap,
+            norb, nb, nelec_a, nelec_b,
+            bits_a_py, bits_b_py, addr_table_a_py, addr_table_b_py, use_dense_addr,
+            h1e_py, eri_py, use_dense_hdiag,
+            hdiag_py, hdiag1_py, jdiag_py, kdiag_py, col_py,
+            pair_mode, pair_a_py, pair_b_py);
+    } else {
+        add_basis_vector_fused_impl<f64>(
+            new_idx_py, new_val_py, n_new, registry_cap,
+            norb, nb, nelec_a, nelec_b,
+            bits_a_py, bits_b_py, addr_table_a_py, addr_table_b_py, use_dense_addr,
+            h1e_py, eri_py, use_dense_hdiag,
+            hdiag_py, hdiag1_py, jdiag_py, kdiag_py, col_py,
+            pair_mode, pair_a_py, pair_b_py);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // calc_trunc_pcr_fused
-// Returns (out_keys: int64[:], out_vals: float64[:])
+// Returns (out_keys: int64[:], out_vals: float64[:] or complex128[:])
 // ---------------------------------------------------------------------------
-py::tuple calc_trunc_pcr_fused_py(
-    AI psi_keys_py, AF psi_vals_py,
+template <typename T>
+py::tuple calc_trunc_pcr_fused_impl(
+    AI psi_keys_py, py::array psi_vals_in,
     i64 norb, i64 nb, i64 nelec_a, i64 nelec_b,
     AI bits_a_py, AI bits_b_py,
     AI addr_table_a_py, AI addr_table_b_py,
     bool use_dense_addr,
     py::object registry_cap,
-    AF2 h1e_py, AF4 eri_py,
+    py::array h1e_in, py::array eri_in,
     bool use_dense_hdiag,
-    AF hdiag_py, AF hdiag1_py, AF2 jdiag_py, AF2 kdiag_py,
+    py::array hdiag_in, py::array hdiag1_in, py::array jdiag_in, py::array kdiag_in,
     // Sorted integral tables as dense, contiguous 3-D arrays [norb, norb, m]:
     // same_* has fixed width m_same = norb*(norb-1) per (i, j) (same-spin, i < j),
     // cross_* has fixed width m_cross = norb*norb per (i, j) (cross-spin, all i, j).
     // Passed flat (not as obj[i][j]) so the kernel indexes them by pointer
-    // arithmetic and holds the GIL for no Python table access at all.
-    AI3 same_a_py, AI3 same_b_py, AF3 same_v_py,
-    AI3 cross_a_py, AI3 cross_b_py, AF3 cross_v_py,
+    // arithmetic and holds the GIL for no Python table access at all. The width
+    // is read from the array shape, so a table the caller did not need (e.g. the
+    // cross-spin table of a spinless (N, 0) embedding) may legitimately have
+    // zero width without disturbing the row stride.
+    AI3 same_a_py, AI3 same_b_py, py::array same_v_in,
+    AI3 cross_a_py, AI3 cross_b_py, py::array cross_v_in,
     f64 E, f64 delta,
-    f64 level_shift, f64 trunc_eps)
+    f64 level_shift, f64 trunc_eps,
+    bool pair_mode, py::object pair_a_obj, py::object pair_b_obj)
 {
+    auto psi_vals_py = ensure_value_array<T>(psi_vals_in);
+    auto h1e_py      = ensure_value_array<T>(h1e_in);
+    auto eri_py      = ensure_value_array<T>(eri_in);
+    auto hdiag_py    = ensure_value_array<T>(hdiag_in);
+    auto hdiag1_py   = ensure_value_array<T>(hdiag1_in);
+    auto jdiag_py    = ensure_value_array<T>(jdiag_in);
+    auto kdiag_py    = ensure_value_array<T>(kdiag_in);
+    auto same_v_py   = ensure_value_array<T>(same_v_in);
+    auto cross_v_py  = ensure_value_array<T>(cross_v_in);
+
     auto psi_keys = psi_keys_py.unchecked<1>();
-    auto psi_vals = psi_vals_py.unchecked<1>();
+    auto psi_vals = psi_vals_py.template unchecked<1>();
     auto bits_a   = bits_a_py.unchecked<1>();
     auto bits_b   = bits_b_py.unchecked<1>();
-    auto h1e      = h1e_py.unchecked<2>();
-    auto eri      = eri_py.unchecked<4>();
+    auto h1e      = h1e_py.template unchecked<2>();
+    auto eri      = eri_py.template unchecked<4>();
 
-    const f64* hdiag_p  = use_dense_hdiag ? hdiag_py.data()  : nullptr;
-    const f64* hdiag1_p = use_dense_hdiag ? nullptr           : hdiag1_py.data();
-    const f64* jdiag_p  = use_dense_hdiag ? nullptr           : jdiag_py.data();
-    const f64* kdiag_p  = use_dense_hdiag ? nullptr           : kdiag_py.data();
+    const T* hdiag_p  = use_dense_hdiag ? hdiag_py.data()  : nullptr;
+    const T* hdiag1_p = use_dense_hdiag ? nullptr           : hdiag1_py.data();
+    const T* jdiag_p  = use_dense_hdiag ? nullptr           : jdiag_py.data();
+    const T* kdiag_p  = use_dense_hdiag ? nullptr           : kdiag_py.data();
 
     // Table slices point directly into the dense 3-D input arrays: row (i, j)
     // of a flat [norb, norb, m] buffer starts at data() + (i*norb + j)*m and
     // has fixed width m. No Python access, so this is valid to read from the
     // parallel region (the arrays outlive this function and are contiguous).
-    struct RawSlice { const i64* a; const i64* b; const f64* v; i64 n; };
-    const i64 m_same  = norb * (norb - 1);  // same-spin entries per (i, j)
-    const i64 m_cross = norb * norb;        // cross-spin entries per (i, j)
+    struct RawSlice { const i64* a; const i64* b; const T* v; i64 n; };
+    const i64 m_same  = (i64)same_a_py.shape(2);   // same-spin entries per (i, j)
+    const i64 m_cross = (i64)cross_a_py.shape(2);  // cross-spin entries per (i, j)
     const i64* same_a_p  = same_a_py.data();
     const i64* same_b_p  = same_b_py.data();
-    const f64* same_v_p  = same_v_py.data();
+    const T*   same_v_p  = same_v_py.data();
     const i64* cross_a_p = cross_a_py.data();
     const i64* cross_b_p = cross_b_py.data();
-    const f64* cross_v_p = cross_v_py.data();
+    const T*   cross_v_p = cross_v_py.data();
     std::vector<RawSlice> same_slices((size_t)norb * norb, {nullptr,nullptr,nullptr,0});
     std::vector<RawSlice> cross_slices((size_t)norb * norb, {nullptr,nullptr,nullptr,0});
     for (i64 i = 0; i < norb; ++i) {
         for (i64 j = i + 1; j < norb; ++j) {  // same-spin: upper triangle only
             size_t off = (size_t)(i * norb + j);
-            same_slices[off] = {same_a_p + (i64)off * m_same,
-                                same_b_p + (i64)off * m_same,
-                                same_v_p + (i64)off * m_same, m_same};
+            same_slices[off] = {
+                m_same ? same_a_p + (i64)off * m_same : nullptr,
+                m_same ? same_b_p + (i64)off * m_same : nullptr,
+                m_same ? same_v_p + (i64)off * m_same : nullptr,
+                m_same};
         }
         for (i64 j = 0; j < norb; ++j) {  // cross-spin: all (i, j)
             size_t off = (size_t)(i * norb + j);
-            cross_slices[off] = {cross_a_p + (i64)off * m_cross,
-                                 cross_b_p + (i64)off * m_cross,
-                                 cross_v_p + (i64)off * m_cross, m_cross};
+            cross_slices[off] = {
+                m_cross ? cross_a_p + (i64)off * m_cross : nullptr,
+                m_cross ? cross_b_p + (i64)off * m_cross : nullptr,
+                m_cross ? cross_v_p + (i64)off * m_cross : nullptr,
+                m_cross};
         }
     }
 
@@ -1019,6 +1315,34 @@ py::tuple calc_trunc_pcr_fused_py(
     const std::unordered_map<i64,i64>* map_a = use_dense_addr ? nullptr : &rc2->addr_map_a;
     const std::unordered_map<i64,i64>* map_b = use_dense_addr ? nullptr : &rc2->addr_map_b;
 
+    PairContext pair;
+    AI pair_a_py, pair_b_py;
+    if (pair_mode) {
+        pair_a_py = pair_a_obj.cast<AI>();
+        pair_b_py = pair_b_obj.cast<AI>();
+        if (pair_a_py.ndim() != 1 || pair_b_py.ndim() != 1 ||
+            pair_a_py.shape(0) != pair_b_py.shape(0))
+            throw std::runtime_error(
+                "kernels_cpp: pair mode needs equal-length 1-D alpha/beta pair arrays.");
+        pair.enabled = true;
+        pair.a = pair_a_py.data();
+        pair.b = pair_b_py.data();
+        pair.size = pair_a_py.shape(0);
+        pair.addr = &rc2->pair_addr_map;
+    } else if (rc2->pair_mode) {
+        // A registry built for a pair basis defines the addressing mode even
+        // when the caller only forwards the registry.
+        pair.enabled = true;
+        pair.a = rc2->pair_a.data();
+        pair.b = rc2->pair_b.data();
+        pair.size = (i64)rc2->pair_a.size();
+        pair.addr = &rc2->pair_addr_map;
+    }
+    if (pair.enabled && rc2->pair_addr_map.empty())
+        throw std::runtime_error(
+            "kernels_cpp: pair addressing requires build_pair_addr_maps(registry, "
+            "pair_a, pair_b) before the kernels run.");
+
     // Snapshot EMPTY-holed psi into dense arrays
     i64 n_total = psi_keys.shape(0);
     i64 n_I = 0;
@@ -1026,7 +1350,7 @@ py::tuple calc_trunc_pcr_fused_py(
         if (psi_keys(_i) != EMPTY) n_I++;
 
     std::vector<i64> I_idx_arr(n_I);
-    std::vector<f64> cI_arr(n_I);
+    std::vector<T> cI_arr(n_I);
     {
         i64 p = 0;
         for (i64 _i = 0; _i < n_total; ++_i) {
@@ -1050,7 +1374,7 @@ py::tuple calc_trunc_pcr_fused_py(
     // round up to power of 2
     { i64 p = 1; while (p < n_cap * 2) p <<= 1; n_cap = p; }
 
-    std::vector<HT> r_locals;
+    std::vector<HT<T>> r_locals;
     r_locals.reserve(n_threads);
     for (int t = 0; t < n_threads; ++t)
         r_locals.emplace_back(n_cap);
@@ -1079,8 +1403,8 @@ py::tuple calc_trunc_pcr_fused_py(
 #else
         int tid = 0;
 #endif
-        HT& ht = r_locals[tid];
-        std::vector<f64> Sa(norb), Sb(norb), Ta(norb), Tb(norb);
+        HT<T>& ht = r_locals[tid];
+        std::vector<T> Sa(norb), Sb(norb), Ta(norb), Tb(norb);
         std::vector<int> occ_a, virt_a, occ_b, virt_b;
         occ_a.reserve(nelec_a); virt_a.reserve(norb - nelec_a);
         occ_b.reserve(nelec_b); virt_b.reserve(norb - nelec_b);
@@ -1088,20 +1412,29 @@ py::tuple calc_trunc_pcr_fused_py(
 #pragma omp for schedule(dynamic, dyn_chunk)
         for (i64 idx = 0; idx < n_I; ++idx) {
             i64 I_idx = I_idx_arr[idx];
-            f64 cI    = cI_arr[idx];
+            T cI      = cI_arr[idx];
 
             // seed r <- psi
             ht.add(I_idx, cI);
 
-            i64 ia    = I_idx / nb;
-            i64 ib    = I_idx % nb;
-            i64 ba0   = bits_a(ia);
-            i64 bb0   = bits_b(ib);
+            i64 ia    = 0;
+            i64 ib    = 0;
+            i64 ba0, bb0;
+            if (pair.enabled) {
+                // I_idx is the pair index; the pair arrays give its strings.
+                ba0 = pair.a[I_idx];
+                bb0 = pair.b[I_idx];
+            } else {
+                ia  = I_idx / nb;
+                ib  = I_idx % nb;
+                ba0 = bits_a(ia);
+                bb0 = bits_b(ib);
+            }
 
             decode_bits(ba0, (int)norb, occ_a, virt_a);
             decode_bits(bb0, (int)norb, occ_b, virt_b);
 
-            f64 E_I = use_dense_hdiag
+            T E_I = use_dense_hdiag
                     ? hdiag_p[I_idx]
                     : hii_from_bits(ba0, bb0, hdiag1_p, jdiag_p, kdiag_p,
                                     (int)norb, (int)nelec_a, (int)nelec_b);
@@ -1120,20 +1453,22 @@ py::tuple calc_trunc_pcr_fused_py(
                     // `for x in occ if lo < x < hi` but avoids the inner loop.
                     i64 mask = ((i64(1)<<hi)-1) & ~((i64(1)<<(lo+1))-1);
                     f64 sign = (popcount64((uint64_t)(ba0&mask))%2==0) ? 1.0 : -1.0;
-                    f64 e = h1e(a,i);
+                    T e = h1e(a,i);
                     for (int k : occ_a) e += eri(a,i,k,k) - eri(a,k,k,i);
                     for (int k : occ_b) e += eri(a,i,k,k);
                     e *= sign;
-                    f64 cIp = e * cI;
+                    T cIp = e * cI;
                     i64 nb_bits = (ba0 & ~(i64(1)<<i)) | (i64(1)<<a);
-                    i64 na = addr_lookup(addr_a_p, addr_a_size, nb_bits, use_dense_addr, map_a);
-                    if (na < 0) continue;
-                    i64 new_flat = na * nb + ib;
-                    f64 e_diag = use_dense_hdiag ? hdiag_p[new_flat]
+                    i64 new_flat = target_alpha_only(
+                        pair, nb_bits, bb0, addr_a_p, addr_a_size, use_dense_addr,
+                        map_a, nb, ib);
+                    if (new_flat < 0) continue;
+                    T e_diag = use_dense_hdiag ? hdiag_p[new_flat]
                         : E_I + delta_single(i, a, hdiag1_p, jdiag_p, kdiag_p,
                                              Sa.data(), Tb.data(), (int)norb);
-                    f64 denom = e_diag - (E - level_shift);
-                    if (std::abs(denom) < trunc_eps) denom = denom>=0.0 ? trunc_eps : -trunc_eps;
+                    T denom = e_diag - (E - level_shift);
+                    if (std::abs(denom) < trunc_eps)
+                        denom = (real_scalar(denom) >= 0.0) ? T(trunc_eps) : T(-trunc_eps);
                     cIp /= denom;
                     if (std::abs(cIp) > delta) ht.add(new_flat, cIp);
                 }
@@ -1145,20 +1480,22 @@ py::tuple calc_trunc_pcr_fused_py(
                     int lo = std::min(i,a), hi = std::max(i,a);
                     i64 mask = ((i64(1)<<hi)-1) & ~((i64(1)<<(lo+1))-1);
                     f64 sign = (popcount64((uint64_t)(bb0&mask))%2==0) ? 1.0 : -1.0;
-                    f64 e = h1e(a,i);
+                    T e = h1e(a,i);
                     for (int k : occ_b) e += eri(a,i,k,k) - eri(a,k,k,i);
                     for (int k : occ_a) e += eri(a,i,k,k);
                     e *= sign;
-                    f64 cIp = e * cI;
+                    T cIp = e * cI;
                     i64 nb_bits = (bb0 & ~(i64(1)<<i)) | (i64(1)<<a);
-                    i64 nb_addr = addr_lookup(addr_b_p, addr_b_size, nb_bits, use_dense_addr, map_b);
-                    if (nb_addr < 0) continue;
-                    i64 new_flat = ia * nb + nb_addr;
-                    f64 e_diag = use_dense_hdiag ? hdiag_p[new_flat]
+                    i64 new_flat = target_beta_only(
+                        pair, ba0, nb_bits, addr_b_p, addr_b_size, use_dense_addr,
+                        map_b, nb, ia);
+                    if (new_flat < 0) continue;
+                    T e_diag = use_dense_hdiag ? hdiag_p[new_flat]
                         : E_I + delta_single(i, a, hdiag1_p, jdiag_p, kdiag_p,
                                              Sb.data(), Ta.data(), (int)norb);
-                    f64 denom = e_diag - (E - level_shift);
-                    if (std::abs(denom) < trunc_eps) denom = denom>=0.0 ? trunc_eps : -trunc_eps;
+                    T denom = e_diag - (E - level_shift);
+                    if (std::abs(denom) < trunc_eps)
+                        denom = (real_scalar(denom) >= 0.0) ? T(trunc_eps) : T(-trunc_eps);
                     cIp /= denom;
                     if (std::abs(cIp) > delta) ht.add(new_flat, cIp);
                 }
@@ -1174,7 +1511,7 @@ py::tuple calc_trunc_pcr_fused_py(
                         int a = (int)sl.a[k], b = (int)sl.b[k];
                         if ((ba0>>a)&i64(1)) continue;
                         if ((ba0>>b)&i64(1)) continue;
-                        f64 raw_c = sl.v[k] * cI;
+                        T raw_c = sl.v[k] * cI;
                         if (std::abs(raw_c) < delta) break;
                         int lo1 = std::min(i,a), hi1 = std::max(i,a);
                         i64 mask1 = ((i64(1)<<hi1)-1) & ~((i64(1)<<(lo1+1))-1);
@@ -1183,16 +1520,18 @@ py::tuple calc_trunc_pcr_fused_py(
                         int lo2 = std::min(j,b), hi2 = std::max(j,b);
                         i64 mask2 = ((i64(1)<<hi2)-1) & ~((i64(1)<<(lo2+1))-1);
                         int s2 = (popcount64((uint64_t)(bits_mid&mask2))%2==0)?1:-1;
-                        f64 cIp = (f64)(s1*s2) * sl.v[k] * cI;
+                        T cIp = T(s1*s2) * sl.v[k] * cI;
                         i64 nb_bits = (ba0 & ~(i64(1)<<i) & ~(i64(1)<<j)) | (i64(1)<<a) | (i64(1)<<b);
-                        i64 na = addr_lookup(addr_a_p, addr_a_size, nb_bits, use_dense_addr, map_a);
-                        if (na < 0) continue;
-                        i64 new_flat = na * nb + ib;
-                        f64 e_diag = use_dense_hdiag ? hdiag_p[new_flat]
+                        i64 new_flat = target_alpha_only(
+                            pair, nb_bits, bb0, addr_a_p, addr_a_size,
+                            use_dense_addr, map_a, nb, ib);
+                        if (new_flat < 0) continue;
+                        T e_diag = use_dense_hdiag ? hdiag_p[new_flat]
                             : E_I + delta_double_same_spin(i, j, a, b, hdiag1_p, jdiag_p, kdiag_p,
                                                            Sa.data(), Tb.data(), (int)norb);
-                        f64 denom = e_diag - E;
-                        if (std::abs(denom) < floor) denom = denom>=0.0 ? floor : -floor;
+                        T denom = e_diag - E;
+                        if (std::abs(denom) < floor)
+                            denom = (real_scalar(denom) >= 0.0) ? T(floor) : T(-floor);
                         cIp /= denom;
                         if (std::abs(cIp) > delta) ht.add(new_flat, cIp);
                     }
@@ -1209,7 +1548,7 @@ py::tuple calc_trunc_pcr_fused_py(
                         int a = (int)sl.a[k], b = (int)sl.b[k];
                         if ((bb0>>a)&i64(1)) continue;
                         if ((bb0>>b)&i64(1)) continue;
-                        f64 raw_c = sl.v[k] * cI;
+                        T raw_c = sl.v[k] * cI;
                         if (std::abs(raw_c) < delta) break;
                         int lo1 = std::min(i,a), hi1 = std::max(i,a);
                         i64 mask1 = ((i64(1)<<hi1)-1) & ~((i64(1)<<(lo1+1))-1);
@@ -1218,16 +1557,18 @@ py::tuple calc_trunc_pcr_fused_py(
                         int lo2 = std::min(j,b), hi2 = std::max(j,b);
                         i64 mask2 = ((i64(1)<<hi2)-1) & ~((i64(1)<<(lo2+1))-1);
                         int s2 = (popcount64((uint64_t)(bits_mid&mask2))%2==0)?1:-1;
-                        f64 cIp = (f64)(s1*s2) * sl.v[k] * cI;
+                        T cIp = T(s1*s2) * sl.v[k] * cI;
                         i64 nb_bits = (bb0 & ~(i64(1)<<i) & ~(i64(1)<<j)) | (i64(1)<<a) | (i64(1)<<b);
-                        i64 nb_addr = addr_lookup(addr_b_p, addr_b_size, nb_bits, use_dense_addr, map_b);
-                        if (nb_addr < 0) continue;
-                        i64 new_flat = ia * nb + nb_addr;
-                        f64 e_diag = use_dense_hdiag ? hdiag_p[new_flat]
+                        i64 new_flat = target_beta_only(
+                            pair, ba0, nb_bits, addr_b_p, addr_b_size,
+                            use_dense_addr, map_b, nb, ia);
+                        if (new_flat < 0) continue;
+                        T e_diag = use_dense_hdiag ? hdiag_p[new_flat]
                             : E_I + delta_double_same_spin(i, j, a, b, hdiag1_p, jdiag_p, kdiag_p,
                                                            Sb.data(), Ta.data(), (int)norb);
-                        f64 denom = e_diag - E;
-                        if (std::abs(denom) < floor) denom = denom>=0.0 ? floor : -floor;
+                        T denom = e_diag - E;
+                        if (std::abs(denom) < floor)
+                            denom = (real_scalar(denom) >= 0.0) ? T(floor) : T(-floor);
                         cIp /= denom;
                         if (std::abs(cIp) > delta) ht.add(new_flat, cIp);
                     }
@@ -1242,7 +1583,7 @@ py::tuple calc_trunc_pcr_fused_py(
                         int a = (int)sl.a[k], b = (int)sl.b[k];
                         if ((ba0>>a)&i64(1)) continue;
                         if ((bb0>>b)&i64(1)) continue;
-                        f64 raw_c = sl.v[k] * cI;
+                        T raw_c = sl.v[k] * cI;
                         if (std::abs(raw_c) < delta) break;
                         int lo1 = std::min(i,a), hi1 = std::max(i,a);
                         i64 mask1 = ((i64(1)<<hi1)-1) & ~((i64(1)<<(lo1+1))-1);
@@ -1250,19 +1591,21 @@ py::tuple calc_trunc_pcr_fused_py(
                         int lo2 = std::min(j,b), hi2 = std::max(j,b);
                         i64 mask2 = ((i64(1)<<hi2)-1) & ~((i64(1)<<(lo2+1))-1);
                         int s2 = (popcount64((uint64_t)(bb0&mask2))%2==0)?1:-1;
-                        f64 cIp = (f64)(s1*s2) * sl.v[k] * cI;
+                        T cIp = T(s1*s2) * sl.v[k] * cI;
                         i64 new_ba = (ba0 & ~(i64(1)<<i)) | (i64(1)<<a);
                         i64 new_bb = (bb0 & ~(i64(1)<<j)) | (i64(1)<<b);
-                        i64 na_ = addr_lookup(addr_a_p, addr_a_size, new_ba, use_dense_addr, map_a);
-                        i64 nb_ = addr_lookup(addr_b_p, addr_b_size, new_bb, use_dense_addr, map_b);
-                        if (na_ < 0 || nb_ < 0) continue;
-                        i64 new_flat = na_ * nb + nb_;
-                        f64 e_diag = use_dense_hdiag ? hdiag_p[new_flat]
+                        i64 new_flat = target_cross(
+                            pair, new_ba, new_bb,
+                            addr_a_p, addr_a_size, addr_b_p, addr_b_size,
+                            use_dense_addr, map_a, map_b, nb);
+                        if (new_flat < 0) continue;
+                        T e_diag = use_dense_hdiag ? hdiag_p[new_flat]
                             : ediag(false, new_flat, new_ba, new_bb,
                                     hdiag_p, hdiag1_p, jdiag_p, kdiag_p,
                                     (int)norb, (int)nelec_a, (int)nelec_b);
-                        f64 denom = e_diag - E;
-                        if (std::abs(denom) < floor) denom = denom>=0.0 ? floor : -floor;
+                        T denom = e_diag - E;
+                        if (std::abs(denom) < floor)
+                            denom = (real_scalar(denom) >= 0.0) ? T(floor) : T(-floor);
                         cIp /= denom;
                         if (std::abs(cIp) > delta) ht.add(new_flat, cIp);
                     }
@@ -1275,9 +1618,9 @@ py::tuple calc_trunc_pcr_fused_py(
     i64 total = 0;
     for (int t = 0; t < n_threads; ++t) total += r_locals[t].cnt;
 
-    HT out_ht(total);
+    HT<T> out_ht(total);
     for (int t = 0; t < n_threads; ++t) {
-        HT& ht = r_locals[t];
+        HT<T>& ht = r_locals[t];
         i64 cap = (i64)ht.keys.size();
         for (i64 i = 0; i < cap; ++i) {
             i64 k = ht.keys[i];
@@ -1288,14 +1631,51 @@ py::tuple calc_trunc_pcr_fused_py(
     // Pack into numpy arrays
     i64 out_cap = (i64)out_ht.keys.size();
     AI out_keys_py((py::ssize_t)out_cap);
-    AF out_vals_py((py::ssize_t)out_cap);
+    AV<T> out_vals_py((py::ssize_t)out_cap);
     auto ok = out_keys_py.mutable_unchecked<1>();
-    auto ov = out_vals_py.mutable_unchecked<1>();
+    auto ov = out_vals_py.template mutable_unchecked<1>();
     for (i64 i = 0; i < out_cap; ++i) {
         ok(i) = out_ht.keys[i];
         ov(i) = out_ht.vals[i];
     }
     return py::make_tuple(out_keys_py, out_vals_py);
+}
+
+py::tuple calc_trunc_pcr_fused_py(
+    AI psi_keys_py, py::array psi_vals_py,
+    i64 norb, i64 nb, i64 nelec_a, i64 nelec_b,
+    AI bits_a_py, AI bits_b_py,
+    AI addr_table_a_py, AI addr_table_b_py,
+    bool use_dense_addr,
+    py::object registry_cap,
+    py::array h1e_py, py::array eri_py,
+    bool use_dense_hdiag,
+    py::array hdiag_py, py::array hdiag1_py, py::array jdiag_py, py::array kdiag_py,
+    AI3 same_a_py, AI3 same_b_py, py::array same_v_py,
+    AI3 cross_a_py, AI3 cross_b_py, py::array cross_v_py,
+    f64 E, f64 delta,
+    f64 level_shift, f64 trunc_eps,
+    bool pair_mode, py::object pair_a_py, py::object pair_b_py)
+{
+    if (any_complex({psi_vals_py, h1e_py, eri_py, hdiag_py, hdiag1_py,
+                     jdiag_py, kdiag_py, same_v_py, cross_v_py})) {
+        return calc_trunc_pcr_fused_impl<c128>(
+            psi_keys_py, psi_vals_py, norb, nb, nelec_a, nelec_b,
+            bits_a_py, bits_b_py, addr_table_a_py, addr_table_b_py, use_dense_addr,
+            registry_cap, h1e_py, eri_py, use_dense_hdiag,
+            hdiag_py, hdiag1_py, jdiag_py, kdiag_py,
+            same_a_py, same_b_py, same_v_py, cross_a_py, cross_b_py, cross_v_py,
+            E, delta, level_shift, trunc_eps,
+            pair_mode, pair_a_py, pair_b_py);
+    }
+    return calc_trunc_pcr_fused_impl<f64>(
+        psi_keys_py, psi_vals_py, norb, nb, nelec_a, nelec_b,
+        bits_a_py, bits_b_py, addr_table_a_py, addr_table_b_py, use_dense_addr,
+        registry_cap, h1e_py, eri_py, use_dense_hdiag,
+        hdiag_py, hdiag1_py, jdiag_py, kdiag_py,
+        same_a_py, same_b_py, same_v_py, cross_a_py, cross_b_py, cross_v_py,
+        E, delta, level_shift, trunc_eps,
+        pair_mode, pair_a_py, pair_b_py);
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,11 +1685,16 @@ PYBIND11_MODULE(kernels_cpp, m) {
     m.doc() = "C++/OpenMP kernels for the truncated Davidson solver";
 
     m.def("make_registry", &make_registry,
-          "Create an opaque C++ registry capsule.");
+          py::arg("complex_registry") = false,
+          "Create an opaque C++ registry capsule (value dtype float64 or complex128).");
 
     m.def("build_addr_maps", &build_addr_maps,
           py::arg("registry"), py::arg("bits_a"), py::arg("bits_b"),
           "Populate the registry's hash maps from sorted CI string arrays (norb > 24 path).");
+
+    m.def("build_pair_addr_maps", &build_pair_addr_maps,
+          py::arg("registry"), py::arg("pair_a"), py::arg("pair_b"),
+          "Populate a registry's GDB pair map from parallel alpha/beta pair arrays.");
 
     m.def("add_basis_vector_fused", &add_basis_vector_fused_py,
           py::arg("new_idx"), py::arg("new_val"), py::arg("n_new"),
@@ -1322,7 +1707,10 @@ PYBIND11_MODULE(kernels_cpp, m) {
           py::arg("h1e"), py::arg("eri"),
           py::arg("use_dense_hdiag"),
           py::arg("hdiag"), py::arg("hdiag1"), py::arg("jdiag"), py::arg("kdiag"),
-          py::arg("col"));
+          py::arg("col"),
+          py::arg("pair_mode") = false,
+          py::arg("pair_a") = py::none(),
+          py::arg("pair_b") = py::none());
 
     m.def("calc_trunc_pcr_fused", &calc_trunc_pcr_fused_py,
           py::arg("psi_keys"), py::arg("psi_vals"),
@@ -1338,7 +1726,10 @@ PYBIND11_MODULE(kernels_cpp, m) {
           py::arg("cross_a"), py::arg("cross_b"), py::arg("cross_v"),
           py::arg("E"), py::arg("delta"),
           py::arg("level_shift") = 1e-3,
-          py::arg("trunc_eps") = 1e-8);
+          py::arg("trunc_eps") = 1e-8,
+          py::arg("pair_mode") = false,
+          py::arg("pair_a") = py::none(),
+          py::arg("pair_b") = py::none());
 
     m.def("singles_kernel", &singles_kernel_py,
           py::arg("occ"), py::arg("virt"), py::arg("occ_other"),

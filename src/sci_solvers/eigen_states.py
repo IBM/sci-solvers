@@ -26,9 +26,13 @@ class SCIResultWithConvergence(SCIResult):
             exposes no convergence information. Read it as
             ``getattr(result, "state", None)`` so solvers that return a plain
             :class:`SCIResult` degrade to ``None``.
+        spinless_collinear_pair: ``True`` when the torch spinless collinear
+            route solved this root through the GDB pair engine, ``False`` on the
+            flat spinless path, and ``None`` for other modes.
     """
 
     state: str | None = None
+    spinless_collinear_pair: bool | None = None
 
 
 @dataclass

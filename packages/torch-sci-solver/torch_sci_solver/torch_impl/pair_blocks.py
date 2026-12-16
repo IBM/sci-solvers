@@ -46,7 +46,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 import dataclasses
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 import torch
@@ -64,6 +64,20 @@ _FP_C2 = 0xC2B2AE3D27D4EB4F
 # Elements compared per verification tile (a bucket's slices are gathered in
 # tiles of at most this many int64 values).
 _VERIFY_ELEMENTS = 1 << 22
+
+# Keep the existing sort for smaller bases; avoid a GiB-scale pair-label array.
+_PAIR_SORT_LABEL_BYTES = 1 << 30
+_PAIR_INDEX_CHUNK_ELEMENTS = 1 << 20
+
+# Each explicit partner list has one entry per determinant, at eight bytes
+# per int64 entry. Chunk at 2**27 determinants (134,217,728): each full scratch
+# array then costs one GiB, and fingerprinting needs three such arrays;
+# spectator-key construction needs two besides its final output. This is a
+# scratch-memory guard, not a measured speed crossover. Smaller bases keep
+# bulk operations to avoid chunk launches and the host copy of CSR offsets.
+_CSR_SETUP_MIN_BYTES = 1 << 30
+# At most eight MiB per int64 chunk array; several arrays can coexist.
+_CSR_SETUP_CHUNK_ELEMENTS = 1 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -326,10 +340,12 @@ def build_pair_blocks(
                 return None
 
     n = int(pair_basis.n_pairs)
-    est_bytes = 2 * n * 8  # the two pair_idx maps, int64
+    est_bytes = 0
     for groups in (by_beta, by_alpha):
         for g in groups.groups:
-            est_bytes += (int(g.alpha_uids.numel()) + int(g.beta_uids.numel())) * 8
+            est_bytes += int(g.pair_idx.numel()) * g.pair_idx.element_size()
+            est_bytes += int(g.alpha_uids.numel()) * g.alpha_uids.element_size()
+            est_bytes += int(g.beta_uids.numel()) * g.beta_uids.element_size()
     if byte_cap is not None and est_bytes > int(byte_cap):
         return None
 
@@ -545,10 +561,29 @@ def _spin_groups(
     axis_counts = torch.bincount(inverse, minlength=n_groups)
     axis_off = torch.cumsum(axis_counts, 0) - axis_counts
 
-    group_of_pair = inverse[axis_uid_of_pair]
-    pair_order = torch.argsort(group_of_pair, stable=True)
-    pair_counts = torch.bincount(group_of_pair, minlength=n_groups)
-    pair_off = torch.cumsum(pair_counts, 0) - pair_counts
+    bounded_indices = int(pair_basis.n_pairs) * 8 >= _PAIR_SORT_LABEL_BYTES
+    if bounded_indices:
+        # Equal partner sets have equal row lengths. Count pairs over strings,
+        # rather than materialising one bucket label per pair.
+        pair_counts = torch.zeros(n_groups, dtype=torch.int64, device=device)
+        pair_counts.scatter_add_(0, inverse, (offsets[1:] - offsets[:-1]).to(torch.int64))
+        if int(pair_counts.sum()) != int(pair_basis.n_pairs):
+            return None
+        pair_off = torch.cumsum(pair_counts, 0) - pair_counts
+        pair_order = torch.empty(
+            int(pair_basis.n_pairs), dtype=axis_uid_of_pair.dtype, device=device
+        )
+        csr_pair_idx = (
+            pair_basis.partners_of_beta_pair_idx
+            if axis == "beta"
+            else pair_basis.partners_of_alpha_pair_idx
+        )
+    else:
+        group_of_pair = inverse[axis_uid_of_pair]
+        pair_order = torch.argsort(group_of_pair, stable=True).to(axis_uid_of_pair.dtype)
+        pair_counts = torch.bincount(group_of_pair, minlength=n_groups)
+        pair_off = torch.cumsum(pair_counts, 0) - pair_counts
+        del group_of_pair
 
     groups: list[_Group] = []
     for g in range(n_groups):
@@ -572,7 +607,12 @@ def _spin_groups(
         expected = int(alpha_uids.numel()) * int(beta_uids.numel())
         if size != expected:
             return None
-        if size > 1 and not bool(torch.all(pair_idx[1:] > pair_idx[:-1])):
+        if bounded_indices:
+            if not _fill_group_pair_indices(
+                pair_idx, members, offsets, csr_pair_idx, partners.numel(), axis
+            ):
+                return None
+        elif size > 1 and not bool(torch.all(pair_idx[1:] > pair_idx[:-1])):
             return None
         groups.append(_Group(alpha_uids=alpha_uids, beta_uids=beta_uids, pair_idx=pair_idx))
 
@@ -582,6 +622,68 @@ def _spin_groups(
         groups=tuple(groups),
         total_pairs=int(pair_basis.n_pairs),
     )
+
+
+def _fill_group_pair_indices(
+    output: Tensor,
+    members: Tensor,
+    offsets: Tensor,
+    csr_pair_idx: Tensor,
+    partner_count: int,
+    axis: str,
+) -> bool:
+    """Generate a verified Cartesian group's sorted pair indices in bounded chunks.
+
+    For alpha grouping, grid position ``(r, c)`` addresses alpha CSR row
+    ``members[r]`` at partner position ``c``. Beta grouping transposes the
+    address: beta CSR row ``members[c]`` at partner position ``r``. Identical
+    partner sets and sorted members make both grids lexicographic in (alpha,
+    beta), exactly the order produced by a stable sort of the pair labels.
+    """
+    n_cols = int(members.numel()) if axis == "beta" else int(partner_count)
+    for start in range(0, output.numel(), _PAIR_INDEX_CHUNK_ELEMENTS):
+        stop = min(start + _PAIR_INDEX_CHUNK_ELEMENTS, output.numel())
+        flat = torch.arange(start, stop, dtype=torch.int64, device=output.device)
+        row = torch.div(flat, n_cols, rounding_mode="floor")
+        col = flat - row * n_cols
+        source = offsets[members[col]] + row if axis == "beta" else offsets[members[row]] + col
+        indices = csr_pair_idx[source]
+        valid = torch.all(indices[1:] > indices[:-1])
+        if start:
+            valid &= indices[0] > output[start - 1]
+        if not bool(valid):
+            return False
+        output[start:stop].copy_(indices)
+        del flat, row, col, source, indices, valid
+    return True
+
+
+def _csr_row_chunks(offsets: Tensor) -> Iterator[tuple[int, int, Tensor]]:
+    """Expand CSR row labels with bounded row and entry counts per chunk.
+
+    Copy only the per-row offsets to the host, then locate each chunk's
+    boundary with two host searches. Entries are expanded by row lengths on
+    their original device, without a binary search for every entry. Long rows
+    span multiple chunks; empty rows are skipped at chunk boundaries.
+    """
+    host_offsets = offsets.detach().cpu().numpy()
+    n_rows = int(offsets.numel()) - 1
+    total = int(host_offsets[-1])
+    start = 0
+    while start < total:
+        first = int(np.searchsorted(host_offsets, start, side="right")) - 1
+        row_limit = min(n_rows, first + _CSR_SETUP_CHUNK_ELEMENTS)
+        stop = min(start + _CSR_SETUP_CHUNK_ELEMENTS, int(host_offsets[row_limit]))
+        last = int(np.searchsorted(host_offsets, stop, side="left"))
+        lengths = offsets[first + 1 : last + 1].clamp(max=stop) - offsets[first:last].clamp(
+            min=start
+        )
+        rows = torch.arange(first, last, dtype=torch.int64, device=offsets.device)
+        expanded = torch.repeat_interleave(rows, lengths, output_size=stop - start)
+        del rows, lengths
+        yield start, stop, expanded
+        del expanded
+        start = stop
 
 
 def _verified_buckets(
@@ -609,12 +711,25 @@ def _verified_buckets(
         unequal partner sets never merge and the decomposition stays exact.
     """
     lengths = (offsets[1:] - offsets[:-1]).to(torch.int64)
-    inv = torch.repeat_interleave(torch.arange(m_axis, dtype=torch.int64, device=device), lengths)
-    vals = partner_uid.to(torch.int64) + 1
-    fp1 = torch.zeros(m_axis, dtype=torch.int64, device=device)
-    fp2 = torch.zeros(m_axis, dtype=torch.int64, device=device)
-    fp1.index_add_(0, inv, vals * _FP_C1)
-    fp2.index_add_(0, inv, vals * _FP_C2)
+    if int(partner_uid.numel()) * 8 >= _CSR_SETUP_MIN_BYTES:
+        fp1 = torch.zeros(m_axis, dtype=torch.int64, device=device)
+        fp2 = torch.zeros(m_axis, dtype=torch.int64, device=device)
+        for start, stop, inv in _csr_row_chunks(offsets):
+            vals = partner_uid[start:stop].to(torch.int64) + 1
+            fp1.index_add_(0, inv, vals * _FP_C1)
+            fp2.index_add_(0, inv, vals * _FP_C2)
+            del inv, vals
+    else:
+        inv = torch.repeat_interleave(
+            torch.arange(m_axis, dtype=torch.int64, device=device), lengths
+        )
+        vals = partner_uid.to(torch.int64) + 1
+        fp1 = torch.zeros(m_axis, dtype=torch.int64, device=device)
+        fp2 = torch.zeros(m_axis, dtype=torch.int64, device=device)
+        fp1.index_add_(0, inv, vals * _FP_C1)
+        fp2.index_add_(0, inv, vals * _FP_C2)
+        # The length-N fingerprint workspace is not needed during exact verification.
+        del inv, vals
     fp = torch.stack((lengths, fp1, fp2), dim=1)
     _unique, inverse = torch.unique(fp, dim=0, return_inverse=True)
     counts = torch.bincount(inverse, minlength=int(_unique.shape[0]))

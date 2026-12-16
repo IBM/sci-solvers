@@ -13,6 +13,7 @@ import itertools
 import numpy as np
 import pytest
 import torch
+from torch_sci_solver.torch_impl import spinless_pair_bridge as bridge
 from torch_sci_solver.torch_impl.integrals import TorchIntegrals
 from torch_sci_solver.torch_impl.rdm_pairs import _inter_to_block_signs_pair
 from torch_sci_solver.torch_impl.spinless_helpers import dets_to_limb_rows
@@ -57,6 +58,16 @@ def _bundle(n_spinorb: int, *, seed: int = 0) -> TorchIntegrals:
         device=torch.device("cpu"),
         dtype=torch.float64,
     )
+
+
+@pytest.mark.parametrize("size", [4, 5])
+def test_max_abs_uses_the_same_bounded_scan_at_chunk_boundary(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    """One and multiple bounded chunks agree with NumPy's exact maximum."""
+    monkeypatch.setattr(bridge, "_MAX_ABS_CHUNK", 4)
+    values = np.arange(-2, size - 2, dtype=np.float64)
+    assert bridge._max_abs(values) == float(np.max(np.abs(values)))
 
 
 def test_collinear_split_product_sector() -> None:

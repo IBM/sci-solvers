@@ -38,7 +38,16 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from qiskit_addon_dice_solver import dice_solver as _upstream
+# Optional dependency: the package is installed, but its compiled extension can
+# be missing or unloadable. Import it lazily so the solver registry and
+# capability queries stay usable and the failure surfaces only when Dice is
+# actually run.
+_UPSTREAM_IMPORT_ERROR: ImportError | None = None
+try:
+    from qiskit_addon_dice_solver import dice_solver as _upstream
+except ImportError as _exc:  # pragma: no cover - exercised by a broken install
+    _upstream = None  # type: ignore[assignment]
+    _UPSTREAM_IMPORT_ERROR = _exc
 
 # Upstream writes exactly this line; the writer below swaps it for the requested value.
 _UPSTREAM_DAVIDSON_TOL_LINE = "davidsonTol 1e-5\n"
@@ -50,7 +59,22 @@ _TOLERANCES: ContextVar[tuple[float, float | None]] = ContextVar(
     "dice_davidson_tolerances", default=_DEFAULT_TOLERANCES
 )
 
-_upstream_write_input_files = _upstream._write_input_files
+_upstream_write_input_files = _upstream._write_input_files if _upstream is not None else None
+
+
+def upstream_available() -> bool:
+    """Whether ``qiskit_addon_dice_solver`` (and its compiled extension) imported."""
+    return _upstream is not None
+
+
+def _require_upstream() -> None:
+    """Raise the captured import error when Dice's Python API is unavailable."""
+    if _upstream is None:
+        raise ImportError(
+            "qiskit_addon_dice_solver could not be imported, so the Dice solver is "
+            f"unavailable: {_UPSTREAM_IMPORT_ERROR}. Reinstall the package (see "
+            "scripts/energy_solvers/README.md) or use a different solver."
+        ) from _UPSTREAM_IMPORT_ERROR
 
 
 def resolve_dice_binary() -> str:
@@ -76,11 +100,13 @@ def resolve_dice_binary() -> str:
     on_path = shutil.which("Dice")
     if on_path is not None:
         return on_path
+    _require_upstream()
     return str(Path(_upstream.DICE_BIN) / "Dice")
 
 
 def _call_dice(dice_dir: Path, mpirun_options: Sequence[str] | str | None) -> None:
     """Upstream's ``_call_dice``, running the binary from :func:`resolve_dice_binary`."""
+    _require_upstream()
     dice_path = resolve_dice_binary()
     dice_log_path = os.path.join(dice_dir, "dice_solver_logfile.log")  # noqa: PTH118
     if mpirun_options:
@@ -103,6 +129,8 @@ def _call_dice(dice_dir: Path, mpirun_options: Sequence[str] | str | None) -> No
 
 def _write_input_files(*args: Any, dice_dir: str | Path, **kwargs: Any) -> None:
     """Upstream's writer, then set ``davidsonTol`` / ``davidsonTolLoose`` in ``input.dat``."""
+    _require_upstream()
+    assert _upstream_write_input_files is not None  # set alongside _upstream
     _upstream_write_input_files(*args, dice_dir=dice_dir, **kwargs)
     davidson_tol, davidson_tol_loose = _TOLERANCES.get()
     if (davidson_tol, davidson_tol_loose) == _DEFAULT_TOLERANCES:
@@ -140,6 +168,7 @@ def solve_hci(
     Returns:
         Whatever upstream ``solve_hci`` returns.
     """
+    _require_upstream()
     token = _TOLERANCES.set((davidson_tol, davidson_tol_loose))
     try:
         return _upstream.solve_hci(*args, **kwargs)
@@ -147,5 +176,6 @@ def solve_hci(
         _TOLERANCES.reset(token)
 
 
-_upstream._call_dice = _call_dice
-_upstream._write_input_files = _write_input_files
+if _upstream is not None:
+    _upstream._call_dice = _call_dice
+    _upstream._write_input_files = _write_input_files

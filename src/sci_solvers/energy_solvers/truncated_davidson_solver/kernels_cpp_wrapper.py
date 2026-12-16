@@ -9,6 +9,11 @@ Both the C++ extension and the numba path take the sorted integral tables as
 dense 3-D numpy arrays same_a[i, j, :] etc.; the C++ side indexes them by
 pointer arithmetic (fixed row width per table), so no per-cell adapter or copy
 is needed.
+
+Value arrays may be ``float64`` or ``complex128``; the extension dispatches on
+the array dtype (see ``cpp/kernels.cpp``), so this adapter passes them through
+unchanged. The registry's coefficient dtype is fixed at creation time from the
+Hamiltonian dtype (``make_registry``).
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 import os
+
+import numpy as np
 
 # Prevent abort when torch/numba have already loaded a copy of libomp.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -55,14 +62,30 @@ EMPTY = _cpp.EMPTY
 # ---------------------------------------------------------------------------
 
 
-def make_registry():
-    """Return an opaque C++ registry object (replaces NumbaDict registry)."""
-    return _cpp.make_registry()
+def make_registry(dtype=np.float64):
+    """Return an opaque C++ registry object (replaces NumbaDict registry).
+
+    ``dtype`` fixes the registry's coefficient value type (``float64`` or
+    ``complex128``); it must match the Hamiltonian dtype. The kernels reject a
+    mismatch rather than silently narrowing complex coefficients.
+    """
+    complex_registry = np.issubdtype(np.dtype(dtype), np.complexfloating)
+    return _cpp.make_registry(complex_registry)
 
 
 def build_addr_maps(registry, bits_a, bits_b):
     """Build unordered_map address tables in the registry for norb > 24 lookups."""
     _cpp.build_addr_maps(registry, bits_a, bits_b)
+
+
+def build_pair_addr_maps(registry, pair_a, pair_b):
+    """Build the GDB pair map from parallel alpha/beta pair arrays.
+
+    The registry also stores the pair arrays, so ``calc_trunc_pcr_fused`` (whose
+    shared caller only forwards the registry) can resolve a pair flat index to
+    its ``(alpha, beta)`` strings.
+    """
+    _cpp.build_pair_addr_maps(registry, pair_a, pair_b)
 
 
 def add_basis_vector_fused(
@@ -87,8 +110,17 @@ def add_basis_vector_fused(
     jdiag,
     kdiag,
     col,
+    *,
+    pair_mode=False,
+    pair_a=None,
+    pair_b=None,
 ):
-    """Fuse a new basis vector into the registry and fill ``col`` (mirrors numba_kernels)."""
+    """Fuse a new basis vector into the registry and fill ``col`` (mirrors numba_kernels).
+
+    With ``pair_mode=True`` the flat indices are GDB pair indices and
+    ``pair_a``/``pair_b`` are the parallel CI-string arrays of the pair basis;
+    the pair address map must already exist in ``registry``.
+    """
     _cpp.add_basis_vector_fused(
         new_idx,
         new_val,
@@ -111,6 +143,9 @@ def add_basis_vector_fused(
         jdiag,
         kdiag,
         col,
+        bool(pair_mode),
+        pair_a,
+        pair_b,
     )
 
 
@@ -144,8 +179,16 @@ def calc_trunc_pcr_fused(
     delta,
     level_shift=1e-3,
     trunc_eps=1e-8,
+    *,
+    pair_mode=False,
+    pair_a=None,
+    pair_b=None,
 ):
-    """Compute the truncated preconditioned correction residual (mirrors numba_kernels)."""
+    """Compute the truncated preconditioned correction residual (mirrors numba_kernels).
+
+    Pair mode is selected by ``pair_mode`` or, when the flag is left at its
+    default, by the registry having been built with ``build_pair_addr_maps``.
+    """
     result = _cpp.calc_trunc_pcr_fused(
         psi_keys,
         psi_vals,
@@ -168,14 +211,17 @@ def calc_trunc_pcr_fused(
         kdiag,
         same_a,  # dense [norb, norb, norb*(norb-1)] int64
         same_b,
-        same_v,  # dense [norb, norb, norb*(norb-1)] float64
+        same_v,  # dense [norb, norb, norb*(norb-1)] value dtype
         cross_a,  # dense [norb, norb, norb*norb] int64
         cross_b,
-        cross_v,  # dense [norb, norb, norb*norb] float64
+        cross_v,  # dense [norb, norb, norb*norb] value dtype
         float(E),
         float(delta),
         float(level_shift),
         float(trunc_eps),
+        bool(pair_mode),
+        pair_a,
+        pair_b,
     )
     return result
 

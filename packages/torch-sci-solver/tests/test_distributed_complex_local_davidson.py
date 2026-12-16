@@ -146,7 +146,7 @@ def _complex_local_davidson_worker(
         matvec = _local_dense_matvec(hamiltonian, bounds, world_size)
 
         for n_roots in (1, 2):
-            for block_size in (3, 4, 5, 6):
+            for block_size in (2, 3, 4, 5, 6) if n_roots == 1 else (3, 4, 5, 6):
                 energies, vectors, info = davidson_distributed_local(
                     hii_local,
                     W_local,
@@ -178,6 +178,12 @@ def _complex_local_davidson_worker(
                 )
                 assert info["converged"], (rank, n_roots, block_size)
                 assert info["distributed"] is True
+                if block_size == 2:
+                    parts = [torch.empty_like(vectors) for _ in range(world_size)]
+                    dist.all_gather(parts, vectors.contiguous())
+                    full = torch.cat(parts)
+                    residual = hamiltonian @ full - energies * full
+                    assert float(torch.linalg.vector_norm(residual)) < 2e-10
 
                 # The local blocks assemble into a Hermitian-orthonormal set.
                 rows = vectors.reshape(n_roots, -1)
@@ -193,7 +199,7 @@ def _complex_local_davidson_worker(
 
 
 def test_complex_local_davidson_matches_exact_spectrum(tmp_path: Path) -> None:
-    """n_roots 1/2 and block_size 3..6 match ``eigvalsh`` at 1e-8 on gloo."""
+    """Single-root size two and multi-root sizes 3..6 match ``eigvalsh`` on gloo."""
     _skip_without_gloo()
     _run_spawned(_complex_local_davidson_worker, 2, tmp_path, "complex_local_davidson")
 

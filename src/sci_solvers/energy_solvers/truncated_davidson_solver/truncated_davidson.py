@@ -26,6 +26,7 @@ SPDX-License-Identifier: Apache-2.0
 
 import math
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.linalg import eigh
@@ -49,6 +50,54 @@ from sci_solvers.energy_solvers.truncated_davidson_solver.subspace_hamiltonian i
     SubspaceHamiltonianBuilder,
 )
 
+if TYPE_CHECKING:
+    import torch
+
+
+def cpp_kernels_available() -> bool:
+    """Whether the optional C++ kernel extension can be imported."""
+    try:
+        from sci_solvers.energy_solvers.truncated_davidson_solver import (  # noqa: PLC0415
+            kernels_cpp_wrapper,  # noqa: F401
+        )
+    except ImportError:
+        return False
+    return True
+
+
+def is_mpi_distributed(distributed: object) -> bool:
+    """Whether ``distributed`` selects the mpi4py transport.
+
+    Accepts the string ``"mpi"`` (case-insensitive) or a dict whose
+    ``"backend"`` is ``"mpi"``. The torch ``gloo``/``nccl`` requests and the
+    bool/``None`` forms are not MPI.
+    """
+    if isinstance(distributed, str):
+        return distributed.lower() == "mpi"
+    if isinstance(distributed, dict):
+        return str(distributed.get("backend", "")).lower() == "mpi"
+    return False
+
+
+def resolve_backend(backend: str, *, distributed: object, kernel: str) -> str:
+    """Resolve ``backend="auto"`` to the fastest available backend for the call.
+
+    The C++ kernels are preferred when the optional extension is built. Without
+    them, every CPU path (TPB, spinless, GDB) falls back to numba, which is
+    faster than torch CPU on these kernels. Distributed and explicitly selected
+    connection kernels force torch, except for the mpi4py transport, which stays
+    on the CPU backends.
+    """
+    if backend != "auto":
+        return backend
+    if is_mpi_distributed(distributed):
+        return "cpp" if cpp_kernels_available() else "numba"
+    if (distributed is not None and distributed is not False) or kernel != "auto":
+        return "torch"
+    if cpp_kernels_available():
+        return "cpp"
+    return "numba"
+
 
 def _solve_generalized_eigenproblem(
     Hmat: np.ndarray, Smat: np.ndarray, nroots: int = 1, cutoff: float = 1e-7
@@ -60,8 +109,11 @@ def _solve_generalized_eigenproblem(
     """
     n = Smat.shape[0]
     if n == 1:
-        E = np.array([Hmat[0, 0] / Smat[0, 0]])
-        C = np.array([[1.0 / np.sqrt(Smat[0, 0])]])
+        # H_ii is real for a Hermitian operator (up to round-off); report the
+        # real part so the driver always returns real energies, while C keeps
+        # the subspace dtype (complex for complex integrals).
+        E = np.array([np.real(Hmat[0, 0] / Smat[0, 0])])
+        C = np.array([[1.0 / np.sqrt(Smat[0, 0])]], dtype=Hmat.dtype)
         return E, C, 1
 
     w, U = eigh(Smat)
@@ -72,7 +124,8 @@ def _solve_generalized_eigenproblem(
     effective_rank = int(keep.sum())
 
     X = Uk / np.sqrt(wk)
-    Hred = X.T @ Hmat @ X
+    # Conjugate transpose: for real matrices this is the plain transpose.
+    Hred = X.conj().T @ Hmat @ X
     evals, evecs = eigh(Hred)
 
     k = min(nroots, evals.size)
@@ -84,12 +137,13 @@ def _solve_generalized_eigenproblem(
 def _build_ritz_vectors(C, basis):
     """Construct Ritz vectors from subspace coefficients C (n_basis, k) and basis."""
     k = C.shape[1]
+    dtype = np.result_type(C.dtype, np.float64)
     psi = []
     for r in range(k):
-        acc_keys, acc_vals = spv.init_flat_growable()
+        acc_keys, acc_vals = spv.init_flat_growable(dtype=dtype)
         for ci, (bi_idx, bi_val) in zip(C[:, r], basis):
             if ci != 0.0:
-                acc_keys, acc_vals = spv.axpy_grow(acc_keys, acc_vals, bi_idx, bi_val, float(ci))
+                acc_keys, acc_vals = spv.axpy_grow(acc_keys, acc_vals, bi_idx, bi_val, ci)
         psi.append((acc_keys, acc_vals))
     return psi
 
@@ -113,7 +167,7 @@ def _sort_roots_by_similarity(E_new, psi_new, psi_prev):
         for b in range(n_prev):
             ak, av = psi_new[a]
             bk, bv = psi_prev[b]
-            cost[a, b] = -(spv.dot(ak, av, bk, bv) ** 2)
+            cost[a, b] = -(abs(spv.dot(ak, av, bk, bv)) ** 2)
 
     row_idx, col_idx = linear_sum_assignment(cost)
     # col_idx[a] tells us which "previous root slot" new root `a` maps to.
@@ -171,7 +225,11 @@ def _lowest_diagonal_seed_vectors_sd_otf(H, k):
 
     cand_pairs = list(_sd_excited_pairs(hf_a, hf_b, norb))
 
-    if H.selected:
+    if H.gdb:
+        # Pair bases need exact pair membership; the strings are parallel pair
+        # lists, so per-spin set filtering would admit non-basis combinations.
+        cand_pairs = [p for p in cand_pairs if p in H._pair_positions]
+    elif H.selected:
         valid_a = set(H.strs_a.tolist())
         valid_b = set(H.strs_b.tolist())
         cand_pairs = [(sa, sb) for sa, sb in cand_pairs if sa in valid_a and sb in valid_b]
@@ -183,20 +241,25 @@ def _lowest_diagonal_seed_vectors_sd_otf(H, k):
 
     sa_arr = np.array([p[0] for p in cand_pairs], dtype=np.int64)
     sb_arr = np.array([p[1] for p in cand_pairs], dtype=np.int64)
-    diag = np.empty(len(cand_pairs), dtype=np.float64)
     hdiag1, jdiag, kdiag = H._diag_ints
+    diag = np.empty(len(cand_pairs), dtype=hdiag1.dtype)
     hii_batch(sa_arr, sb_arr, hdiag1, jdiag, kdiag, neleca, nelecb, diag)
 
-    idx = np.argpartition(diag, k - 1)[:k]
-    idx = idx[np.argsort(diag[idx])]
+    # H_ii is real for a Hermitian operator; rank by its real part.
+    diag_real = np.real(diag)
+    idx = np.argpartition(diag_real, k - 1)[:k]
+    idx = idx[np.argsort(diag_real[idx])]
 
     seeds = []
     for ii in idx:
         sa, sb = cand_pairs[ii]
-        addr_a = int(np.searchsorted(H.strs_a, sa))
-        addr_b = int(np.searchsorted(H.strs_b, sb))
-        flat_idx = addr_a * H.nb + addr_b
-        seeds.append(spv.from_flat(*spv.from_single(flat_idx, 1.0)))
+        if H.gdb:
+            flat_idx = H._pair_positions[(sa, sb)]
+        else:
+            addr_a = int(np.searchsorted(H.strs_a, sa))
+            addr_b = int(np.searchsorted(H.strs_b, sb))
+            flat_idx = addr_a * H.nb + addr_b
+        seeds.append(spv.from_flat(*spv.from_single(flat_idx, 1.0, dtype=H.value_dtype)))
     return seeds
 
 
@@ -208,7 +271,8 @@ def _lowest_diagonal_seed_vectors(H, k):
     """
     dim = H.na * H.nb
     if H._hdiag is not None:
-        diag = np.asarray(H._hdiag).reshape(-1)
+        # H_ii is real for a Hermitian operator; rank by its real part.
+        diag = np.real(np.asarray(H._hdiag).reshape(-1))
         k = min(k, dim)
         idx = np.argpartition(diag, k - 1)[:k]
         idx = idx[np.argsort(diag[idx])]
@@ -217,7 +281,7 @@ def _lowest_diagonal_seed_vectors(H, k):
 
     seeds = []
     for i in idx:
-        seeds.append(spv.from_flat(*spv.from_single(int(i), 1.0)))
+        seeds.append(spv.from_flat(*spv.from_single(int(i), 1.0, dtype=H.value_dtype)))
     return seeds
 
 
@@ -294,7 +358,13 @@ def truncated_davidson(
     print_every: int = 5,
     e_nuc: float = 0.0,
     add_reference_determinant: bool = True,
-    backend: str = "numba",
+    seed_indices: np.ndarray | None = None,
+    distributed: bool | dict | str | None = None,
+    mode: str = "tpb",
+    backend: str = "auto",
+    device: str | torch.device = "auto",
+    kernel: str = "auto",
+    chunk_size: int = 2_000_000,
 ) -> tuple[np.ndarray, list, int, list]:
     """
     Multi-root truncated Davidson solver, with subspace restart.
@@ -308,11 +378,12 @@ def truncated_davidson(
     ----------
     ci_strings : (strs_a, strs_b)
         Alpha/beta CI strings (int64 occupation bitmasks). Full FCI strings give an
-        exact solve; a selected-CI subset restricts the space.
-    one_body_tensor : (norb, norb) float64
+        exact solve; a selected-CI subset restricts the space. In ``mode="gdb"``
+        the two arrays are parallel ``(alpha_i, beta_i)`` pair lists.
+    one_body_tensor : (norb, norb) float64 or complex128
         One-electron integrals.
     two_body_tensor : array_like
-        Two-electron integrals, chemist notation.
+        Two-electron integrals, chemist notation (float64 or complex128).
     norb : int
     nelec : (nelec_a, nelec_b)
     nroots : int
@@ -332,7 +403,10 @@ def truncated_davidson(
     growth_factor : float
         Per-slot growth factor for the truncation target size T each iteration.
     precomputed_diag : bool
-        Read Hamiltonian diagonal from cache.
+        Materialise the O(na*nb) H_ii diagonal up front (O(1) lookups) instead of
+        computing it on the fly. Defaults to `norb <= 18` for the numba/cpp
+        backends; the torch backend defaults to on-the-fly so nothing O(na*nb)
+        is allocated unless explicitly requested.
     lindep_cutoff : float
         Relative S-eigenvalue cutoff inside `_solve_generalized_eigenproblem`.
     plateau_window : int
@@ -356,6 +430,51 @@ def truncated_davidson(
         `ci_strings` space when it is absent, so seeding never fails on a space that happens to
         exclude the reference. If False, use `ci_strings` verbatim and raise if the reference is
         needed but missing. No effect on the full FCI space (`ci_strings=None`).
+    seed_indices : ndarray of int, optional
+        Flat determinant indices (row-major ``ia * nb + ib``) to seed the subspace
+        with when ``nroots == 1``, instead of the Hartree-Fock reference. Used by
+        the spinless ``(N, 0)`` embedding, whose flat basis may have no determinant
+        the alpha/beta HF reference can name and may be block-diagonal across
+        sectors (a collinear basis), so seeding from HF can leave the solver in a
+        one-determinant invariant subspace. Must lie in ``[0, na*nb)``; rejected
+        when ``nroots != 1``, where seeding already uses the lowest-diagonal
+        determinants.
+    distributed : bool or dict or str or None
+        Distributed sparse state vector. ``"mpi"`` (or a dict with
+        ``"backend": "mpi"``) partitions the flat index across
+        ``MPI.COMM_WORLD`` and runs the CPU ``"cpp"``/``"numba"`` backends; the
+        dict may carry ``world_size`` as a consistency check only. For
+        ``backend="torch"``, ``True`` auto-selects all visible CUDA devices
+        when at least two are present, else the launcher's ``WORLD_SIZE``; a
+        dict accepts ``world_size``, ``backend`` (``"gloo"``/``"nccl"``),
+        ``device_ids``, ``master_addr``, ``master_port``, ``init_method`` and
+        ``timeout``. Every rank returns the same replicated result. Any other
+        non-``None`` value with a non-torch backend raises.
+    mode : str
+        ``"tpb"`` (default, Cartesian alpha/beta product) or ``"gdb"`` (explicit
+        parallel ``(alpha_i, beta_i)`` pair list). The pair list is deduplicated
+        and lexicographically sorted, and solver flat indices are pair indices.
+        The CPU backends return amplitudes in the spin-block convention; the
+        torch backend returns torch-sci's interleaved-Wick pair convention.
+    backend : str
+        ``"auto"`` (default) selects the C++ kernels when the optional extension
+        is built, otherwise numba on the CPU for every path. The explicit values
+        are ``"numba"`` (CPU, real or complex, TPB or GDB pair lists), ``"cpp"``
+        (CPU, real or complex, TPB or GDB pair lists), and ``"torch"`` (sparse
+        GPU/CPU backend, dispatched to
+        ``torch_backend.truncated_davidson_torch``).
+    device : str or torch.device
+        Device for ``backend="torch"`` only; ignored by the numba/cpp backends.
+        ``"auto"`` (default) selects CUDA when available, otherwise CPU.
+    kernel : str
+        Connection kernel for ``backend="torch"`` only. ``"auto"`` (default)
+        selects Triton on CUDA when importable, otherwise the batched torch
+        path; an explicit ``"triton"`` without CUDA/Triton raises. The
+        numba/cpp backends reject anything but ``"auto"`` rather than silently
+        ignoring it.
+    chunk_size : int
+        Source-nonzero chunk size for ``backend="torch"`` only; ignored by the
+        numba/cpp backends.
     verbose : bool
 
     Returns
@@ -366,12 +485,141 @@ def truncated_davidson(
         dim : na * nb (dense CI vector length).
         history : list of per-iteration diagnostic dicts.
     """
+    if backend not in ("auto", "numba", "cpp", "torch"):
+        raise ValueError(
+            f"Unknown backend {backend!r}; expected 'auto', 'numba', 'cpp' or 'torch'."
+        )
+    if mode not in ("tpb", "gdb"):
+        raise ValueError(f"mode must be 'tpb' or 'gdb', got {mode!r}.")
+    if kernel not in ("auto", "torch", "triton"):
+        raise ValueError(f"kernel must be 'auto', 'torch' or 'triton', got {kernel!r}.")
+    if isinstance(distributed, str) and not is_mpi_distributed(distributed):
+        raise ValueError(
+            f"Unknown distributed request {distributed!r}; expected the string "
+            "'mpi', a dict, a bool, or None."
+        )
+    mpi_requested = is_mpi_distributed(distributed)
+    backend = resolve_backend(backend, distributed=distributed, kernel=kernel)
+
+    if mpi_requested:
+        if backend == "torch":
+            raise ValueError(
+                "distributed={'backend': 'mpi'} runs the CPU 'cpp'/'numba' backends; "
+                "backend='torch' selects the separate gloo/nccl transport instead."
+            )
+    elif distributed is not None and backend != "torch":
+        raise ValueError(
+            f"distributed is only supported with backend='torch' or the MPI "
+            f"transport; got backend={backend!r}."
+        )
+
+    if backend != "torch" and kernel != "auto":
+        # Rejected rather than ignored: only the torch backend has selectable
+        # connection kernels, so accepting this would silently drop it.
+        raise ValueError(
+            f"kernel={kernel!r} applies only to backend='torch'; the {backend!r} "
+            "backend is fixed. Pass kernel='auto' (the default) or use backend='torch'."
+        )
+
+    if seed_indices is not None and nroots != 1:
+        # Rejected rather than ignored: the multi-root seeding path already
+        # starts from the lowest-diagonal determinants, so a caller-supplied seed
+        # would be silently dropped.
+        raise ValueError(
+            f"seed_indices is only used for the single-root seed; got nroots={nroots}. "
+            "Pass nroots=1 or omit seed_indices."
+        )
+
     if tol_residual is None:
         tol_residual = math.sqrt(eps)
     if ignore_res is None:
         ignore_res = nroots == 1
     if precomputed_diag is None:
-        precomputed_diag = norb <= 18
+        # The torch backend stays fully sparse by default: only an explicit
+        # precomputed_diag=True materializes the O(na*nb) diagonal. The
+        # numba/cpp default keeps the historical `norb <= 18` rule.
+        precomputed_diag = False if backend == "torch" else norb <= 18
+
+    if mpi_requested:
+        # Lazy import: mpi4py is only needed when the MPI transport is requested.
+        from sci_solvers.energy_solvers.truncated_davidson_solver import (  # noqa: PLC0415
+            distributed_mpi,
+        )
+
+        return distributed_mpi.truncated_davidson_mpi(
+            ci_strings,
+            one_body_tensor,
+            two_body_tensor,
+            norb,
+            nelec,
+            nroots=nroots,
+            n_extra_roots=n_extra_roots,
+            eps=eps,
+            tol_residual=tol_residual,
+            max_iter=max_iter,
+            delta_max=delta_max,
+            delta_min=delta_min,
+            growth_factor=growth_factor,
+            precomputed_diag=precomputed_diag,
+            lindep_cutoff=lindep_cutoff,
+            plateau_window=plateau_window,
+            plateau_rel_tol=plateau_rel_tol,
+            require_buffer_convergence=require_buffer_convergence,
+            max_space_size=max_space_size,
+            ignore_res=ignore_res,
+            verbose=verbose,
+            print_every=print_every,
+            e_nuc=e_nuc,
+            add_reference_determinant=add_reference_determinant,
+            seed_indices=seed_indices,
+            distributed=distributed,
+            mode=mode,
+            backend=backend,
+            kernel=kernel,
+        )
+
+    if backend == "torch":
+        # Lazy import: torch is an optional dependency for the default numba path.
+        from sci_solvers.energy_solvers.truncated_davidson_solver import (  # noqa: PLC0415
+            torch_backend,
+        )
+
+        # The MPI string form was dispatched above; the torch transport keeps
+        # its bool/dict request type.
+        torch_distributed = None if isinstance(distributed, str) else distributed
+        return torch_backend.truncated_davidson_torch(
+            ci_strings,
+            one_body_tensor,
+            two_body_tensor,
+            norb,
+            nelec,
+            device=device,
+            kernel=kernel,
+            chunk_size=chunk_size,
+            nroots=nroots,
+            n_extra_roots=n_extra_roots,
+            eps=eps,
+            tol_residual=tol_residual,
+            max_iter=max_iter,
+            delta_max=delta_max,
+            delta_min=delta_min,
+            growth_factor=growth_factor,
+            precomputed_diag=precomputed_diag,
+            lindep_cutoff=lindep_cutoff,
+            plateau_window=plateau_window,
+            plateau_rel_tol=plateau_rel_tol,
+            require_buffer_convergence=require_buffer_convergence,
+            max_space_size=max_space_size,
+            ignore_res=ignore_res,
+            verbose=verbose,
+            print_every=print_every,
+            e_nuc=e_nuc,
+            add_reference_determinant=add_reference_determinant,
+            seed_indices=seed_indices,
+            distributed=torch_distributed,
+            mode=mode,
+            dtype=None,
+        )
 
     H = Hamiltonian.from_arrays(
         one_body_tensor,
@@ -383,10 +631,11 @@ def truncated_davidson(
         verbose=verbose,
         e_nuc=e_nuc,
         add_reference_determinant=add_reference_determinant,
+        mode=mode,
     )
     builder = SubspaceHamiltonianBuilder(H, backend=backend)
     t0 = time.perf_counter()
-    tables = SortedIntegralTables(builder.eri, builder.norb)
+    tables = SortedIntegralTables(builder.eri, builder.norb, nelec=H.nelec)
     t_tables = time.perf_counter() - t0
     if verbose:
         print(f"  SortedIntegralTables: {t_tables * 1e3:.1f}ms")
@@ -404,12 +653,28 @@ def truncated_davidson(
 
     t0 = time.perf_counter()
     if nroots == 1:
-        init_vectors = [H.hf_vector()]
-        if verbose:
-            print(
-                f"  seeding initial basis with HF determinant (nroots=1, "
-                f"n_extra_roots={n_extra_roots})"
-            )
+        if seed_indices is None:
+            init_vectors = [H.hf_vector()]
+            if verbose:
+                print(
+                    f"  seeding initial basis with HF determinant (nroots=1, "
+                    f"n_extra_roots={n_extra_roots})"
+                )
+        else:
+            seeds = np.asarray(seed_indices, dtype=np.int64).reshape(-1)
+            if seeds.size == 0:
+                raise ValueError("seed_indices must contain at least one determinant index.")
+            dim = H.na * H.nb
+            if np.any(seeds < 0) or np.any(seeds >= dim):
+                raise ValueError(f"seed_indices must lie in [0, {dim}); got {seeds.tolist()}.")
+            init_vectors = [
+                spv.from_flat(*spv.from_single(int(i), 1.0, dtype=H.value_dtype)) for i in seeds
+            ]
+            if verbose:
+                print(
+                    f"  seeding initial basis with {len(init_vectors)} supplied "
+                    f"determinant(s) (nroots=1, n_extra_roots={n_extra_roots})"
+                )
     else:
         init_vectors = _lowest_diagonal_seed_vectors(H, nroots_total)
         if verbose:
@@ -521,7 +786,9 @@ def truncated_davidson(
             res_keys, res_vals = calc_trunc_pcr_fig4(builder, tables, (pk, pv), E_all[r], delta)
             t_pcr = time.perf_counter() - t0
             if not ignore_res:
-                residual_norms[r] = spv.dot(res_keys, res_vals, res_keys, res_vals) ** 0.5
+                # <r|r> is real for a Hermitian operator; abs() makes the
+                # residual norm real for complex amplitudes too.
+                residual_norms[r] = abs(spv.dot(res_keys, res_vals, res_keys, res_vals)) ** 0.5
 
             t0 = time.perf_counter()
             res_keys, res_vals = spv.compact_truncate(res_keys, res_vals, T)

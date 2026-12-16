@@ -115,28 +115,33 @@ Hamiltonian is rejected.
 
 ## Capacity and memory
 
-| Basis | Subspace dimension | Runtime |
-|---|---|---|
-| **TPB** | **1 billion** | **≈30 min** |
-| **GDB** | **300 million** | **≈13 h** |
+Largest completed benchmarks for the tested 1- and 8-GPU configurations:
 
-TPB uses a conservative rounded Davidson time; GDB reports the full solver call.
+| GPUs | Basis | Subspace dimension | Runtime | Peak GPU allocated | Peak GPU device used | Peak host memory |
+|---|---|---|---|---|---|---|
+| **1** | **TPB** | **700 million** | **1 h** | **68 GiB** | **74 GiB** | **22 GiB** |
+| **1** | **GDB** | **300 million** | **13 h** | **76 GiB** | **77 GiB** | **41 GiB** |
+| **8** | **TPB** | **3 billion** | **1 h** | **70 GiB** | **79 GiB** | **127 GiB** |
+| **8** | **GDB** | **1 billion** | **14 h** | **75 GiB** | **79 GiB** | **532 GiB** |
 
-**Hardware and system:** **8 NVIDIA A100-SXM4-80GB GPUs**
-ground state of **molecule 751** from the
+Times cover the full run and values are rounded from single measurements. GPU
+allocation is the maximum PyTorch peak across ranks; device usage is sampled.
+Host memory is the whole-pod cgroup peak, including file cache and preflight.
+
+**Hardware and system:** one or eight **NVIDIA A100-SXM4-80GB GPUs**, as shown
+in the table, solving the ground state of **molecule 751** from the
 [benchmark dataset](https://zenodo.org/records/23042438): 60 spatial orbitals
 (120 bits), a real Hamiltonian and **41α + 41β electrons**. Bases were generated
 from Hartree–Fock excitation levels.
 
-GDB used FP32 arithmetic and Davidson storage, Davidson size 20, residual tolerance
-**5e-3**, a **2×4 grid**, an **8 GiB scratch budget per rank**, and **800 GiB host
-RAM** allocated to the job. Full RDMs, S² diagnostics and alpha–beta projection
-were disabled. Wall-clock time includes input loading, basis generation, setup,
-connectivity, Davidson and result return; scheduling and installation are excluded.
-TPB used FP64 arithmetic and FP32 Davidson storage, Davidson size **9** and
-residual tolerance **1e-5**.
-
-The 300M runtime was reported separately; its memory peaks are not recorded here.
+GDB used FP32 arithmetic and Davidson storage; TPB used FP64 arithmetic and FP32
+Davidson storage. Davidson size was **20** for single-GPU GDB, **2** for
+eight-GPU GDB, and **4** for TPB; all used residual tolerance **5e-3**. Eight-GPU
+runs used a **2×4 grid** and **800 GiB host RAM**; single-GPU runs used **100 GiB**.
+GDB had an **8 GiB scratch budget per rank**. Full RDMs, S² diagnostics and
+alpha–beta projection were disabled. Wall-clock time includes input loading,
+basis generation, setup, connectivity, Davidson and result return; scheduling
+and installation are excluded.
 
 See the [engine API](api/torch_sci_solver/torch_impl/qiskit_adapter.md) for complete
 option definitions and return types.

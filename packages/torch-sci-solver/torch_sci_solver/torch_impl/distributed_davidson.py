@@ -3279,6 +3279,53 @@ def hash_uniform(indices: Tensor, *, salt: int = 0) -> Tensor:
     return bits * (2.0**-52) - 1.0
 
 
+# One int64 index per local determinant: keep the original path through 128 MiB
+# (16,777,216 entries). Larger seeds use 8 MiB index chunks, so the hash's several
+# integer/float64 temporaries do not grow with the determinant count.
+_SEED_CHUNK_MIN_BYTES = 128 << 20
+_SEED_CHUNK_ENTRIES = 1 << 20
+
+
+def _local_seed_noise(
+    indices: Tensor | range,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    salt: int = 0,
+    scale: float = 1.0,
+) -> Tensor:
+    """Hash local global indices into the final dtype with bounded large-seed scratch.
+
+    Tensor indices stay on their caller's device until each chunk is needed;
+    contiguous partitions supply a range so no full int64 index vector is built.
+    Hashing, casting and scaling retain the original elementwise arithmetic.
+    """
+    count = indices.numel() if isinstance(indices, Tensor) else len(indices)
+
+    def index_chunk(start: int, stop: int) -> Tensor:
+        if isinstance(indices, Tensor):
+            return indices[start:stop].to(device=device, dtype=torch.int64)
+        return torch.arange(
+            indices.start + start * indices.step,
+            indices.start + stop * indices.step,
+            indices.step,
+            dtype=torch.int64,
+            device=device,
+        )
+
+    def noise(start: int, stop: int) -> Tensor:
+        values = hash_uniform(index_chunk(start, stop), salt=salt).to(dtype)
+        return scale * values if scale != 1.0 else values
+
+    if count * 8 <= _SEED_CHUNK_MIN_BYTES:
+        return noise(0, count)
+    result = torch.empty(count, dtype=dtype, device=device)
+    for start in range(0, count, _SEED_CHUNK_ENTRIES):
+        stop = min(start + _SEED_CHUNK_ENTRIES, count)
+        result[start:stop].copy_(noise(start, stop))
+    return result
+
+
 @dataclass(frozen=True)
 class _RowIndexLayout:
     """Flat contiguous-block layout: wraps a one-column :class:`RowPartition`.
@@ -3544,18 +3591,52 @@ def _reduced_norm(vector: Tensor, reduce: Callable[[Tensor], Tensor]) -> Tensor:
 
 
 def _cgs2(vector: Tensor, basis: Tensor, reduce: Callable[[Tensor], Tensor]) -> Tensor:
-    """Two-pass block classical Gram-Schmidt against ``basis`` rows.
+    """Two-pass block classical Gram-Schmidt in an owned ``vector`` buffer.
 
     Each pass is one all-reduce of the ``(d,)`` coefficient vector, matching
     ``_davidson_multi``'s unconditional two passes.
     The coefficients are the Hermitian inner products ``<basis_i|vector>``;
     ``basis.conj()`` is a no-op for real dtypes.
+    The projection subtraction writes directly into ``vector`` with GEMV,
+    avoiding the full-vector temporary from ``coefficients @ basis``.
+    The caller must supply a private buffer that does not overlap ``basis``.
     """
     for _pass in range(2):
         coefficients = basis.conj() @ vector
         reduce(coefficients)
-        vector = vector - coefficients @ basis
+        torch.addmv(vector, basis.T, coefficients, beta=1, alpha=-1, out=vector)
     return vector
+
+
+_PRECONDITION_WORKSPACE_BYTES = 64 << 20
+
+
+def _precondition_local(target: Tensor, energy: Tensor, diag: Tensor, eps_reg: float) -> Tensor:
+    """Bound denominator/mask temporaries while preserving the correction arithmetic.
+
+    A local vector above 64 MiB uses chunks whose denominator, mask and
+    regularization intermediates fit within 64 MiB. Smaller vectors keep
+    the eager path. The returned correction still owns one full vector;
+    no values are moved between devices or ranks.
+    """
+    energy = energy.to(target.dtype)
+    if target.numel() * target.element_size() <= _PRECONDITION_WORKSPACE_BYTES:
+        denominator = energy - diag
+        small = (denominator.abs() <= eps_reg).to(target.dtype)
+        denominator = denominator - eps_reg * small
+        return target / denominator
+
+    correction = torch.empty_like(target)
+    # Four dtype-sized intermediates plus a boolean comparison per entry.
+    chunk = max(1, _PRECONDITION_WORKSPACE_BYTES // (4 * target.element_size() + 1))
+    for start in range(0, target.numel(), chunk):
+        stop = min(start + chunk, target.numel())
+        denominator = energy - diag[start:stop]
+        small = (denominator.abs() <= eps_reg).to(target.dtype)
+        denominator = denominator - eps_reg * small
+        torch.div(target[start:stop], denominator, out=correction[start:stop])
+        del denominator, small
+    return correction
 
 
 def _eigh_broadcast(projection: Tensor, context: DistributedContext) -> tuple[Tensor, Tensor]:
@@ -3680,8 +3761,8 @@ def _make_local_seed_block(
             )
             if position < local_size and int(global_index_of_local[position]) == global_index:
                 candidate[position] = 1.0
-            noise = hash_uniform(global_index_of_local, salt=seed_salt).to(
-                device=device, dtype=dtype
+            noise = _local_seed_noise(
+                global_index_of_local, salt=seed_salt, device=device, dtype=dtype
             )
             noise_norm = _reduced_norm(noise, reduce)
             if float(noise_norm) > 0:
@@ -3798,8 +3879,9 @@ def _solve_local_core(
     best_residual = float("inf")
     best_history: list[float] = []
     stagnated = False
-    ritz_vectors = torch.zeros((n_roots, N_local), dtype=dtype, device=device)
-    ritz_products = torch.zeros_like(ritz_vectors)
+    # The first eigendecomposition supplies both arrays
+    ritz_vectors = torch.empty((0, N_local), dtype=dtype, device=device)
+    ritz_products = torch.empty_like(ritz_vectors)
     start_it = 0
     max_residual = float("inf")
 
@@ -3807,6 +3889,7 @@ def _solve_local_core(
         assert seed_block is not None
         seed_size = seed_block.shape[0]
         C[:seed_size] = seed_block
+        del seed_block  # C now owns the start; release the private copy before the matvec.
         for index in range(seed_size):
             HC[index] = apply_op(C[index])
         n_matvecs = seed_size
@@ -4000,16 +4083,14 @@ def _solve_local_core(
         target = residuals[k_target]
         if float(residual_norm) > 0:
             target = target / residual_norm
-        denominator = energies_full[k_target].to(dtype) - diag
-        small = (denominator.abs() <= eps_reg).to(dtype)
-        denominator = denominator - eps_reg * small
-        next_vec = target / denominator
+        next_vec = _precondition_local(target, energies_full[k_target], diag, eps_reg)
 
         basis = C[:d]
         candidate: Optional[Tensor] = None
         norm_c = torch.zeros((), dtype=dtype, device=device)
         breakdown = True
-        for trial in (next_vec, target):
+        for attempt in range(2):
+            trial = next_vec if attempt == 0 else target.clone()
             norm_pre = _reduced_norm(trial, reduce)
             trial = _cgs2(trial, basis, reduce)
             if project_fn is not None:
@@ -4038,8 +4119,9 @@ def _solve_local_core(
                     break
             continue
 
-        correction = candidate / norm_c.clamp_min(tiny)
-        C[d] = correction
+        torch.div(candidate, norm_c.clamp_min(tiny), out=C[d])
+        correction = C[d]
+        del next_vec, target, trial, candidate, residuals
         HC[d] = apply_op(correction)
         n_matvecs += 1
         column = C[: d + 1].conj() @ HC[d]
@@ -4176,14 +4258,12 @@ def _davidson_single_local(
                 converged = True
                 break
             if ib < block_size - 1:
-                denominator = energy.to(dtype) - diag
-                small = (denominator.abs() <= eps_reg).to(dtype)
-                denominator = denominator - eps_reg * small
-                next_vec = residual / denominator
+                next_vec = _precondition_local(residual, energy, diag, eps_reg)
                 basis = C[: ib + 1]
                 candidate: Optional[Tensor] = None
                 breakdown = True
-                for trial in (next_vec, residual):
+                for attempt in range(2):
+                    trial = next_vec if attempt == 0 else residual.clone()
                     norm_pre = _reduced_norm(trial, reduce)
                     trial = _cgs2(trial, basis, reduce)
                     if project_fn is not None:
@@ -4195,7 +4275,8 @@ def _davidson_single_local(
                         break
                 if breakdown or candidate is None:
                     break
-                C[ib + 1] = candidate / norm_c.clamp_min(tiny)
+                torch.div(candidate, norm_c.clamp_min(tiny), out=C[ib + 1])
+                del next_vec, trial, candidate
                 HC[ib + 1] = matvec_local(C[ib + 1])
                 n_matvecs += 1
                 if project_fn is not None:
@@ -4294,8 +4375,8 @@ def _missed_root_local(
         return vector - Q.T @ coefficients
 
     global_index_of_local = layout.global_indices(context.rank).to(device=device)
-    noise = hash_uniform(global_index_of_local, salt=seed_salt + 1 + attempt).to(
-        device=device, dtype=dtype
+    noise = _local_seed_noise(
+        global_index_of_local, salt=seed_salt + 1 + attempt, device=device, dtype=dtype
     )
     noise = deflate(noise)
     noise = noise / _reduced_norm(noise, reduce).clamp_min(tiny)
@@ -4472,21 +4553,23 @@ def davidson_distributed_local(
         loaded = checkpoint.load()
         if loaded is not None:
             resume = loaded["state"]
-    seed_block = None
-    if resume is None:
-        seed_block = _make_local_seed_block(
-            hii_local,
-            W_local,
-            n_roots,
-            project_fn,
-            reduce,
-            layout,
-            context,
-            seed_salt,
-        )
+    # Pass the private seed directly so this frame does not retain it during the solve.
     energies, vectors, info = _solve_local_core(
         hii_local,
-        seed_block,
+        (
+            _make_local_seed_block(
+                hii_local,
+                W_local,
+                n_roots,
+                project_fn,
+                reduce,
+                layout,
+                context,
+                seed_salt,
+            )
+            if resume is None
+            else None
+        ),
         matvec_local,
         n_roots=n_roots,
         block_size=block_size,
@@ -4526,10 +4609,9 @@ def davidson_distributed_local(
                 break
             # The missed vector first (it lies below the highest root), then
             # the roots found, as in ``davidson_torch``.
-            seed = torch.cat([missed.unsqueeze(0).to(W_local.dtype), vectors[: n_roots - 1]])
             energies, vectors, info = _solve_local_core(
                 hii_local,
-                seed,
+                torch.cat([missed.unsqueeze(0).to(W_local.dtype), vectors[: n_roots - 1]]),
                 matvec_local,
                 n_roots=n_roots,
                 block_size=block_size,

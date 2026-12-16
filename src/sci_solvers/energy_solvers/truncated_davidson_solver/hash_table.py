@@ -11,14 +11,17 @@ EMPTY = np.int64(-1)
 
 
 @njit(cache=True, inline="always", fastmath=True)
-def ht_new(capacity):
+def ht_new(capacity, dtype=np.float64):
     """Allocate a flat hash table sized for at least `capacity` entries (load <= 0.5).
+
+    `dtype` is the value dtype (np.float64 or np.complex128) and defaults to
+    np.float64 so the real path keeps its zero-argument call form.
     Returns (keys, vals):
     """
     target = capacity * 2
     cap = np.int64(1) << np.int64(np.ceil(np.log2(target)))
     keys = np.full(cap, EMPTY, dtype=np.int64)
-    vals = np.zeros(cap, dtype=np.float64)
+    vals = np.zeros(cap, dtype=dtype)
     return keys, vals
 
 
@@ -68,9 +71,9 @@ def ht_contains(keys, key):
 
 
 @njit(cache=True, inline="always")
-def ht_new_growable(capacity):
+def ht_new_growable(capacity, dtype=np.float64):
     """Like ht_new, but also returns a length-1 int64 `cnt` box (starts at 0)."""
-    keys, vals = ht_new(capacity)
+    keys, vals = ht_new(capacity, dtype)
     cnt = np.zeros(1, dtype=np.int64)
     return keys, vals, cnt
 
@@ -81,7 +84,7 @@ def ht_grow(keys, vals):
     old_cap = keys.shape[0]
     new_cap = old_cap * 2
     new_keys = np.full(new_cap, EMPTY, dtype=np.int64)
-    new_vals = np.zeros(new_cap, dtype=np.float64)
+    new_vals = np.zeros(new_cap, dtype=vals.dtype)
     for i in range(old_cap):
         k = keys[i]
         if k != EMPTY:

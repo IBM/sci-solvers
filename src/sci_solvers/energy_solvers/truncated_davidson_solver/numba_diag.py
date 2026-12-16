@@ -16,6 +16,9 @@ from pyscf.fci import cistring
 def precompute_diag_ints(h1e, eri_full):
     """Extract the three O(norb²) diagonal integral arrays needed for H_ii.
 
+    The arrays keep the dtype of the integrals (complex128 stays complex128);
+    the real path is unchanged.
+
     Returns:
         hdiag1 : (norb,)     h_pp = diagonal of h1e
         jdiag  : (norb,norb) J_pq = (pp|qq) Coulomb integrals
@@ -36,7 +39,8 @@ def hii_batch(str_a, str_b, hdiag1, jdiag, kdiag, neleca, nelecb, out):
 
     Args:
         str_a, str_b : (n,) int64 alpha/beta occupation bitmasks
-        out          : (n,) float64 output array, written in place
+        out          : (n,) output array of the integral value dtype
+                       (float64 or complex128), written in place
     """
     n = str_a.shape[0]
     for k in prange(n):
@@ -59,7 +63,9 @@ def hii_from_bits(bits_a, bits_b, hdiag1, jdiag, kdiag, neleca, nelecb):
         neleca/b       : number of alpha/beta electrons
 
     Returns:
-        float64 H_ii for the given determinant
+        H_ii for the given determinant, in the dtype of the diagonal integral
+        arrays: complex128 for complex input (the Hermitian diagonal is real up
+        to round-off), float64 otherwise
     """
     occ_a = np.empty(neleca, dtype=np.int64)
     occ_b = np.empty(nelecb, dtype=np.int64)
@@ -78,7 +84,9 @@ def hii_from_bits(bits_a, bits_b, hdiag1, jdiag, kdiag, neleca, nelecb):
         occ_b[i] = int64(np.log2(low))
         s ^= low
 
-    e = 0.0
+    # Zero of the integral value dtype (0.0 for real, 0j for complex input):
+    # subtracting the first entry from itself keeps the accumulator generic.
+    e = hdiag1[0] - hdiag1[0]
     for i in range(neleca):
         e += hdiag1[occ_a[i]]
     for i in range(nelecb):
@@ -141,6 +149,8 @@ def hii_on_the_fly_scalar(idx, nb, nelec, cache, strings_a, strings_b, diag_ints
 
     idx : int flat CI-vector index (row-major: i = ia*nb + ib)
     nb  : number of beta strings (precomputed by the caller)
+
+    Returns the cache value dtype (float64 or complex128), following `diag_ints`.
     """
     if idx in cache:
         return cache[idx]
@@ -166,13 +176,20 @@ def hii_on_the_fly(
 ):
     """
     idx    : 1-D array of flat CI-vector indices
-    cache  : numba.typed.Dict (int64 -> float64).
+    cache  : numba.typed.Dict (int64 -> value dtype).
     strings_a, strings_b, diag_ints : optional precomputed tables.
     nb     : number of beta strings; derived from strings_b or nelec if not given.
     """
     neleca, nelecb = nelec
     if nb is None:
         nb = len(strings_b) if strings_b is not None else cistring.num_strings(norb, nelecb)
+
+    # The diagonal integral arrays carry the value dtype; derive every
+    # allocation from them so complex integrals flow through without a cast.
+    if diag_ints is None:
+        diag_ints = precompute_diag_ints(h1e, eri_full)
+    hdiag1, jdiag, kdiag = diag_ints
+    value_dtype = hdiag1.dtype
 
     missing_mask = _find_missing(idx, cache)
     n_missing = missing_mask.sum()
@@ -189,19 +206,15 @@ def hii_on_the_fly(
                 cistring.gen_strings4orblist(range(norb), nelecb), dtype=np.int64
             )
 
-        if diag_ints is None:
-            diag_ints = precompute_diag_ints(h1e, eri_full)
-        hdiag1, jdiag, kdiag = diag_ints
-
         str_a = strings_a[ia]
         str_b = strings_b[ib]
 
-        new_vals = np.empty(missing_idx.shape[0], dtype=np.float64)
+        new_vals = np.empty(missing_idx.shape[0], dtype=value_dtype)
         hii_batch(str_a, str_b, hdiag1, jdiag, kdiag, neleca, nelecb, new_vals)
 
         _insert_into_cache(missing_idx, new_vals, cache)
 
-    out = np.empty(idx.shape[0], dtype=np.float64)
+    out = np.empty(idx.shape[0], dtype=value_dtype)
     _gather_from_cache(idx, cache, out)
     return out, n_missing
 
@@ -232,7 +245,20 @@ class HDiagCache:
         self.strings_b = np.asarray(strings_b, dtype=np.int64)
         self.nb = len(self.strings_b)
         self.diag_ints = diag_ints if diag_ints is not None else precompute_diag_ints(h1e, eri_full)
-        self.cache = Dict.empty(key_type=types.int64, value_type=types.float64)
+        # The cache value dtype follows the integrals (complex128 if either
+        # integral array is complex) so a complex Hamiltonian never stores its
+        # diagonal through a real cast.
+        if h1e is not None and eri_full is not None:
+            value_dtype = np.result_type(h1e, eri_full)
+        else:
+            value_dtype = np.asarray(self.diag_ints[0]).dtype
+        self.value_dtype = np.dtype(value_dtype)
+        value_type = (
+            types.complex128
+            if np.issubdtype(self.value_dtype, np.complexfloating)
+            else types.float64
+        )
+        self.cache = Dict.empty(key_type=types.int64, value_type=value_type)
 
     def __call__(self, idx):
         """Return H_ii for the given flat CI index or indices.
@@ -242,9 +268,9 @@ class HDiagCache:
                   (row-major: i = ia*nb + ib)
 
         Returns:
-            scalar float when ``idx`` is an int; otherwise
+            scalar of the value dtype when ``idx`` is an int; otherwise
             ``(out, n_newly_computed)`` where ``out`` is a ``(len(idx),)``
-            float64 array.
+            array of the value dtype (float64 or complex128).
         """
         if isinstance(idx, (int, np.integer)):
             return hii_on_the_fly_scalar(

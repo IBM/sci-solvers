@@ -94,9 +94,14 @@ from typing import Iterator
 import torch
 from torch import Tensor
 
+from torch_sci_solver.torch_impl import pair_blocks
 from torch_sci_solver.torch_impl.determinants import _popcount64
 from torch_sci_solver.torch_impl.pair_blocks import PairBlocks, build_pair_blocks
-from torch_sci_solver.torch_impl.pairs import PairBasis, StructuralPairBasis
+from torch_sci_solver.torch_impl.pairs import (
+    PairBasis,
+    StructuralPairBasis,
+    _pair_keys_from_uids,
+)
 
 # Peak bytes per enumeration chunk. Chunk sizes are derived from this and the
 # per-pair candidate count, so peak memory is flat in basis size.
@@ -190,6 +195,34 @@ class _AbCache:
     full: bool = False
 
 
+@dataclass
+class _SameSpinCache:
+    """Byte-bounded cache of per-source-string same-spin survivors.
+
+    :func:`_stream_same_spin_dedup` re-derives every candidate grid on each
+    Davidson matvec. The survivors of the candidate -> unique-target lookup
+    depend only on the source strings and the unique target array, not on the
+    owned pair range, so they are cached per source-uid chunk. The expansion
+    over owned partners still runs per matvec, and is the only part whose work
+    scales with the rank's pair block.
+
+    Attributes:
+        budget_bytes: Cap on the resident survivor bytes.
+        entries: ``(pair_start, pair_stop, src_start, src_stop, is_alpha, order)``
+            -> ``(src_uid, src_pos, tgt_uid, an0, cr0, an1, cr1)``.
+        used_bytes: Bytes currently held in ``entries``.
+        full: Set once the budget is exhausted (or one chunk alone exceeds it).
+    """
+
+    budget_bytes: int
+    entries: dict[
+        tuple[int, int, int, int, bool, int],
+        tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
+    ] = field(default_factory=dict)
+    used_bytes: int = 0
+    full: bool = False
+
+
 @dataclass(frozen=True)
 class PairHelpers:
     """Streaming pair-keyed excitation tables over an explicit ``(α, β)`` basis.
@@ -240,11 +273,15 @@ class PairHelpers:
     last_nnz: dict[str, int] = field(default_factory=dict)
     use_triton: bool = True
     _ab_cache: "_AbCache | None" = field(default=None, init=False, repr=False)
+    _same_spin_cache: "_SameSpinCache | None" = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        """Attach the byte-bounded per-string survivor cache."""
+        """Attach the byte-bounded per-string survivor caches."""
         cache = _AbCache(self.string_cache_bytes) if self.string_cache_bytes > 0 else None
         object.__setattr__(self, "_ab_cache", cache)
+        same_spin_budget = self.string_cache_bytes // 2
+        same_spin = _SameSpinCache(same_spin_budget) if same_spin_budget > 0 else None
+        object.__setattr__(self, "_same_spin_cache", same_spin)
 
     def _require_explicit(self, name: str) -> None:
         """Reject a streamed-table request on a structural basis.
@@ -262,6 +299,17 @@ class PairHelpers:
                 "(pair_helpers.blocks); the streamed excitation tables need the "
                 "explicit per-pair arrays it does not store."
             )
+
+    def release_caches(self) -> int:
+        """Drop survivor payloads without changing helpers or future streamed excitation sets."""
+        released = 0
+        for cache in (self._ab_cache, self._same_spin_cache):
+            if cache is not None:
+                released += cache.used_bytes
+                cache.entries.clear()
+                cache.used_bytes = 0
+                cache.full = False
+        return released
 
     # ---- same-spin -----------------------------------------------------
     def asingles(self, pair_range: tuple[int, int] | None = None) -> Iterator[dict[str, Tensor]]:
@@ -329,7 +377,8 @@ class PairHelpers:
 
         Enumerates once per unique string rather than once per pair; see
         :func:`_stream_same_spin_dedup` for why that is the same row set.
-        ``pair_range`` restricts the partner expansion to the owned pairs.
+        ``pair_range`` restricts the candidate enumeration to the source strings
+        carried by the owned pairs and the partner expansion to the owned pairs.
         """
         assert self.partners_a_offsets is not None
         assert self.partners_a_pair_idx is not None
@@ -337,6 +386,18 @@ class PairHelpers:
         assert self.partners_b_offsets is not None
         assert self.partners_b_pair_idx is not None
         assert self.partners_b_spectator_key is not None
+        source_uids = None
+        if pair_range is not None:
+            uid_of_pair = self.alpha_uid_of_pair if is_alpha else self.beta_uid_of_pair
+            assert uid_of_pair is not None
+            start, stop = int(pair_range[0]), int(pair_range[1])
+            n_pairs = int(uid_of_pair.shape[0])
+            if not 0 <= start <= stop <= n_pairs:
+                raise ValueError(f"pair_range {pair_range} is out of bounds for {n_pairs} pairs")
+            # The owned pairs' source strings are the only ones whose partner
+            # expansion can contribute; a source string with no owned pair
+            # would enumerate its whole candidate grid and yield nothing.
+            source_uids = torch.unique(uid_of_pair[start:stop], sorted=True)
         gen = _stream_same_spin_dedup(
             unique_source=self.unique_alphas if is_alpha else self.unique_betas,
             partners_offsets=self.partners_a_offsets if is_alpha else self.partners_b_offsets,
@@ -353,6 +414,8 @@ class PairHelpers:
             device=self.device,
             budget_bytes=self.budget_bytes,
             pair_range=pair_range,
+            source_uids=source_uids,
+            cache=self._same_spin_cache,
         )
         return self._counted(name, gen)
 
@@ -483,14 +546,14 @@ def generate_pair_helpers(
     unique_betas = pair_basis.unique_betas.to(device)
     alpha_of_pair = pair_basis.alpha_of_pair.to(device)
     beta_of_pair = pair_basis.beta_of_pair.to(device)
-    alpha_uid = pair_basis.alpha_uid_of_pair.to(device).to(torch.int64)
-    beta_uid = pair_basis.beta_uid_of_pair.to(device).to(torch.int64)
+    alpha_uid = pair_basis.alpha_uid_of_pair.to(device)
+    beta_uid = pair_basis.beta_uid_of_pair.to(device)
     m_beta = int(unique_betas.shape[0])
 
     # pair_keys[k] = α_uid[k] * m_beta + β_uid[k]. Pairs are lex-sorted by
     # (α_uid, β_uid), so this is monotonically non-decreasing and
     # torch.searchsorted lookups are exact.
-    pair_keys = alpha_uid * m_beta + beta_uid
+    pair_keys = _pair_keys_from_uids(alpha_uid, beta_uid, m_beta)
 
     # Partners CSR, moved onto ``device`` for the deduplicated same-spin
     # enumerator. Its spectator uids are pre-offset by
@@ -500,20 +563,25 @@ def generate_pair_helpers(
     # row's block. Both strides are bounded by the unique-string counts, so the
     # product stays far below int64 range (see _stream_same_spin_dedup).
     m_alpha = int(unique_alphas.shape[0])
-    p_a_off = pair_basis.partners_of_alpha_offsets.to(device).to(torch.int64)
-    p_a_idx = pair_basis.partners_of_alpha_pair_idx.to(device).to(torch.int64)
-    p_a_spec = pair_basis.partners_of_alpha_beta_uid.to(device).to(torch.int64)
-    p_b_off = pair_basis.partners_of_beta_offsets.to(device).to(torch.int64)
-    p_b_idx = pair_basis.partners_of_beta_pair_idx.to(device).to(torch.int64)
-    p_b_spec = pair_basis.partners_of_beta_alpha_uid.to(device).to(torch.int64)
-    a_blk = torch.repeat_interleave(
-        torch.arange(m_alpha, dtype=torch.int64, device=device), p_a_off[1:] - p_a_off[:-1]
-    )
-    b_blk = torch.repeat_interleave(
-        torch.arange(m_beta, dtype=torch.int64, device=device), p_b_off[1:] - p_b_off[:-1]
-    )
-    p_a_key = p_a_spec + a_blk * m_beta
-    p_b_key = p_b_spec + b_blk * m_alpha
+    p_a_off = pair_basis.partners_of_alpha_offsets.to(device)
+    p_a_idx = pair_basis.partners_of_alpha_pair_idx.to(device)
+    p_b_off = pair_basis.partners_of_beta_offsets.to(device)
+    p_b_idx = pair_basis.partners_of_beta_pair_idx.to(device)
+    p_b_spec = pair_basis.partners_of_beta_alpha_uid.to(device)
+    # Alpha-partner CSR follows the global lex-sorted pair order exactly.
+    p_a_key = pair_keys
+    if int(p_b_spec.numel()) * 8 >= pair_blocks._CSR_SETUP_MIN_BYTES:
+        p_b_key = torch.empty(p_b_spec.shape, dtype=torch.int64, device=device)
+        for start, stop, b_blk in pair_blocks._csr_row_chunks(p_b_off):
+            b_blk.mul_(m_alpha)
+            torch.add(p_b_spec[start:stop], b_blk, out=p_b_key[start:stop])
+            del b_blk
+    else:
+        b_blk = torch.repeat_interleave(
+            torch.arange(m_beta, dtype=torch.int64, device=device), p_b_off[1:] - p_b_off[:-1]
+        )
+        p_b_key = p_b_spec + b_blk * m_alpha
+        del b_blk
 
     # Electron count per spin, read off the first pair. Every pair carries the
     # same count (enforced upstream by _validate_ci_basis), so any pair works.
@@ -1026,6 +1094,8 @@ def _stream_same_spin_dedup(
     device: torch.device,
     budget_bytes: int,
     pair_range: tuple[int, int] | None = None,
+    source_uids: Tensor | None = None,
+    cache: "_SameSpinCache | None" = None,
 ) -> Iterator[dict[str, Tensor]]:
     """Yield same-spin excitation chunks, enumerating once per *unique string*.
 
@@ -1079,9 +1149,17 @@ def _stream_same_spin_dedup(
     in ``[start, stop)`` are expanded. Each bra block of the partners CSR is
     sorted, so its in-range entries are one contiguous sub-slice, located with
     :func:`_block_pair_bounds` (a batched binary search, since the block bases
-    differ). The candidate work per unique string is unchanged, but the
-    expansion — the O(nnz) part of the pass — shrinks to the owned rows, and
-    every yielded ``k_bra`` is in range. ``None`` reproduces the full pass.
+    differ). ``None`` reproduces the full pass.
+
+    ``pair_range`` alone does **not** shrink the candidate work: every unique
+    source string is still enumerated and looked up, because only the
+    expansion stage consults the range. In an owner-computes solve that would
+    replicate the dominant candidate grid on every rank, so the caller also
+    passes ``source_uids`` — the unique source strings carried by the owned
+    pairs (``PairHelpers._same_spin`` derives it from ``pair_range``). Only
+    those strings are enumerated; a source string with no owned pair cannot
+    contribute an owned bra row anyway. Together the two restrictions make the
+    candidate work and the expansion both ~``1/P``.
 
     Args:
         unique_source: sorted unique strings of the excited spin. The excited
@@ -1103,6 +1181,12 @@ def _stream_same_spin_dedup(
         budget_bytes: peak workspace for one chunk.
         pair_range: optional ``(start, stop)`` bra-pair range to restrict the
             expansion to; ``None`` yields every row.
+        source_uids: optional sorted unique-string indices to enumerate. ``None``
+            enumerates every source string. When both this and ``pair_range``
+            are set, the caller must ensure every source string with an owned
+            partner is included.
+        cache: optional survivor cache shared across matvecs; see
+            :class:`_SameSpinCache`.
 
     Yields:
         The same dicts :func:`_stream_same_spin` yields, with the same keys.
@@ -1136,55 +1220,89 @@ def _stream_same_spin_dedup(
     blk_len = partners_offsets[1:] - blk_start
     stride_t = torch.tensor(int(spectator_stride), dtype=torch.int64, device=device)
 
+    pair_start = pair_stop = -1
     if pair_range is not None:
         pair_start, pair_stop = int(pair_range[0]), int(pair_range[1])
         n_pairs = int(partners_pair_idx.shape[0])
         if not 0 <= pair_start <= pair_stop <= n_pairs:
             raise ValueError(f"pair_range {pair_range} is out of bounds for {n_pairs} pairs")
 
-    for cs in range(0, m_unique, chunk):
-        ce = min(cs + chunk, m_unique)
-        src = unique_source[cs:ce]
-        occ_pos = _dispatch_bit_positions(src, n_orb, n_particles)
-        empty_pos = _dispatch_bit_positions(src ^ string_mask, n_orb, n_empty)
+    n_source = m_unique if source_uids is None else int(source_uids.shape[0])
+    if n_source == 0:
+        return
 
-        if order == 1:
-            an0 = occ_pos.unsqueeze(-1).expand(-1, -1, n_empty).reshape(-1)
-            cr0 = empty_pos.unsqueeze(-2).expand(-1, n_particles, -1).reshape(-1)
-            an1 = cr1 = torch.zeros(0, dtype=torch.int64, device=device)
+    for cs in range(0, n_source, chunk):
+        ce = min(cs + chunk, n_source)
+        if source_uids is None:
+            uid_chunk = torch.arange(cs, ce, dtype=torch.int64, device=device)
         else:
-            n_op = an_i.shape[0]
-            n_ep = cr_i.shape[0]
-            an0 = occ_pos[:, an_i].unsqueeze(-1).expand(-1, -1, n_ep).reshape(-1)
-            an1 = occ_pos[:, an_j].unsqueeze(-1).expand(-1, -1, n_ep).reshape(-1)
-            cr0 = empty_pos[:, cr_i].unsqueeze(-2).expand(-1, n_op, -1).reshape(-1)
-            cr1 = empty_pos[:, cr_j].unsqueeze(-2).expand(-1, n_op, -1).reshape(-1)
+            # Narrow uid tables must widen here: ``src_uid * stride_t`` below
+            # stays in the uid dtype against a 0-dim int64 and would wrap.
+            uid_chunk = source_uids[cs:ce].to(torch.int64)
 
-        src_uid = (
-            torch
-            .arange(cs, ce, dtype=torch.int64, device=device)
-            .unsqueeze(-1)
-            .expand(-1, n_per_str)
-            .reshape(-1)
-        )
-        if unique_source.dim() == 1:
-            target = unique_source[src_uid] ^ (one << an0) ^ (one << cr0)
-            if order == 2:
-                target = target ^ (one << an1) ^ (one << cr1)
+        cached = None
+        cache_key = None
+        if cache is not None:
+            cache_key = (pair_start, pair_stop, cs, ce, bool(is_alpha), int(order))
+            cached = cache.entries.get(cache_key)
+        if cached is not None:
+            src_uid, src_pos, tgt_uid, an0, cr0, an1, cr1 = cached
         else:
-            target = (
-                unique_source[src_uid] ^ _bit_mask_rows(an0, n_limbs) ^ _bit_mask_rows(cr0, n_limbs)
+            src = unique_source[uid_chunk]
+            occ_pos = _dispatch_bit_positions(src, n_orb, n_particles)
+            empty_pos = _dispatch_bit_positions(src ^ string_mask, n_orb, n_empty)
+
+            if order == 1:
+                an0 = occ_pos.unsqueeze(-1).expand(-1, -1, n_empty).reshape(-1)
+                cr0 = empty_pos.unsqueeze(-2).expand(-1, n_particles, -1).reshape(-1)
+                an1 = cr1 = torch.zeros(0, dtype=torch.int64, device=device)
+            else:
+                n_op = an_i.shape[0]
+                n_ep = cr_i.shape[0]
+                an0 = occ_pos[:, an_i].unsqueeze(-1).expand(-1, -1, n_ep).reshape(-1)
+                an1 = occ_pos[:, an_j].unsqueeze(-1).expand(-1, -1, n_ep).reshape(-1)
+                cr0 = empty_pos[:, cr_i].unsqueeze(-2).expand(-1, n_op, -1).reshape(-1)
+                cr1 = empty_pos[:, cr_j].unsqueeze(-2).expand(-1, n_op, -1).reshape(-1)
+
+            src_uid = uid_chunk.unsqueeze(-1).expand(-1, n_per_str).reshape(-1)
+            src_pos = (
+                torch
+                .arange(uid_chunk.numel(), dtype=torch.int64, device=device)
+                .unsqueeze(-1)
+                .expand(-1, n_per_str)
+                .reshape(-1)
             )
-            if order == 2:
-                target = target ^ _bit_mask_rows(an1, n_limbs) ^ _bit_mask_rows(cr1, n_limbs)
+            if unique_source.dim() == 1:
+                target = unique_source[src_uid] ^ (one << an0) ^ (one << cr0)
+                if order == 2:
+                    target = target ^ (one << an1) ^ (one << cr1)
+            else:
+                target = (
+                    unique_source[src_uid]
+                    ^ _bit_mask_rows(an0, n_limbs)
+                    ^ _bit_mask_rows(cr0, n_limbs)
+                )
+                if order == 2:
+                    target = target ^ _bit_mask_rows(an1, n_limbs) ^ _bit_mask_rows(cr1, n_limbs)
 
-        tgt_found, tgt_uid = _dispatch_found_in(unique_source, target)
-        if not tgt_found.any():
+            tgt_found, tgt_uid = _dispatch_found_in(unique_source, target)
+            src_uid, src_pos = src_uid[tgt_found], src_pos[tgt_found]
+            tgt_uid, an0, cr0 = tgt_uid[tgt_found], an0[tgt_found], cr0[tgt_found]
+            if order == 2:
+                an1, cr1 = an1[tgt_found], cr1[tgt_found]
+            if cache is not None and not cache.full:
+                nbytes = sum(
+                    int(t.numel()) * int(t.element_size())
+                    for t in (src_uid, src_pos, tgt_uid, an0, cr0, an1, cr1)
+                )
+                if nbytes <= cache.budget_bytes - cache.used_bytes:
+                    cache.entries[cache_key] = (src_uid, src_pos, tgt_uid, an0, cr0, an1, cr1)
+                    cache.used_bytes += nbytes
+                elif cache.used_bytes == 0:
+                    # One chunk alone exceeds the budget: caching cannot pay.
+                    cache.full = True
+        if src_uid.numel() == 0:
             continue
-        src_uid, tgt_uid = src_uid[tgt_found], tgt_uid[tgt_found]
-        an0, cr0 = an0[tgt_found], cr0[tgt_found]
-        if order == 2:
-            an1, cr1 = an1[tgt_found], cr1[tgt_found]
 
         # Expansion. Walk each surviving excitation's *bra* partner block; a
         # batched search of those spectators inside the *ket* block gives both
@@ -1196,13 +1314,12 @@ def _stream_same_spin_dedup(
             all_start, all_len = _block_pair_bounds(
                 partners_offsets,
                 partners_pair_idx,
-                torch.arange(cs, ce, dtype=torch.int64, device=device),
+                uid_chunk,
                 pair_start,
                 pair_stop,
             )
-            sel = src_uid - cs
-            bra_start = all_start[sel]
-            bra_len = all_len[sel]
+            bra_start = all_start[src_pos]
+            bra_len = all_len[src_pos]
         exc_cum = torch.cumsum(bra_len, 0)
         total = int(exc_cum[-1].item()) if exc_cum.numel() else 0
         if total == 0:
@@ -1236,8 +1353,8 @@ def _stream_same_spin_dedup(
                 continue
             e_ok = e[ok]
             out = {
-                "k_bra": partners_pair_idx[bra_at[ok]],
-                "k_ket": partners_pair_idx[found_at[ok]],
+                "k_bra": partners_pair_idx[bra_at[ok]].to(torch.int64),
+                "k_ket": partners_pair_idx[found_at[ok]].to(torch.int64),
                 # ket -> bra labels: the swap of the bra -> ket enumeration.
                 "cr0": 2 * an0[e_ok] + spin_offset,
                 "an0": 2 * cr0[e_ok] + spin_offset,

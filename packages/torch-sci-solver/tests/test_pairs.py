@@ -27,6 +27,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 
+import dataclasses
 import itertools
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -2933,6 +2934,85 @@ def test_same_spin_dedup_matches_reference_across_small_budgets() -> None:
                 f"budget={budget}, is_alpha={is_alpha}, order={order}: "
                 f"chunked dedup lost or duplicated rows"
             )
+
+
+def test_same_spin_pair_range_restricts_sources_and_caches() -> None:
+    """A pair range enumerates only its own source strings and caches survivors.
+
+    The owner-computes streamer passes ``pair_range``; the candidate grid must
+    be built only for the source strings carried by that pair block, not for
+    every unique string on every rank. The expansion then reduces to the owned
+    rows, matching the full enumeration filtered to the range. The survivor
+    cache must make the second pass reuse the first pass's candidate results.
+    """
+    from torch_sci_solver.torch_impl.pair_helpers import _stream_same_spin
+
+    basis, helpers = _dense_pair_basis_with_many_couplings()
+    norb = 6
+    lo, hi = 5, 25
+
+    def as_set(stream, order: int) -> set[tuple[int, ...]]:
+        """All rows of one pass as a set of index tuples."""
+        rows: set[tuple[int, ...]] = set()
+        for chunk in stream:
+            cols = [chunk["k_bra"], chunk["k_ket"], chunk["cr0"], chunk["an0"]]
+            if order == 2:
+                cols += [chunk["cr1"], chunk["an1"]]
+            for row in torch.stack(cols, dim=1).tolist():
+                rows.add(tuple(row))
+        return rows
+
+    cases = (
+        ("asingles", helpers.asingles, True, 1),
+        ("adoubles", helpers.adoubles, True, 2),
+        ("bsingles", helpers.bsingles, False, 1),
+        ("bdoubles", helpers.bdoubles, False, 2),
+    )
+    assert helpers._same_spin_cache is not None
+    for name, stream, is_alpha, order in cases:
+        reference = as_set(
+            _stream_same_spin(
+                source_of_pair=basis.alpha_of_pair if is_alpha else basis.beta_of_pair,
+                unique_target=basis.unique_alphas if is_alpha else basis.unique_betas,
+                pair_keys=helpers.pair_keys,
+                m_beta=helpers.m_beta,
+                n_orb=norb,
+                n_particles=helpers.n_a if is_alpha else helpers.n_b,
+                is_alpha=is_alpha,
+                order=order,
+                device=torch.device("cpu"),
+                budget_bytes=helpers.budget_bytes,
+            ),
+            order,
+        )
+        expected = {row for row in reference if lo <= row[0] < hi}
+        assert expected, f"{name}: fixture should produce rows inside the range"
+        assert as_set(stream(pair_range=(lo, hi)), order) == expected
+
+        used = helpers._same_spin_cache.used_bytes
+        assert used > 0, f"{name}: survivors should have been cached"
+        assert as_set(stream(pair_range=(lo, hi)), order) == expected
+        assert helpers._same_spin_cache.used_bytes == used, (
+            f"{name}: the second pass should hit the cache, not grow it"
+        )
+
+    # With one source string per chunk, the alpha tables inside pairs [5, 25)
+    # must enumerate only the two α strings those pairs carry, not all twenty.
+    tiny = dataclasses.replace(helpers, budget_bytes=1024)
+    for is_alpha, order, stream in (
+        (True, 1, tiny.asingles),
+        (True, 2, tiny.adoubles),
+    ):
+        list(stream(pair_range=(lo, hi)))
+        keys = [
+            key
+            for key in tiny._same_spin_cache.entries
+            if key[0] == lo and key[1] == hi and key[4] == is_alpha and key[5] == order
+        ]
+        assert len(keys) == 2, (
+            f"is_alpha={is_alpha}, order={order}: expected two source chunks "
+            f"for the range's two α strings, got {len(keys)}"
+        )
 
 
 def test_explicit_triton_falls_back_to_batched_on_cpu():

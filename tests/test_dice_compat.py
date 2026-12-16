@@ -16,9 +16,16 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from qiskit_addon_dice_solver import dice_solver as upstream
 
-from sci_solvers.energy_solvers import _dice_compat
+pytest.importorskip(
+    "qiskit_addon_dice_solver",
+    reason="qiskit-addon-dice-solver is not importable",
+    exc_type=ImportError,
+)
+
+from qiskit_addon_dice_solver import dice_solver as upstream  # noqa: E402
+
+from sci_solvers.energy_solvers import _dice_compat  # noqa: E402
 
 CI_STRS = (np.array([0b11]), np.array([0b11]))
 

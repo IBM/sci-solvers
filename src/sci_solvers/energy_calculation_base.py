@@ -494,7 +494,7 @@ class EnergyCalculatorBase(ABC):
           bitmask list per subspace. **Not every solver implements this
           path** — a solver that doesn't should raise ``NotImplementedError``
           promptly (see e.g. ``PySCFSolver``, ``DICESolver``, ``SBDSolver``,
-          ``DavidsonSolver``, ``TruncatedDavidsonSolver``) rather than let a bare tuple-unpack or
+          ``DavidsonSolver``) rather than let a bare tuple-unpack or
           index crash with an unrelated-looking ``TypeError``/``ValueError``
           deep inside the implementation.
 

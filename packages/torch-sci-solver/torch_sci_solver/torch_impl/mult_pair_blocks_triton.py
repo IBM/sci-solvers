@@ -26,9 +26,11 @@ arithmetic accumulates in ``float64`` for both complex precisions, and only
 the loads and the final store use the storage precision.
 
 Dispatch is explicit: :func:`same_spin_doubles_available` gates on Triton,
-CUDA and a ``float32``/``float64``/``complex64``/``complex128`` dtype shared
-by the output, input and ERI, and :func:`apply_same_spin_doubles` raises when
-it cannot run rather than silently falling back.
+CUDA and a ``float32``/``float64``/``complex64``/``complex128`` output/ERI
+dtype; the input may be a narrower, same-kind dtype (a ``davidson_dtype``
+vector) and is promoted to the output dtype before the launch.
+:func:`apply_same_spin_doubles` raises when it cannot run rather than silently
+falling back.
 
 Notes
 -----
@@ -102,9 +104,56 @@ except Exception:  # pragma: no cover
 # its lanes are broadcast or nearly so.
 _BLOCK = 128
 
+# Arithmetic dtypes the same-spin doubles kernel supports.
+_SUPPORTED_DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
+
+
+def _promotes_to(input_dtype: torch.dtype, out_dtype: torch.dtype) -> bool:
+    """Whether a same-kind input dtype can be promoted to the output dtype.
+
+    ``davidson_dtype`` narrows only the Davidson vectors: the input may be
+    ``float32``/``complex64`` while the Hamiltonian output and ERI stay
+    ``float64``/``complex128``. The promotion is accepted only when it keeps the
+    output dtype unchanged; a wider input, or a real/complex mismatch, is not.
+    """
+    return (
+        input_dtype in _SUPPORTED_DTYPES
+        and input_dtype.is_complex == out_dtype.is_complex
+        and torch.promote_types(input_dtype, out_dtype) == out_dtype
+    )
+
+
+def promote_davidson_input(T: Tensor, out_dtype: torch.dtype) -> Tensor:
+    """Promote a narrowed Davidson input to the kernel's arithmetic dtype.
+
+    ``davidson_dtype`` stores the Davidson vectors at a lower precision than
+    the Hamiltonian. A pass that runs many Triton slices over one input buffer
+    calls this once so no per-slice launch copies the buffer again. A dtype
+    that does not promote to ``out_dtype`` is returned unchanged, leaving
+    :func:`apply_same_spin_doubles` to raise with the original dtypes.
+
+    Args:
+        T: input buffer the kernel reads.
+        out_dtype: arithmetic dtype of the output block and the ERI.
+
+    Returns:
+        ``T`` promoted to ``out_dtype`` when it is narrower and same-kind,
+        otherwise ``T`` itself.
+    """
+    if T.dtype != out_dtype and _promotes_to(T.dtype, out_dtype):
+        return T.to(dtype=out_dtype)
+    return T
+
 
 def same_spin_doubles_available(out: Tensor, T: Tensor, integrals: TorchIntegrals) -> bool:
     """Whether the Triton same-spin doubles kernel can run this call.
+
+    The output and ERI must share the kernel's arithmetic dtype. ``T`` may be a
+    narrower, same-kind dtype: ``davidson_dtype`` stores the Davidson vectors in
+    a lower precision while the Hamiltonian stays in the arithmetic dtype, and
+    :func:`apply_same_spin_doubles` promotes the input before the launch. A
+    wider ``T`` (or a real/complex mismatch) is rejected because the kernel
+    writes the output dtype.
 
     Args:
         out: fragment-local output block the kernel would accumulate into.
@@ -112,10 +161,9 @@ def same_spin_doubles_available(out: Tensor, T: Tensor, integrals: TorchIntegral
         integrals: integral bundle holding the ERI used by factor construction.
 
     Returns:
-        ``True`` when Triton is importable, both tensors and the ERI live on
-        one CUDA device, and the arithmetic dtype is one of ``float32``,
-        ``float64``, ``complex64`` or ``complex128`` shared by ``out``, ``T``
-        and the ERI.
+        ``True`` when Triton is importable, the tensors and the ERI live on one
+        CUDA device, ``out``/ERI share a supported dtype, and ``T`` promotes to
+        that dtype without changing it.
     """
     if not _HAVE_TRITON:
         return False
@@ -123,9 +171,11 @@ def same_spin_doubles_available(out: Tensor, T: Tensor, integrals: TorchIntegral
         return False
     if out.device != T.device or integrals.I2_eri.device != out.device:
         return False
-    if out.dtype not in (torch.float32, torch.float64, torch.complex64, torch.complex128):
+    if out.dtype not in _SUPPORTED_DTYPES:
         return False
-    return T.dtype == out.dtype and integrals.I2_eri.dtype == out.dtype
+    if integrals.I2_eri.dtype != out.dtype:
+        return False
+    return _promotes_to(T.dtype, out.dtype)
 
 
 if _HAVE_TRITON:
@@ -569,14 +619,23 @@ def apply_same_spin_doubles(
 
     Raises:
         RuntimeError: Triton is unavailable, the tensors are not on one CUDA
-            device, or the arithmetic dtype is not a shared
-            ``float32``/``float64``/``complex64``/``complex128``.
+            device, the output/ERI dtype is unsupported, or the input cannot be
+            promoted to the output dtype.
         ValueError: the spectator string tensors do not share one limb layout.
     """
+    # davidson_dtype stores T at a lower precision than the Hamiltonian (out and
+    # the ERI). The batched kernels promote implicitly; the Triton kernel needs
+    # one arithmetic dtype. Passes over one input buffer promote it once with
+    # :func:`promote_davidson_input`, so this is normally a no-op; a direct
+    # caller still gets the boundary promotion. Only a same-kind, non-widening
+    # cast is accepted here; anything else fails the availability check below
+    # with the original dtypes in the message.
+    T = promote_davidson_input(T, out.dtype)
     if not same_spin_doubles_available(out, T, integrals):
         raise RuntimeError(
             "same-spin Triton matvec requires Triton, one CUDA device, and one "
-            "float32/float64/complex64/complex128 dtype shared by out/T/ERI; "
+            "float32/float64/complex64/complex128 dtype shared by out/ERI with an "
+            "input T that promotes to it (a narrowed davidson_dtype is fine); "
             f"got out={out.dtype} on {out.device}, T={T.dtype} on {T.device}, "
             f"ERI={integrals.I2_eri.dtype} on {integrals.I2_eri.device}"
         )
