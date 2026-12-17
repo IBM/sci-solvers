@@ -1,7 +1,6 @@
 """CUDA smoke test — verifies torch_sci_solver works on this hardware.
 
-Invoked as ``torch-sci-solver-smoke`` after install, or directly with
-``python -m torch_sci_solver.scripts.cuda_smoke``.
+Run with ``python -m torch_sci_solver.scripts.cuda_smoke``.
 
 What it checks
 --------------

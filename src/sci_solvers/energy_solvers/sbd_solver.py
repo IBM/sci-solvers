@@ -228,8 +228,16 @@ class SBDSolver(EnergyCalculatorBase):
 
         # Lazy import so the class stays importable/registrable without the
         # optional `sbd` backend installed (mirrors TorchSCISolver).
-        import sbd
-        from sbd.device_config import DeviceConfig
+        try:
+            import sbd
+            from sbd.device_config import DeviceConfig
+        except ImportError as exc:
+            raise ImportError(
+                "SBDSolver requires the `sbd` package. Install the optional extra: "
+                '`uv sync --extra sbd` in a clone of sci-solvers, or `pip install "sci-solvers[sbd]"`. It builds '
+                "from source against MPI and BLAS; see "
+                "https://github.com/IBM/sci-solvers/blob/main/docs/solvers/sbd.md."
+            ) from exc
 
         super().__init__(hamiltonian=hamiltonian, symmetrize_spin=symmetrize_spin, verbose=verbose)
 

@@ -1,0 +1,59 @@
+# Changelog
+
+All notable changes to `sci-solvers` are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.2.0] - unreleased
+
+First release on PyPI.
+
+### Changed
+
+- One distribution, `sci-solvers`, now contains two import packages: `sci_solvers` and
+  `torch_sci_solver`. Import paths are unchanged. The separate `torch-sci-solver` project no
+  longer exists (its code stays in `packages/torch-sci-solver`).
+- `torch_sci_solver.__version__` now reports the `sci-solvers` version.
+- The cross-solver benchmark is not part of the PyPI package. It stays the workspace member
+  `benchmark/` (distribution `sci-solvers-benchmark`, import name `sci_solvers_benchmark`,
+  scripts `sci-bench-*`) and installs on demand: `uv sync --group benchmark` from a clone, or
+  `pip install "sci-solvers-benchmark @ git+https://github.com/IBM/sci-solvers#subdirectory=benchmark"`.
+  The `benchmark` extra became the dependency group `benchmark`: replace `--extra benchmark`
+  with `--group benchmark`.
+- The wheel on PyPI is pure Python (`py3-none-any`). The optional C++ kernel
+  (`backend="cpp"` of the truncated Davidson solver) is built from the source distribution:
+  `pip install --no-binary sci-solvers --force-reinstall --no-deps sci-solvers`.
+
+### Removed
+
+- The `evsl` extra. It installed nothing; EVSL is a native library built with
+  `scripts/energy_solvers/build_evsl.sh`, as described in the README.
+- Dice is no longer installed with the package, because PyPI has no usable release of
+  `qiskit-addon-dice-solver`. It is the new `dice` extra: `uv sync --extra dice` or
+  `sci-solvers[dice]` as a uv git dependency installs the tested git revision. With pip the
+  extra cannot be satisfied: install it manually from GitHub; see
+  [`docs/solvers/dice.md`](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/dice.md).
+  Without it, using the Dice solver raises an `ImportError` with the command.
+
+### Fixed
+
+- The source distribution now includes `kernels.cpp`; before, installing from it silently
+  skipped the C++ kernel.
+
+### Upgrading from a git checkout or an older environment
+
+Older environments may have `torch-sci-solver` installed. It owns files that now belong to
+`sci-solvers`, so uninstalling it after the upgrade deletes those files. Uninstall it first,
+then install:
+
+```console
+pip uninstall torch-sci-solver
+pip install --upgrade sci-solvers
+```
+
+If you already uninstalled it after upgrading and `import torch_sci_solver` fails, repair
+with `pip install --force-reinstall --no-deps sci-solvers`.
+
+Projects that depend on this repository through git (for example with uv) lose
+`torch-sci-solver` from their lock when they update it, so `uv lock -P torch-sci-solver` no
+longer applies; use `uv lock -P sci-solvers`. They also no longer get Dice by default: ask for
+it with `sci-solvers[dice]`.

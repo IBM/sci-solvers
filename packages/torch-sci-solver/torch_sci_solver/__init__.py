@@ -6,7 +6,7 @@ depends only on ``torch`` and ``numpy``.
 
 The optional integration with the SQD configuration-recovery loop
 (``solve_fermion``, ``solve_sci_batch``, ``make_torch_sci_solver``) mirrors the
-API of :mod:`qiskit_addon_sqd.fermion` and requires the ``sqd`` extra. These
+API of :mod:`qiskit_addon_sqd.fermion` and requires ``qiskit-addon-sqd``. These
 symbols are imported lazily, so ``import torch_sci_solver`` stays light and does
 not pull in ``qiskit-addon-sqd``:
 
@@ -24,13 +24,18 @@ not pull in ``qiskit-addon-sqd``:
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
+
 __copyright__ = """
 (C) Copyright IBM Corp. 2026
 
 SPDX-License-Identifier: Apache-2.0
 """
 
-__version__ = "0.8.0"
+try:
+    __version__ = version("sci-solvers")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
 
 # Lazily forwarded from the optional qiskit-addon-sqd integration module so the
 # base package imports without the ``sqd`` extra installed.

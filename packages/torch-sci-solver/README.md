@@ -28,17 +28,9 @@ for signatures, types and option defaults, and the
 
 ## Install
 
-From the sci-solvers repository:
-
-```console
-uv sync
-```
-
-For a standalone installation with SQD integration:
-
-```console
-uv pip install 'torch-sci-solver[sqd]'
-```
+`torch_sci_solver` is part of the `sci-solvers` package. From a clone of the sci-solvers
+repository, `uv sync` installs it in editable mode; from PyPI, use `pip install sci-solvers`.
+Then `import torch_sci_solver`.
 
 ## Usage
 
@@ -292,8 +284,8 @@ rdm1, rdm2 = results[0].states[0].rdm1, results[0].states[0].rdm2
 uv run pytest packages/torch-sci-solver/tests
 ```
 
-GPU tests skip when the device is unavailable. `torch-sci-solver-smoke` checks
-CPU/CUDA agreement on the bundled molecular data.
+GPU tests skip when the device is unavailable. `python -m torch_sci_solver.scripts.cuda_smoke`
+checks CPU/CUDA agreement on the bundled molecular data.
 
 ## Citation
 

@@ -8,10 +8,34 @@ multiple roots, CI amplitudes and occupancies; full RDMs are not returned.
 see [code](https://github.com/caleb-johnson/Dice) and
 [Qiskit wrapper](https://github.com/Qiskit/qiskit-addon-dice-solver).
 
+## Install
+
+Dice is an optional extra. With uv, `uv sync --extra dice` in a clone installs the wrapper from
+the tested git revision (or use `sci-solvers[dice]` as a dependency of your uv project).
+
+With pip, the extra cannot be satisfied, because PyPI has no usable release of
+`qiskit-addon-dice-solver`: the release lacks the multi-root option (`n_roots`) that this
+package supports, which the tested revision on GitHub has. Install that revision instead. It
+builds a Rust extension, so a Rust toolchain must be on `PATH`:
+
+```console
+pip install "qiskit-addon-dice-solver @ git+https://github.com/Qiskit/qiskit-addon-dice-solver@58c45f4106396914ce496c09e21dcb2be073dc34"
+```
+
+The package does not include the `Dice` executable. Building it needs a C++ compiler, MPI,
+Boost and HDF5 (the script uses conda for Boost and HDF5, and the NVIDIA HPC SDK's MPI).
+Run `scripts/energy_solvers/build_dice.sh` from a clone of
+[IBM/sci-solvers](https://github.com/IBM/sci-solvers); see the
+[build scripts](../../scripts/energy_solvers/README.md). In a clone, `uv sync` installs the
+wrapper from the same revision.
+
+The binary is found through, in order, the `DICE_BINARY` environment variable (path to
+`Dice`), `DICE_BIN_DIR` (directory containing it), then `Dice` on `PATH`, and last the
+copy shipped inside the wrapper package, if any.
+
 ## Usage
 
-Build the Dice binary first using the [build scripts](../../scripts/energy_solvers/README.md).
-It must be on `PATH`; MPI execution also requires `mpirun`.
+MPI execution requires `mpirun`.
 
 ```python
 from sci_solvers.energy_solvers.factory import create_solver

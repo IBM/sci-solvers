@@ -1,0 +1,2 @@
+# The C++ kernel source is not discovered from the ext_modules list when setup.py loads it by path.
+include src/sci_solvers/energy_solvers/truncated_davidson_solver/cpp/kernels.cpp
