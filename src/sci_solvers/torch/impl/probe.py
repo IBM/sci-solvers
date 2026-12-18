@@ -685,7 +685,7 @@ def _augment_core_with_hf(
     bdets_input: List[int],
     n_orb: int,
     nelec: Tuple[int, int],
-) -> Tuple[List[int], List[int], Dict[str, bool]]:
+) -> Tuple[List[int], List[int], Dict[str, bool | int]]:
     """Return (adets_aug, bdets_aug, info) with HF α/β strings included.
 
     Adds the HF α-string to ``adets_input`` if missing, and similarly

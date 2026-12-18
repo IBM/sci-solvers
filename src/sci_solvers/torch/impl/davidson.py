@@ -319,15 +319,18 @@ def davidson_torch(
             correction=correction,
             restart=restart,
         )
-    multi = dict(
+    energies, vecs, info = _davidson_multi(
+        hii,
+        W,
+        matvec,
+        max_davidson_iters,
+        davidson_block_size,
+        eps,
         n_roots=n_roots,
         de_tol=de_tol,
         project_fn=project_fn,
         verbose=verbose,
         correction=correction,
-    )
-    energies, vecs, info = _davidson_multi(
-        hii, W, matvec, max_davidson_iters, davidson_block_size, eps, **multi
     )
     if not missed_root_check:
         return energies, vecs, info
@@ -351,7 +354,17 @@ def davidson_torch(
         # The missed vector first (it lies below the highest root), then the roots found.
         seed = torch.cat([v[None].to(vecs.dtype), vecs[: n_roots - 1]])
         energies, vecs, info = _davidson_multi(
-            hii, seed, matvec, max_davidson_iters, davidson_block_size, eps, **multi
+            hii,
+            seed,
+            matvec,
+            max_davidson_iters,
+            davidson_block_size,
+            eps,
+            n_roots=n_roots,
+            de_tol=de_tol,
+            project_fn=project_fn,
+            verbose=verbose,
+            correction=correction,
         )
         n_matvecs += info["n_matvecs"]
     info["n_matvecs"] = n_matvecs

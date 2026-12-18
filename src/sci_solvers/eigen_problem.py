@@ -44,7 +44,7 @@ SPDX-License-Identifier: Apache-2.0
 
 
 from dataclasses import dataclass
-from typing import Callable, Tuple
+from typing import Any, Callable, Tuple
 
 import numpy as np
 import scipy.sparse as sps
@@ -920,7 +920,10 @@ class PairCIProblem:
         self.strs_a = self.pair_basis.alpha_of_pair.cpu().numpy().astype(np.int64)
         self.strs_b = self.pair_basis.beta_of_pair.cpu().numpy().astype(np.int64)
 
-        self.pair_helpers = None
+        # The torch pair engine is currently outside the public typing boundary.
+        # Keep this lazy cache untyped rather than importing its implementation
+        # types at module import time.
+        self.pair_helpers: Any = None
         self._ctx_cache: tuple[Callable, torch.Tensor] | None = None
         self._H: sps.csr_matrix | None = None
 

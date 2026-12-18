@@ -250,6 +250,8 @@ module = [
     "sci_solvers.complex_ci_problem",
     "sci_solvers.energy_solvers.davidson_solver",
     "sci_solvers.energy_solvers.general_algebra_base",
+    "sci_solvers.torch",
+    "sci_solvers.torch.*"
 ]
 ignore_errors = true
 

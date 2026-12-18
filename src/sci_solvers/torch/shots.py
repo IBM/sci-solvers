@@ -88,7 +88,7 @@ def shots_to_bit_array(shots: dict, *, max_total_shots: int = 2_000_000):
     shot per unique bitstring. If the resulting total would exceed
     ``max_total_shots``, the counts are rescaled down to stay within that bound.
     """
-    from qiskit.primitives import BitArray
+    from qiskit.primitives import BitArray  # type: ignore[import-untyped]
 
     bitstrings = list(shots.keys())
     weights = np.array([float(v) for v in shots.values()], dtype=float)

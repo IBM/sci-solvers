@@ -18,7 +18,7 @@ SPDX-License-Identifier: Apache-2.0
 
 import os
 from dataclasses import replace
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
@@ -329,7 +329,7 @@ class TorchSCISolver(EnergyCalculatorBase):
         # an earlier call's.
         self._last_call_log_entry = None
         self._last_probe_states = None
-        log_len = len(self._solver.stats.get("per_call_log", []))
+        log_len = len(cast(list[Any], self._solver.stats.get("per_call_log", [])))
         ans = self._solver(
             ci_strings=ci_strs_batches,
             one_body_tensor=hcore,
@@ -346,7 +346,11 @@ class TorchSCISolver(EnergyCalculatorBase):
         # list is a side channel, so keep the result list as ``ans``.
         if isinstance(ans, tuple) and len(ans) == 2:
             ans, self._last_probe_states = ans
-        log = self._solver.stats.get("per_call_log", [])
+        # The torch engine is intentionally treated as an untyped implementation
+        # boundary; after unpacking its optional warm-start side channel, results
+        # are a mutable sequence of EigenStates-like values.
+        ans = cast(list[Any], ans)
+        log = cast(list[Any], self._solver.stats.get("per_call_log", []))
         if len(log) > log_len:
             self._last_call_log_entry = log[-1]
         # Convergence check: inspect the ground-state root (states[0]) of each
