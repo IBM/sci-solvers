@@ -1,11 +1,10 @@
-"""Dependency direction between the three import packages shipped by ``sci-solvers``.
+"""Dependency direction between the packages shipped by ``sci-solvers``.
 
-The direction is one way: ``sci_solvers_benchmark`` -> ``sci_solvers`` -> ``torch_sci_solver``.
-``torch_sci_solver`` must import neither of the others, and ``sci_solvers`` must not import
-``sci_solvers_benchmark``. Every ``import`` statement counts, wherever it sits (module level,
-inside a function, inside ``if TYPE_CHECKING:``); strings and docstrings do not. The test also
-checks that the installed distribution does not require the benchmark or the separate
-``torch-sci-solver`` distribution.
+The public hierarchy is ``sci_solvers`` -> ``sci_solvers.torch``.
+Neither package may import the separately maintained benchmark package. Every ``import``
+statement counts, wherever it sits (module level, inside a function, inside
+``if TYPE_CHECKING:``); strings and docstrings do not. The test also checks that the installed
+distribution does not require the benchmark or the separate ``torch-sci-solver`` distribution.
 """
 
 __copyright__ = """
@@ -15,6 +14,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 import ast
+import importlib
 import importlib.metadata
 import importlib.util
 from collections.abc import Iterator
@@ -25,7 +25,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 FORBIDDEN = {
-    "torch_sci_solver": ("sci_solvers", "sci_solvers_benchmark"),
+    "sci_solvers.torch": ("sci_solvers_benchmark",),
     "sci_solvers": ("sci_solvers_benchmark",),
 }
 
@@ -133,3 +133,17 @@ def test_distribution_requirements_have_no_cycle() -> None:
     banned = {canonicalize_name(n) for n in ("torch-sci-solver", "sci-solvers-benchmark")}
     names = {canonicalize_name(Requirement(r).name) for r in requires}
     assert not names & banned, f"forbidden requirements: {sorted(names & banned)}"
+
+
+def test_torch_sci_is_canonical_under_sci_solvers() -> None:
+    """The canonical and legacy top-level APIs expose the same public factory."""
+    canonical = importlib.import_module("sci_solvers.torch")
+    legacy = importlib.import_module("torch_sci_solver")
+    assert canonical.make_torch_sci_solver is legacy.make_torch_sci_solver
+
+
+def test_legacy_torch_sci_submodules_are_canonical_modules() -> None:
+    """Legacy deep imports share implementation state with the canonical namespace."""
+    canonical = importlib.import_module("sci_solvers.torch.impl.qiskit_adapter")
+    legacy = importlib.import_module("torch_sci_solver.torch_impl.qiskit_adapter")
+    assert legacy is canonical

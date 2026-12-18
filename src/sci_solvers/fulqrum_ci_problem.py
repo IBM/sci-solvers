@@ -350,7 +350,8 @@ class FulqrumPairCIProblem(PairCIProblem):
 
         import fulqrum as fq
         import torch
-        from torch_sci_solver.torch_impl.rdm_pairs import _inter_to_block_signs_pair
+
+        from sci_solvers.torch.impl.rdm_pairs import _inter_to_block_signs_pair
 
         width = self.norb
         full = [
@@ -375,7 +376,7 @@ class FulqrumPairCIProblem(PairCIProblem):
         problem never uses.
         """
         if self.pair_helpers is None:
-            from torch_sci_solver.torch_impl.pair_helpers import generate_pair_helpers
+            from sci_solvers.torch.impl.pair_helpers import generate_pair_helpers
 
             self.pair_helpers = generate_pair_helpers(
                 self.pair_basis, self.norb, device=self.device

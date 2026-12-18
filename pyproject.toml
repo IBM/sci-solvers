@@ -112,7 +112,7 @@ find = { where = ["src", "packages/torch-sci-solver"], include = ["sci_solvers*"
 
 [tool.setuptools.package-data]
 "sci_solvers" = ["py.typed"]
-torch_sci_solver = ["data/*.fcidump", "data/*.npz", "data/README.md"]
+"sci_solvers.torch" = ["data/*.fcidump", "data/*.npz", "data/README.md"]
 # Ship the compiled C++ kernel extension in built wheels (opt-in `cpp` backend).
 "sci_solvers.energy_solvers.truncated_davidson_solver.cpp" = ["*.so", "*.pyd"]
 

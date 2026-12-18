@@ -9,10 +9,12 @@ First release on PyPI.
 
 ### Changed
 
-- One distribution, `sci-solvers`, now contains two import packages: `sci_solvers` and
-  `torch_sci_solver`. Import paths are unchanged. The separate `torch-sci-solver` project no
-  longer exists (its code stays in `packages/torch-sci-solver`).
-- `torch_sci_solver.__version__` now reports the `sci-solvers` version.
+- One distribution, `sci-solvers`, now exposes the TorchSCI engine at
+  `sci_solvers.torch`. `torch_sci_solver` is retained as a backwards-compatible
+  alias and may be removed in a future major release. The separate `torch-sci-solver` project
+  no longer exists.
+- `sci_solvers.torch.__version__` and the compatibility alias now report the
+  `sci-solvers` version.
 - The cross-solver benchmark is not part of the PyPI package. It stays the workspace member
   `benchmark/` (distribution `sci-solvers-benchmark`, import name `sci_solvers_benchmark`,
   scripts `sci-bench-*`) and installs on demand: `uv sync --group benchmark` from a clone, or

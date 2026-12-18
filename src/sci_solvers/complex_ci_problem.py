@@ -2,7 +2,7 @@
 
 This is the complex-integral counterpart to the real chemistry
 :class:`~sci_solvers.eigen_problem.EigenProblem`. Where ``EigenProblem`` assembles
-a *real* selected-CI Hamiltonian via ``torch_sci_solver``'s FCI kernel, that
+a *real* selected-CI Hamiltonian via ``sci_solvers.torch``'s FCI kernel, that
 kernel's Slater-Condon evaluation assumes real integrals and would silently
 produce a complex-*symmetric* (not Hermitian) operator for complex integrals.
 So for complex Hermitian integrals -- e.g. a single non-Gamma k-point or a
@@ -25,7 +25,7 @@ This module offers two builders:
   *arbitrary selected* determinant list.
 * :func:`build_selected_complex_ci_problem` -- an **arbitrary selected CI space**
   (a chosen ``(strs_a, strs_b)`` determinant product basis, exactly what the SQD
-  pipeline samples) via ``torch_sci_solver``'s batched Slater-Condon kernel. This
+  pipeline samples) via ``sci_solvers.torch``'s batched Slater-Condon kernel. This
   is the fast path for the quantum-hardware selected-CI runs, and the reason the
   complex Hermitian support was added.
 
@@ -218,7 +218,7 @@ def build_complex_ci_problem_from_hamiltonian(
 def _complex_torch_integrals(hcore: np.ndarray, eri: np.ndarray, norb: int, device, dtype):
     """Build a complex spin-orbital :class:`TorchIntegrals` from spatial integrals.
 
-    Mirrors ``torch_sci_solver.sbd_ref.setup_integrals_from_pyscf_h1_eri`` but is
+    Mirrors ``sci_solvers.torch.sbd_ref.setup_integrals_from_pyscf_h1_eri`` but is
     complex-aware and fully vectorized: the reference builder casts every element
     through ``float(...)`` and stores ``np.float64`` arrays, which would discard
     the imaginary part. Here the ``(2L, 2L)`` one-electron and ``(2L,)^4``
@@ -236,11 +236,12 @@ def _complex_torch_integrals(hcore: np.ndarray, eri: np.ndarray, norb: int, devi
         dtype: Complex torch dtype (``torch.complex128``).
 
     Returns:
-        A ``torch_sci_solver.torch_impl.integrals.TorchIntegrals`` carrying complex
+        A ``sci_solvers.torch.impl.integrals.TorchIntegrals`` carrying complex
         tensors, ready for ``build_matvec`` / ``make_diag_terms_torch``.
     """
     import torch
-    from torch_sci_solver.torch_impl.integrals import TorchIntegrals
+
+    from sci_solvers.torch.impl.integrals import TorchIntegrals
 
     n = 2 * norb
     hc = np.asarray(hcore)
@@ -300,7 +301,7 @@ def build_selected_complex_ci_problem(
     :class:`~sci_solvers.eigen_problem.EigenProblem` for an **arbitrary selected
     determinant list** -- the product basis ``span{|a>|b>}`` over the explicit
     alpha/beta string arrays, exactly the space the SQD pipeline samples. It
-    reuses ``torch_sci_solver``'s batched Slater-Condon kernel (fast at large
+    reuses ``sci_solvers.torch``'s batched Slater-Condon kernel (fast at large
     ``norb``) with a *complex* integral bundle; the kernel's element evaluators
     index the ERI by sorted spin-orbital labels, so complex Hermitian integrals
     give a genuinely Hermitian operator (real spectrum) with no algorithm change.
@@ -349,11 +350,12 @@ def build_selected_complex_ci_problem(
             ``check_hermitian``) the integrals are not Hermitian.
     """
     import torch
-    from torch_sci_solver.torch_impl.helpers import generate_all_torch_helpers
-    from torch_sci_solver.torch_impl.matvec_dispatch import build_matvec
-    from torch_sci_solver.torch_impl.mult import make_diag_terms_torch
-    from torch_sci_solver.torch_impl.rdm import _inter_to_block_signs
-    from torch_sci_solver.torch_impl.sbdiag import _to_int64_python
+
+    from sci_solvers.torch.impl.helpers import generate_all_torch_helpers
+    from sci_solvers.torch.impl.matvec_dispatch import build_matvec
+    from sci_solvers.torch.impl.mult import make_diag_terms_torch
+    from sci_solvers.torch.impl.rdm import _inter_to_block_signs
+    from sci_solvers.torch.impl.sbdiag import _to_int64_python
 
     hcore = np.asarray(hcore)
     eri = np.asarray(eri)

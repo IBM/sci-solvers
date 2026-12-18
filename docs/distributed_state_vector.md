@@ -143,5 +143,5 @@ alpha–beta projection were disabled. Wall-clock time includes input loading,
 basis generation, setup, connectivity, Davidson and result return; scheduling
 and installation are excluded.
 
-See the [engine API](api/torch_sci_solver/torch_impl/qiskit_adapter.md) for complete
+See the [engine API](api/sci_solvers/torch/impl/qiskit_adapter.md) for complete
 option definitions and return types.

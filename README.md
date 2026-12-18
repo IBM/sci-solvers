@@ -32,7 +32,8 @@ uv sync
 
 Optional backends are extras: `uv sync --extra fulqrum`, `--extra sbd`, `--extra dice`,
 `--extra external-solvers` (PRIMME and SLEPc). The benchmark is a group:
-`uv sync --group benchmark`. `torch_sci_solver` (code under `packages/torch-sci-solver`) is part
+`uv sync --group benchmark`. `sci_solvers.torch` (code under
+`src/sci_solvers/torch`) is part
 of the `sci-solvers` package. Solvers that run an external binary (Dice, EVSL) need it built
 first; see [`scripts/energy_solvers/README.md`](https://github.com/IBM/sci-solvers/blob/main/scripts/energy_solvers/README.md).
 
@@ -42,7 +43,9 @@ first; see [`scripts/energy_solvers/README.md`](https://github.com/IBM/sci-solve
 pip install sci-solvers
 ```
 
-It provides two top-level modules to import, `sci_solvers` and `torch_sci_solver`.
+The public API is under `sci_solvers`; its TorchSCI engine is
+`sci_solvers.torch`. `torch_sci_solver` remains a backwards-compatible alias but
+may be removed in a future major release.
 
 **Extras** (`pip install "sci-solvers[<extra>]"`) build from source, so they need the listed
 prerequisites:
@@ -153,7 +156,7 @@ spin projection and optional backends.
 
 For GDB, preserve the alpha/beta pairing. `bitstring_matrix_to_ci_strs` deduplicates
 spin sets independently and is intended for TPB. Use
-`torch_sci_solver.diagonalize_fermionic_hamiltonian_pairs` for a GDB SQD loop.
+`sci_solvers.torch.diagonalize_fermionic_hamiltonian_pairs` for a GDB SQD loop.
 See the [solver guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/torch_sci.md) for input formats and options.
 
 ### TorchSCISolver distributed diagonalization (one subspace across GPUs)
@@ -242,7 +245,7 @@ with the `torch_sci` solver:
 
 ```python
 from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
-from torch_sci_solver.shots import load_shots_bit_array
+from sci_solvers.torch.shots import load_shots_bit_array
 
 from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData
@@ -290,7 +293,7 @@ Tests that need an external binary, a GPU, or an optional extra skip when it is 
 The FCIDUMPs and samples of SqDRIFT hardware shots of methane and benzoic acid (IDs 001 and
 182 of the [SQD molecules dataset](https://doi.org/10.5281/zenodo.23286514)) used by some
 tests are bundled (see
-[`packages/torch-sci-solver/torch_sci_solver/data/README.md`](https://github.com/IBM/sci-solvers/blob/main/packages/torch-sci-solver/torch_sci_solver/data/README.md)).
+[`src/sci_solvers/torch/data/README.md`](https://github.com/IBM/sci-solvers/blob/main/src/sci_solvers/torch/data/README.md)).
 
 Lint, format, and type-check:
 
@@ -324,7 +327,7 @@ Parts of `torch-sci-solver` are modified Python ports of RIKEN's
 [SBD](https://github.com/r-ccs-cms/sbd) (Apache-2.0); see [`NOTICE`](https://github.com/IBM/sci-solvers/blob/main/NOTICE) for the
 copyright holders. The bundled test data is from the SQD molecules dataset
 (CDLA-Permissive-2.0); see
-[`packages/torch-sci-solver/torch_sci_solver/data/README.md`](https://github.com/IBM/sci-solvers/blob/main/packages/torch-sci-solver/torch_sci_solver/data/README.md).
+[`src/sci_solvers/torch/data/README.md`](https://github.com/IBM/sci-solvers/blob/main/src/sci_solvers/torch/data/README.md).
 
 ## Citation
 

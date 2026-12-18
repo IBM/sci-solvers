@@ -10,14 +10,14 @@ SPDX-License-Identifier: Apache-2.0
 from functools import partial
 
 from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
-from torch_sci_solver._paths import (
-    fcidump_path,
-    shots_path,
-)  # not needed when you use your own data
-from torch_sci_solver.shots import load_shots_bit_array
 
 from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData
+from sci_solvers.torch._paths import (
+    fcidump_path,
+    shots_path,
+)  # not needed when you use your own data
+from sci_solvers.torch.shots import load_shots_bit_array
 
 # 1. Hamiltonian
 
@@ -39,7 +39,7 @@ solver = create_solver(
 #     hamiltonian=ham,
 # )
 
-# 3. Measurement bitstrings → BitArray (uses the SqDRIFT shots bundled in torch_sci_solver/data/)
+# 3. Measurement bitstrings → BitArray (uses the SqDRIFT shots bundled in sci_solvers.torch/data/)
 bit_array = load_shots_bit_array(str(shots_path()))
 
 

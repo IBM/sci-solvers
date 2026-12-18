@@ -203,7 +203,7 @@ It is fully sparse: it never allocates a dense CI vector or a dense Hamiltonian,
 and it generates determinant connections in chunks. `chunk_size` bounds the
 torch backend's scratch memory. The integral bundles, Slater-Condon evaluators,
 on-the-fly diagonals and the flat spinless excitation stream come from
-`torch_sci_solver`; only the sparse container, connection chunking and Davidson
+`sci_solvers.torch`; only the sparse container, connection chunking and Davidson
 driver are local.
 
 `kernel` selects the connection kernel for `backend="torch"`. `"auto"` (default)

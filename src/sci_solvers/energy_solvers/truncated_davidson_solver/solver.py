@@ -1082,21 +1082,20 @@ class TruncatedDavidsonSolver(EnergyCalculatorBase):
         ``PairSCIState`` with interleaved amplitudes. RDMs use the pair-engine
         helpers, mirroring ``general_algebra_base._get_pair_eigen_states``.
         """
-        from torch_sci_solver.torch_impl.pair_helpers import (  # noqa: PLC0415
+        from sci_solvers.energy_solvers.truncated_davidson_solver import (  # noqa: PLC0415
+            torch_backend,
+        )
+        from sci_solvers.torch.impl.pair_helpers import (  # noqa: PLC0415
             generate_pair_helpers,
         )
-        from torch_sci_solver.torch_impl.pairs import (  # noqa: PLC0415
+        from sci_solvers.torch.impl.pairs import (  # noqa: PLC0415
             PairSCIState,
             pair_basis_from_arrays,
         )
-        from torch_sci_solver.torch_impl.rdm_pairs import (  # noqa: PLC0415
+        from sci_solvers.torch.impl.rdm_pairs import (  # noqa: PLC0415
             _inter_to_block_signs_pair,
             make_one_rdm_pair_torch,
             make_two_rdm_pair_torch,
-        )
-
-        from sci_solvers.energy_solvers.truncated_davidson_solver import (  # noqa: PLC0415
-            torch_backend,
         )
 
         e_nuc = self.hamiltonian.e_nuc if self.hamiltonian is not None else 0.0

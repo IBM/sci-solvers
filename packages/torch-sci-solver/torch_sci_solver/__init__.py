@@ -1,30 +1,17 @@
-"""torch_sci_solver — a PyTorch-native selected-CI / SQD eigensolver.
+"""Backward-compatible alias for :mod:`sci_solvers.torch`.
 
-A GPU-capable selected configuration interaction (SCI) engine with output-
-stationary Triton kernels and a portable batched CPU backend. The core engine
-depends only on ``torch`` and ``numpy``.
-
-The optional integration with the SQD configuration-recovery loop
-(``solve_fermion``, ``solve_sci_batch``, ``make_torch_sci_solver``) mirrors the
-API of :mod:`qiskit_addon_sqd.fermion` and requires ``qiskit-addon-sqd``. These
-symbols are imported lazily, so ``import torch_sci_solver`` stays light and does
-not pull in ``qiskit-addon-sqd``:
-
-.. code-block:: python
-
-    from torch_sci_solver import make_torch_sci_solver
-    from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
-
-    solver = make_torch_sci_solver(device="cuda")  # auto-selects Triton on GPU
-    result = diagonalize_fermionic_hamiltonian(
-        h1, h2, bit_array, samples_per_batch=..., norb=..., nelec=...,
-        sci_solver=solver,
-    )
+New code should import TorchSCI functionality from ``sci_solvers.torch``.
+This top-level namespace is retained for existing users and may be removed in a
+future major release.
 """
 
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError, version
+import sys
+from importlib import abc, import_module, util
+from importlib.machinery import ModuleSpec
+from types import ModuleType
+from typing import Any
 
 __copyright__ = """
 (C) Copyright IBM Corp. 2026
@@ -32,34 +19,71 @@ __copyright__ = """
 SPDX-License-Identifier: Apache-2.0
 """
 
-try:
-    __version__ = version("sci-solvers")
-except PackageNotFoundError:
-    __version__ = "0+unknown"
 
-# Lazily forwarded from the optional qiskit-addon-sqd integration module so the
-# base package imports without the ``sqd`` extra installed.
-_LAZY_EXPORTS = frozenset({
-    "make_torch_sci_solver",
-    "solve_fermion",
-    "solve_sci_batch",
-    "solve_fermion_from_bit_array_pairs",
-    "diagonalize_fermionic_hamiltonian_pairs",
-    "dump_pair_coupling_magnitudes",
-})
+_canonical = import_module("sci_solvers.torch")
 
-__all__ = ["__version__", *sorted(_LAZY_EXPORTS)]
+# Retain legacy deep imports without loading a second copy of their modules.
+# A shared module object is important for monkeypatches, classes and module-level
+# state used by the distributed solver.
+__path__ = _canonical.__path__
+__all__ = _canonical.__all__
+__version__ = _canonical.__version__
 
 
-def __getattr__(name: str):
-    """Return the named attribute."""
-    if name in _LAZY_EXPORTS:
-        from torch_sci_solver import qiskit as _qiskit
+class _CanonicalModuleLoader(abc.Loader):
+    """Load a legacy submodule name as its canonical module object."""
 
-        return getattr(_qiskit, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    def __init__(self, canonical_name: str) -> None:
+        self.canonical_name = canonical_name
+
+    def create_module(self, _spec: ModuleSpec) -> ModuleType:
+        """Return the already-canonical module rather than a duplicate."""
+        return import_module(self.canonical_name)
+
+    def exec_module(self, module: ModuleType) -> None:
+        """Leave the canonical module unchanged after aliasing it."""
 
 
-def __dir__():
-    """Return the attribute name list."""
-    return sorted(set(globals()) | _LAZY_EXPORTS)
+class _CanonicalModuleFinder(abc.MetaPathFinder):
+    """Map legacy TorchSCI submodules to the canonical namespace."""
+
+    _torch_sci_solver_alias = True
+
+    def find_spec(
+        self,
+        fullname: str,
+        _path: list[str] | None = None,
+        _target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        """Return a loader that forwards legacy submodule imports."""
+        prefix = f"{__name__}."
+        if not fullname.startswith(prefix):
+            return None
+        suffix = fullname.removeprefix(prefix)
+        if suffix == "torch_impl":
+            suffix = "impl"
+        elif suffix.startswith("torch_impl."):
+            suffix = f"impl.{suffix.removeprefix('torch_impl.')}"
+        canonical_name = f"{_canonical.__name__}.{suffix}"
+        canonical_spec = util.find_spec(canonical_name)
+        if canonical_spec is None:
+            return None
+        return util.spec_from_loader(
+            fullname,
+            _CanonicalModuleLoader(canonical_name),
+            is_package=canonical_spec.submodule_search_locations is not None,
+        )
+
+
+if not any(getattr(finder, "_torch_sci_solver_alias", False) for finder in sys.meta_path):
+    sys.meta_path.insert(0, _CanonicalModuleFinder())
+
+
+def __getattr__(name: str) -> Any:
+    """Forward public attributes to the canonical TorchSCI package."""
+    return getattr(_canonical, name)
+
+
+def __dir__() -> list[str]:
+    """Return the canonical package's attributes for interactive discovery."""
+    return dir(_canonical)

@@ -17,12 +17,12 @@ Energies are electronic; add `HamiltonianData.e_nuc` for total energies.
 class returned by `create_solver("torch_sci", ...)`. The other solver classes are
 listed under `sci_solvers.energy_solvers` in the navigation.
 
-## `torch_sci_solver`
+## `sci_solvers.torch`
 
 The standalone engine has its own
-[`TorchSCISolver`](torch_sci_solver/torch_impl/qiskit_adapter.md), with the full
+[`TorchSCISolver`](sci_solvers/torch/impl/qiskit_adapter.md), with the full
 constructor signature, `__call__`, `config`, `capabilities` and `preflight`.
-[`qiskit`](torch_sci_solver/qiskit.md) exposes its factory and SQD entry points.
+[`qiskit`](sci_solvers/torch/qiskit.md) exposes its factory and SQD entry points.
 State and basis containers are documented in
-[`pairs`](torch_sci_solver/torch_impl/pairs.md) and
-[`spinless_helpers`](torch_sci_solver/torch_impl/spinless_helpers.md).
+[`pairs`](sci_solvers/torch/impl/pairs.md) and
+[`spinless_helpers`](sci_solvers/torch/impl/spinless_helpers.md).

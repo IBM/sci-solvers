@@ -1,4 +1,4 @@
-# torch-sci-solver
+# `sci_solvers.torch`
 
 A native PyTorch/Triton eigensolver for selected configuration interaction (SCI)
 and sample-based quantum diagonalization (SQD). It supports CPU, CUDA and Apple
@@ -22,15 +22,19 @@ TorchSCISolver.
 - [Excited states](#feature-multi-root), [warm starts](#feature-warm-start)
   and [RDMs](#feature-rdms)
 
-See the [engine API](../../docs/api/torch_sci_solver/torch_impl/qiskit_adapter.md)
+See the [engine API](../../docs/api/sci_solvers/torch/impl/qiskit_adapter.md)
 for signatures, types and option defaults, and the
 [solver guide](../../docs/solvers/torch_sci.md) for the `sci-solvers` integration.
 
 ## Install
 
-`torch_sci_solver` is part of the `sci-solvers` package. From a clone of the sci-solvers
-repository, `uv sync` installs it in editable mode; from PyPI, use `pip install sci-solvers`.
-Then `import torch_sci_solver`.
+`sci_solvers.torch` is part of the `sci-solvers` package. From a clone of the
+sci-solvers repository, `uv sync` installs it in editable mode; from PyPI, use
+`pip install sci-solvers`.
+
+Import the engine from `sci_solvers.torch`. The former top-level
+`torch_sci_solver` import remains a backwards-compatible alias and may be removed in a future
+major release.
 
 ## Usage
 
@@ -39,7 +43,7 @@ Hamiltonian integrals `hcore`, `eri`, orbital count `norb`, electron counts
 `nelec=(n_alpha, n_beta)` and CI-string batches are loaded.
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda")
 results = solver([(strs_a, strs_b)], hcore, eri, norb, nelec)
@@ -67,7 +71,7 @@ Include the following in `solve.py`, alongside your input loading, and launch wi
 
 ```python
 import torch
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(
     mode="tpb",
@@ -89,7 +93,7 @@ and checkpointing. `distributed` and `devices` are mutually exclusive.
 ### Multi-GPU independent batches
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(devices=["cuda:0", "cuda:1"])
 results = solver(ci_strings, hcore, eri, norb, nelec)
@@ -112,7 +116,7 @@ To keep FP64 arithmetic with FP32 Davidson storage:
 
 ```python
 import torch
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda", dtype=torch.float64, davidson_dtype=torch.float32)
 ```
@@ -139,7 +143,7 @@ including enumeration and connectivity.
 ### GPU acceleration
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda")
 ```
@@ -151,7 +155,7 @@ MPS requires FP32 or complex64 and supports single-device solving.
 
 ```python
 import torch
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="mps", dtype=torch.float32)
 ```
@@ -163,7 +167,7 @@ Independent alpha and beta string sets define a Cartesian product of dimension
 `len(strs_a) * len(strs_b)`.
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda", mode="tpb")
 results = solver([(strs_a, strs_b)], hcore, eri, norb, nelec)
@@ -177,7 +181,7 @@ this pairing; TPB's `bitstring_matrix_to_ci_strs` conversion is unsuitable for G
 GDB amplitudes are flat, with one entry per unique pair.
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda", mode="gdb")
 results = solver([(strs_a, strs_b)], hcore, eri, norb, nelec)
@@ -191,7 +195,7 @@ rejected.
 
 ```python
 import torch
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda", dtype=torch.complex128)
 ```
@@ -205,7 +209,7 @@ unavailable on this path.
 
 ```python
 import torch
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda", dtype=torch.complex128)
 results = solver([strs], hcore, eri, nmo, n_total)
@@ -218,7 +222,7 @@ results = solver([strs], hcore, eri, nmo, n_total)
 the penalty contribution.
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda")
 results = solver(ci_strings, hcore, eri, norb, nelec, spin_sq=0.0)
@@ -228,7 +232,7 @@ results = solver(ci_strings, hcore, eri, norb, nelec, spin_sq=0.0)
 ### Measure ⟨S²⟩
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda", compute_spin_squared=True)
 results = solver(ci_strings, hcore, eri, norb, nelec)
@@ -239,7 +243,7 @@ spin_squared = solver.stats["spin_squared"]
 ### Excited states
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda", n_roots=4, davidson_block_size=20)
 results = solver(ci_strings, hcore, eri, norb, nelec)
@@ -259,7 +263,7 @@ Pass one initial vector per batch, indexed by the determinants in the new basis.
 for projecting a previous result onto a changed basis.
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda")
 results = solver(ci_strings, hcore, eri, norb, nelec, init_vectors=[previous_amplitudes])
@@ -271,7 +275,7 @@ results = solver(ci_strings, hcore, eri, norb, nelec, init_vectors=[previous_amp
 Full RDMs require additional work and memory and are disabled by default.
 
 ```python
-from torch_sci_solver import make_torch_sci_solver
+from sci_solvers.torch import make_torch_sci_solver
 
 solver = make_torch_sci_solver(device="cuda", compute_full_rdm=True)
 results = solver(ci_strings, hcore, eri, norb, nelec)
@@ -284,7 +288,7 @@ rdm1, rdm2 = results[0].states[0].rdm1, results[0].states[0].rdm2
 uv run pytest packages/torch-sci-solver/tests
 ```
 
-GPU tests skip when the device is unavailable. `python -m torch_sci_solver.scripts.cuda_smoke`
+GPU tests skip when the device is unavailable. `python -m sci_solvers.torch.scripts.cuda_smoke`
 checks CPU/CUDA agreement on the bundled molecular data.
 
 ## Citation
