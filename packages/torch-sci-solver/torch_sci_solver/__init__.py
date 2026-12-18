@@ -33,15 +33,21 @@ __version__ = _canonical.__version__
 class _CanonicalModuleLoader(abc.Loader):
     """Load a legacy submodule name as its canonical module object."""
 
-    def __init__(self, canonical_name: str) -> None:
+    def __init__(self, canonical_name: str, legacy_name: str) -> None:
         self.canonical_name = canonical_name
+        self.legacy_name = legacy_name
 
     def create_module(self, _spec: ModuleSpec) -> ModuleType:
         """Return the already-canonical module rather than a duplicate."""
         return import_module(self.canonical_name)
 
-    def exec_module(self, module: ModuleType) -> None:
-        """Leave the canonical module unchanged after aliasing it."""
+    def exec_module(self, _module: ModuleType) -> None:
+        """Register child aliases that would otherwise shadow package exports."""
+        if self.canonical_name == "sci_solvers.torch.sbd_ref":
+            for child in ("davidson", "mult"):
+                sys.modules[f"{self.legacy_name}.{child}"] = import_module(
+                    f"{self.canonical_name}.{child}"
+                )
 
 
 class _CanonicalModuleFinder(abc.MetaPathFinder):
@@ -70,7 +76,7 @@ class _CanonicalModuleFinder(abc.MetaPathFinder):
             return None
         return util.spec_from_loader(
             fullname,
-            _CanonicalModuleLoader(canonical_name),
+            _CanonicalModuleLoader(canonical_name, fullname),
             is_package=canonical_spec.submodule_search_locations is not None,
         )
 

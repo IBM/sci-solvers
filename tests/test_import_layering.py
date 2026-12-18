@@ -147,3 +147,17 @@ def test_legacy_torch_sci_submodules_are_canonical_modules() -> None:
     canonical = importlib.import_module("sci_solvers.torch.impl.qiskit_adapter")
     legacy = importlib.import_module("torch_sci_solver.torch_impl.qiskit_adapter")
     assert legacy is canonical
+
+
+def test_legacy_sbd_ref_exports_survive_deep_imports() -> None:
+    """Legacy SBD reference submodules do not shadow their callable package exports."""
+    sbd_ref = importlib.import_module("torch_sci_solver.sbd_ref")
+    assert importlib.import_module("torch_sci_solver.sbd_ref.mult") is importlib.import_module(
+        "sci_solvers.torch.sbd_ref.mult"
+    )
+    assert callable(sbd_ref.mult)
+
+    assert importlib.import_module("torch_sci_solver.sbd_ref.davidson") is importlib.import_module(
+        "sci_solvers.torch.sbd_ref.davidson"
+    )
+    assert callable(sbd_ref.davidson)
