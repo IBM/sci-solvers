@@ -95,7 +95,7 @@ def _s2_matvec(
 
 
 def compute_spin_square(sci_state: Any) -> tuple[float, float]:
-    """Return ``(⟨S²⟩, 2S+1)`` of a ``qiskit_addon_sqd.fermion.SCIState``."""
+    """Return ``(⟨S²⟩, 2S+1)`` of a ``qiskit_sqd.fermion.SCIState``."""
     c = np.asarray(sci_state.amplitudes)
     n_a, n_b = sci_state.nelec
     s2c = _s2_matvec(c, sci_state.ci_strs_a, sci_state.ci_strs_b, n_a, n_b, sci_state.norb)

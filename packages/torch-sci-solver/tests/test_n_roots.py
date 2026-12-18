@@ -235,8 +235,8 @@ def test_bitstrings_num_block_exceeds_dimension():
     beta strings give a tiny N=16 CI space (M_a=M_b=4), reproducing the scenario where a
     memory-budget-sized ``davidson_block_size`` exceeds N.
     """
-    pytest.importorskip("qiskit_addon_sqd")
-    from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+    pytest.importorskip("qiskit_sqd")
+    from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
 
     shots = [
         "000000000100110111111111111111110110010101100111111110011000",
@@ -404,11 +404,11 @@ def test_pick_num_block_caps_at_ci_dimension():
 
 
 # ============================================================================
-# 7. TorchSCISolver with n_roots=2 on H4 full CI (needs pyscf + qiskit-addon-sqd)
+# 7. TorchSCISolver with n_roots=2 on H4 full CI (needs pyscf + qiskit-sqd)
 # ============================================================================
 
 pyscf = pytest.importorskip("pyscf")
-pytest.importorskip("qiskit_addon_sqd")
+pytest.importorskip("qiskit_sqd")
 
 from pyscf import ao2mo, fci, gto, scf  # noqa: E402
 

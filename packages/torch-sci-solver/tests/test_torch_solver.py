@@ -1,7 +1,7 @@
-"""End-to-end checks that the addon entry points match the qiskit-addon-sqd
+"""End-to-end checks that the addon entry points match the qiskit-sqd
 contract and reproduce the FCI ground state on a small molecule.
 
-These tests need ``pyscf`` and ``qiskit-addon-sqd`` (the ``[dev]`` extra).
+These tests need ``pyscf`` and ``qiskit-sqd`` (the ``[dev]`` extra).
 They run on CPU and finish in a couple of seconds.
 """
 
@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 
 pyscf = pytest.importorskip("pyscf")
-pytest.importorskip("qiskit_addon_sqd")
+pytest.importorskip("qiskit_sqd")
 
 from pyscf import ao2mo, fci, gto, scf  # noqa: E402
 from torch_sci_solver import (  # noqa: E402
@@ -131,7 +131,7 @@ def test_full_basis_reproduces_fci_on_h4_by_default():
     """Over a complete CI basis, the default solver must equal exact FCI.
 
     Regression guard: the public API defaults ``apply_ab_projection=False`` so
-    it returns the bare variational minimum, matching qiskit-addon-sqd's
+    it returns the bare variational minimum, matching qiskit-sqd's
     PySCF-based solver. If the projection ever leaks back into the default, the
     H4 energy drifts ~1e-4 above FCI and this test fails.
     """
@@ -179,7 +179,7 @@ def test_compute_full_rdm_spin_summed_rdm2_matches_sci_state_on_open_shell():
     approximately. An open-shell triplet (``n_a != n_b``) breaks it exactly.
     """
     from pyscf import ao2mo, gto, scf
-    from qiskit_addon_sqd.fermion import SCIState
+    from qiskit_sqd.fermion import SCIState
 
     mol = gto.M(
         atom="C 0 0 0; H 0 0.94 0.6; H 0 -0.94 0.6",

@@ -27,14 +27,14 @@ dependencies = ["torch>=2.3", "numpy>=1.24", "nvidia-ml-py>=12.0"]
 # PySCF reads the FCIDUMP and converts integrals; required for any
 # realistic chemistry run but not for the pure-torch kernels alone.
 pyscf = ["pyscf>=2.5"]
-# qiskit-addon-sqd is required for the SQD iteration loop
+# qiskit-sqd is required for the SQD iteration loop
 # (configuration recovery + bitstring-matrix -> ci_strs) and for the
 # solve_fermion / solve_sci_batch / make_torch_sci_solver integration API.
-sqd = ["qiskit-addon-sqd>=0.10"]
+sqd = ["qiskit-sqd>=1.0.0"]
 
 [dependency-groups]
-# Full development env: tests need both pyscf and qiskit-addon-sqd.
-dev = ["pyscf>=2.5", "qiskit-addon-sqd>=0.10", "pytest>=7"]
+# Full development env: tests need both pyscf and qiskit-sqd.
+dev = ["pyscf>=2.5", "qiskit-sqd>=1.0.0", "pytest>=7"]
 
 [project.urls]
 Documentation = "https://github.com/IBM/sci-solvers/tree/main/packages/torch-sci-solver"

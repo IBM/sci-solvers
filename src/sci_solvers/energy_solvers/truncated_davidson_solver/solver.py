@@ -27,7 +27,7 @@ import torch
 from loguru import logger
 from pyscf.fci import selected_ci
 from pyscf.fci.cistring import make_strings
-from qiskit_addon_sqd.fermion import SCIResult, SCIState
+from qiskit_sqd.fermion import SCIResult, SCIState
 
 from sci_solvers.eigen_states import EigenStates
 from sci_solvers.energy_calculation_base import (

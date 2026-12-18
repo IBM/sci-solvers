@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from pyscf.fci import selected_ci
 from pyscf.fci.cistring import make_strings
-from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
+from qiskit_sqd.fermion import diagonalize_fermionic_hamiltonian
 
 from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.energy_solvers.pyscf_solver import PySCFSolver

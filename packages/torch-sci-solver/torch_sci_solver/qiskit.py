@@ -1,16 +1,16 @@
 """A GPU-capable (PyTorch) selected-CI eigensolver for SQD workflows.
 
 This module provides two entry points, both designed as drop-in replacements
-for the corresponding functions in :mod:`qiskit_addon_sqd.fermion`:
+for the corresponding functions in :mod:`qiskit_sqd.fermion`:
 
 * :func:`solve_fermion` — the per-batch solver used inside a manual
   self-consistent configuration-recovery loop. Same call signature and return
-  shape as ``qiskit_addon_sqd.fermion.solve_fermion``.
+  shape as ``qiskit_sqd.fermion.solve_fermion``.
 
 * :func:`solve_sci_batch` — the ``sci_solver`` callback consumed by
-  ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``. Same call
+  ``qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian``. Same call
   signature and return type (``list[SCIResult]``) as
-  ``qiskit_addon_sqd.fermion.solve_sci_batch``.
+  ``qiskit_sqd.fermion.solve_sci_batch``.
 
 Both delegate to the vectorized PyTorch selected-CI engine in
 :mod:`torch_sci_solver`, which runs the matvec, Davidson diagonalization, and
@@ -37,7 +37,7 @@ from typing import cast
 
 import numpy as np
 import torch
-from qiskit_addon_sqd.fermion import SCIResult, SCIState
+from qiskit_sqd.fermion import SCIResult, SCIState
 from torch import Tensor
 
 from torch_sci_solver.sbd_ref.integrals import setup_integrals_from_pyscf_h1_eri
@@ -107,7 +107,7 @@ def _pair_mem_line(prefix: str) -> str:
 # These engine-construction knobs are forwarded to ``TorchSCISolver``; any
 # other keyword arguments passed to the entry points below are forwarded to
 # the per-call ``solver(...)`` invocation (e.g. ``max_davidson_iters``, ``tol``,
-# ``spin_penalty_lambda``). This mirrors how qiskit-addon-sqd forwards trailing
+# ``spin_penalty_lambda``). This mirrors how qiskit-sqd forwards trailing
 # kwargs, but the names are this engine's own -- nothing here routes to PySCF's
 # ``kernel_fixed_space``, and the pyscf-style ``max_cycle`` alias is rejected.
 _SOLVER_INIT_KEYS = frozenset({
@@ -171,12 +171,12 @@ def _as_ci_strs(
 
     Accepts either a 2D boolean bitstring matrix (as produced by Qiskit
     primitives) or a length-2 tuple of integer CI-string sequences, exactly
-    like ``qiskit_addon_sqd.fermion.solve_fermion``.
+    like ``qiskit_sqd.fermion.solve_fermion``.
     """
     if isinstance(bitstring_matrix, tuple):
         ci_a, ci_b = bitstring_matrix
     else:
-        from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+        from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
 
         ci_a, ci_b = bitstring_matrix_to_ci_strs(
             np.asarray(bitstring_matrix), open_shell=open_shell
@@ -222,7 +222,7 @@ def solve_fermion(
     r"""Approximate the ground state of a molecular Hamiltonian in a subspace.
 
     This is a drop-in replacement for
-    :func:`qiskit_addon_sqd.fermion.solve_fermion` backed by the PyTorch
+    :func:`qiskit_sqd.fermion.solve_fermion` backed by the PyTorch
     selected-CI engine. It projects the Hamiltonian onto the subspace spanned
     by the input configurations and diagonalizes it with a Davidson solver that
     runs on CPU or CUDA.
@@ -240,7 +240,7 @@ def solve_fermion(
             the basis. With ``mode="gdb"`` the two arrays are treated
             as **parallel length-N pair lists** (index ``i`` = pair ``i``).
             These are different contracts — passing per-spin-unique arrays to
-            ``mode="gdb"`` (as e.g. qiskit_addon_sqd's
+            ``mode="gdb"`` (as e.g. qiskit_sqd's
             ``bitstring_matrix_to_ci_strs`` would produce them) silently
             re-interprets them as diagonal pairs. For pair mode extract the
             α and β halves per row of your bit_array yourself and pass those
@@ -274,7 +274,7 @@ def solve_fermion(
 
         * ``energy`` — minimum energy found in the subspace.
         * ``sci_state`` — the approximate ground state as a
-          :class:`qiskit_addon_sqd.fermion.SCIState`.
+          :class:`qiskit_sqd.fermion.SCIState`.
         * ``occupancies`` — ``(occ_a, occ_b)`` average spin-up / spin-down
           orbital occupancies, in the order expected by
           ``recover_configurations``.
@@ -311,7 +311,7 @@ def solve_fermion(
 
     # The engine records ⟨S²⟩ of the converged eigenvector only when a spin
     # penalty was active. When no penalty was requested, report 0.0 to match
-    # the (energy, state, occ, spin_sq) shape of qiskit-addon-sqd.
+    # the (energy, state, occ, spin_sq) shape of qiskit-sqd.
     sci_spin_sq = solver.stats.get("spin_sq_final")
     spin_sq_out = 0.0 if sci_spin_sq is None else float(cast(float, sci_spin_sq))
 
@@ -331,9 +331,9 @@ def solve_sci_batch(
     r"""Diagonalize the Hamiltonian in a batch of subspaces.
 
     This is a drop-in replacement for
-    :func:`qiskit_addon_sqd.fermion.solve_sci_batch`, suitable as the
+    :func:`qiskit_sqd.fermion.solve_sci_batch`, suitable as the
     ``sci_solver`` argument of
-    :func:`qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian`. Each
+    :func:`qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian`. Each
     subspace is solved independently with the PyTorch Davidson engine.
 
     .. note::
@@ -360,7 +360,7 @@ def solve_sci_batch(
             diagonalization exactly as in :func:`solve_fermion`.
 
     Returns:
-        A list of :class:`qiskit_addon_sqd.fermion.SCIResult`, one per input
+        A list of :class:`qiskit_sqd.fermion.SCIResult`, one per input
         subspace.
     """
     init_kwargs, call_kwargs = _split_kwargs(kwargs)
@@ -400,7 +400,7 @@ def solve_fermion_from_bit_array_pairs(
 
     Pair-mode counterpart to :func:`solve_fermion`. The natural pair-mode
     input is a raw sampler output — one measurement row per (α, β) pair —
-    which qiskit-addon-sqd's ``diagonalize_fermionic_hamiltonian`` normally
+    which qiskit-sqd's ``diagonalize_fermionic_hamiltonian`` normally
     consumes by (a) postselecting rows to the target particle count,
     (b) subsampling to control the subspace size, then (c) deduplicating
     *independently per spin* and forming the Cartesian product for
@@ -421,7 +421,7 @@ def solve_fermion_from_bit_array_pairs(
             row per shot) or an already-unpacked 2D ``numpy.ndarray`` of
             bool. Row layout: α occupancies in the left half (bits
             ``0..norb-1``), β occupancies in the right half (bits
-            ``norb..2*norb-1``) — matches ``qiskit_addon_sqd``'s convention.
+            ``norb..2*norb-1``) — matches ``qiskit_sqd``'s convention.
         hcore, eri: One- and two-electron integrals (chemist convention),
             same as :func:`solve_fermion`.
         nelec: ``(n_α, n_β)`` — needed for both postselect (dropping rows
@@ -447,7 +447,7 @@ def solve_fermion_from_bit_array_pairs(
     Returns:
         The 4-tuple returned by :func:`solve_fermion` — ``(energy,
         sci_state, occupancies, spin_sq)``. The ``sci_state`` is a proper
-        :class:`qiskit_addon_sqd.fermion.SCIState` with 2D
+        :class:`qiskit_sqd.fermion.SCIState` with 2D
         ``(M_α_unique, M_β_unique)`` amplitudes (sparse — zeros at
         ``(α, β)`` positions that are not in the pair basis).
 
@@ -462,7 +462,7 @@ def solve_fermion_from_bit_array_pairs(
     rows = _as_bool_bitstring_matrix(bit_array_or_matrix, num_bits=2 * norb)
     n_a, n_b = int(nelec[0]), int(nelec[1])
 
-    # Bit layout — matches ``qiskit_addon_sqd.fermion.bitstring_matrix_to_ci_strs``:
+    # Bit layout — matches ``qiskit_sqd.fermion.bitstring_matrix_to_ci_strs``:
     #   * left half (columns 0..norb-1)      → β (spin-down)
     #   * right half (columns norb..2*norb-1) → α (spin-up)
     # And ``bitstring_matrix_to_integers`` packs each half MSB-first:
@@ -481,11 +481,11 @@ def solve_fermion_from_bit_array_pairs(
                 f"solve_fermion_from_bit_array_pairs: postselect dropped every "
                 f"row (nelec=({n_a}, {n_b}), norb={norb}). Every input row had "
                 f"the wrong α- or β-popcount. Check that the row layout follows "
-                f"qiskit_addon_sqd's convention (β in the left half, α in the "
+                f"qiskit_sqd's convention (β in the left half, α in the "
                 f"right half) and that ``nelec`` matches the sample. If the "
                 f"sample is from real quantum hardware and every row has "
                 f"noise-corrupted popcount, pre-process with "
-                f"``qiskit_addon_sqd.configuration_recovery.recover_configurations`` "
+                f"``qiskit_sqd.configuration_recovery.recover_configurations`` "
                 f"before calling this function."
             )
 
@@ -757,7 +757,7 @@ def diagonalize_fermionic_hamiltonian_pairs(
     **solver_kwargs,
 ):
     r"""Pair-mode analog of
-    :func:`qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian`.
+    :func:`qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian`.
 
     Same iterative recovery loop over a noisy ``bit_array`` — postselect
     on iteration 0 (no prior occupancies yet), ``recover_configurations``
@@ -777,7 +777,7 @@ def diagonalize_fermionic_hamiltonian_pairs(
 
     Args:
         one_body_tensor, two_body_tensor: Same integrals as
-            :func:`qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian`.
+            :func:`qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian`.
         bit_array: Qiskit ``BitArray`` of raw noisy measurement shots.
         samples_per_batch: Bitstrings drawn (with replacement) per batch.
             Ignored when ``use_full_recovered_pool=True``.
@@ -792,7 +792,7 @@ def diagonalize_fermionic_hamiltonian_pairs(
             keeps the full deduped set. Set only when a batch produces
             more pairs than Davidson can hold.
         energy_tol, occupancies_tol: Convergence thresholds (same
-            semantics as qiskit-addon-sqd).
+            semantics as qiskit-sqd).
         carryover_threshold: Amplitudes above this threshold are kept
             as carryover pairs for the next iteration.
         initial_occupancies: Optional ``(α, β)`` orbital-occupancy prior
@@ -804,7 +804,7 @@ def diagonalize_fermionic_hamiltonian_pairs(
             ``mode="gdb"``). If ``None``, one is constructed
             from ``solver_kwargs``.
         callback: Optional callable invoked with per-iteration
-            ``list[SCIResult]`` (mirrors the qiskit-addon-sqd hook).
+            ``list[SCIResult]`` (mirrors the qiskit-sqd hook).
         use_full_recovered_pool: If True (default False), skip the
             ``subsample`` step entirely and diagonalize the *whole*
             recovered bitstring array as one batch per iteration.
@@ -828,11 +828,11 @@ def diagonalize_fermionic_hamiltonian_pairs(
     Returns:
         The lowest-energy ``SCIResult`` seen across all iterations —
         matching the return contract of
-        :func:`qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian`.
+        :func:`qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian`.
     """
-    from qiskit_addon_sqd.configuration_recovery import recover_configurations
-    from qiskit_addon_sqd.counts import bit_array_to_arrays
-    from qiskit_addon_sqd.subsampling import postselect_by_hamming_right_and_left, subsample
+    from qiskit_sqd.configuration_recovery import recover_configurations
+    from qiskit_sqd.counts import bit_array_to_arrays
+    from qiskit_sqd.subsampling import postselect_by_hamming_right_and_left, subsample
 
     rng = np.random.default_rng(seed)
     n_a, n_b = int(nelec[0]), int(nelec[1])
@@ -1132,7 +1132,7 @@ def make_torch_sci_solver(**kwargs) -> TorchSCISolver:
 
     .. note::
 
-       For drop-in compatibility with ``qiskit_addon_sqd.fermion``, this
+       For drop-in compatibility with ``qiskit_sqd.fermion``, this
        factory defaults ``apply_ab_projection=False``, so the solver returns
        the bare variational minimum in the subspace (matching PySCF's
        selected-CI, and reproducing FCI exactly on a complete basis). The
@@ -1148,7 +1148,7 @@ def make_torch_sci_solver(**kwargs) -> TorchSCISolver:
     if "apply_ab_projection" not in kwargs:
         warnings.warn(
             "make_torch_sci_solver() defaults apply_ab_projection=False for "
-            "qiskit_addon_sqd drop-in behaviour, while TorchSCISolver's native "
+            "qiskit_sqd drop-in behaviour, while TorchSCISolver's native "
             "default is True. Pass apply_ab_projection explicitly to silence this "
             "warning and make the choice visible.",
             UserWarning,

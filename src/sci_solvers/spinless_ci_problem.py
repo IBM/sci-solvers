@@ -194,7 +194,7 @@ def _hij_spinless(det_a: int, det_b: int, n_spinorb: int, I0, I1, I2):
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class SpinlessSCIState:
-    """Spinless analog of ``qiskit_addon_sqd.fermion.SCIState``.
+    """Spinless analog of ``qiskit_sqd.fermion.SCIState``.
 
     ``SCIState`` requires ``amplitudes.shape == (len(ci_strs_a), len(ci_strs_b))``
     -- a Cartesian alpha/beta product. A spinless basis is a single length-``N``

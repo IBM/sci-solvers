@@ -28,7 +28,7 @@ bitstring is in orbital order. LUCJ shots are already in orbital order.
 
 A bitstring of length ``2 * norb`` holds the beta occupations in its first ``norb``
 characters and the alpha occupations in the last ``norb``, the order
-``qiskit_addon_sqd.fermion.bitstring_matrix_to_ci_strs`` reads.
+``qiskit_sqd.fermion.bitstring_matrix_to_ci_strs`` reads.
 """
 
 __copyright__ = """

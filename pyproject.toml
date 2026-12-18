@@ -22,7 +22,7 @@ dependencies = [
     "pyscf>=2.5,!=2.15.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "psutil",
     "qiskit-addon-dice-solver",
-    "qiskit-addon-sqd>=0.10",
+    "qiskit-sqd>=1.0.0",
     "torch-sci-solver",
     "tqdm>=4.70.0",
 ]
@@ -212,7 +212,7 @@ module = [
     "pyscf.*",
     "h5py.*",
     "qiskit_addon_dice_solver.*",
-    "qiskit_addon_sqd.*",
+    "qiskit_sqd.*",
 ]
 ignore_missing_imports = true
 

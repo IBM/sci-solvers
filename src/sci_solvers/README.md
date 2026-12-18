@@ -6,7 +6,7 @@ This module contains physics-related functionality for quantum chemistry calcula
 
 The `EnergyCalculatorBase` provides an abstract interface for computing ground state energies
 
-Its method `sci_solver_callable` matches the signature of  `qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian`
+Its method `sci_solver_callable` matches the signature of  `qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian`
 (without additionaly optional args allowed).
 
 
@@ -56,10 +56,10 @@ for subsample_result in results:
 - Scales to 30M+ determinants
 - runs the binary and parses parts of its stdout; reference evaluation scripts would let us remove the hackier parsing
 
-### optional single function callable (matching qiskit-sqd-addon sci_solver signature)
+### optional single function callable (matching qiskit-sqd's sci_solver signature)
 
 Each concrete `EnergyCalculatorBase` subclass exposes `sci_solver_callable`, matching the
-`sci_solver` callable signature expected by `qiskit_addon_sqd.fermion`. Build one via the
+`sci_solver` callable signature expected by `qiskit_sqd.fermion`. Build one via the
 factory and grab the bound method:
 
 ```python

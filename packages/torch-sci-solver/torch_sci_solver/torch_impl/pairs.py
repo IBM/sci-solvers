@@ -84,7 +84,7 @@ def _pair_keys_from_uids(alpha_uid: Tensor, beta_uid: Tensor, m_beta: int) -> Te
 
 @dataclass(frozen=True)
 class PairSCIState:
-    """Pair-mode analog of ``qiskit_addon_sqd.fermion.SCIState``.
+    """Pair-mode analog of ``qiskit_sqd.fermion.SCIState``.
 
     ``SCIState`` requires ``amplitudes.shape == (len(ci_strs_a), len(ci_strs_b))``
     — the Cartesian product layout. Pair mode's basis is a length-N list of

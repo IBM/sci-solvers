@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from qiskit_addon_sqd.fermion import SCIResult
+from qiskit_sqd.fermion import SCIResult
 
 from sci_solvers.eigen_states import EigenStates, SCIResultWithConvergence
 
@@ -123,9 +123,9 @@ def test_pyscf_preserves_result_payload(n2_subspace):
 def test_pyscf_conversion_keeps_every_sciresult_field(monkeypatch):
     """The SCIResult -> SCIResultWithConvergence rebuild must carry every field through.
 
-    Driven by ``dataclasses.fields`` so it covers whatever the installed
-    qiskit-addon-sqd defines (rdm1/rdm2, and ``carryover`` from 0.14 on) without
-    passing ``carryover=`` to an older ``SCIResult`` that lacks the field.
+    Driven by ``dataclasses.fields`` so it covers every field the installed
+    ``qiskit-sqd`` defines (rdm1/rdm2, and ``carryover``) without
+    hand-maintaining the list.
     """
     import sci_solvers.energy_solvers.pyscf_solver as mod
 

@@ -161,8 +161,8 @@ def _load_integrals():
 
 
 def _build_anchor3_basis(L: int, n_a: int, n_b: int):
-    from qiskit_addon_sqd.configuration_recovery import recover_configurations
-    from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+    from qiskit_sqd.configuration_recovery import recover_configurations
+    from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
     from torch_sci_solver.shots import load_shots
 
     shots_p = _paths.shots_path("benzoic_acid")

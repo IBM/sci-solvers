@@ -1,7 +1,7 @@
 """
 Base class for sci_solver implementations.
 
-Defines the qiskit-addon-sqd compatible ``sci_solver_callable``
+Defines the qiskit-sqd compatible ``sci_solver_callable``
 interface that all solvers in this package implement. Each concrete
 subclass wraps a different diagonalizer (RIKEN's sbd binary,
 qiskit-addon-dice-solver, PySCF's selected_ci) and exposes a uniform
@@ -15,7 +15,7 @@ The single contract is::
 where ``ci_strs_batches`` is a list of ``(strs_a, strs_b)`` int64-array
 tuples — one batch per element — and the returned ``SCIResult.energy``
 values are ELECTRONIC (no nuclear repulsion). Adding ``e_nuc`` is the
-caller's responsibility, matching qiskit-addon-sqd's convention.
+caller's responsibility, matching qiskit-sqd's convention.
 
 Subclasses MAY accept additional optional keyword arguments beyond the
 protocol minimum (e.g. ``max_cycle``, ``symmetrize_spin``, ``spin_sq``);
@@ -36,7 +36,7 @@ from abc import ABC, abstractmethod
 from typing import Any, List, Tuple
 
 import numpy as np
-from qiskit_addon_sqd.fermion import SCIResult, bitstring_matrix_to_ci_strs
+from qiskit_sqd.fermion import SCIResult, bitstring_matrix_to_ci_strs
 
 from sci_solvers.eigen_states import EigenStates
 from sci_solvers.hamiltonian import HamiltonianData
@@ -352,7 +352,7 @@ class EnergyCalculatorBase(ABC):
 
         Note - to get from bitstrings into ci_strs you can use:
         ```
-        from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+        from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
         ci_strs = bitstring_matrix_to_ci_strs(bitstrings_to_use, open_shell=False) #or open_shell==True, depending on your case
         ```
 
@@ -467,7 +467,7 @@ class EnergyCalculatorBase(ABC):
 
         This is the multi-root primitive every concrete solver implements. It
         returns the lowest eigenpairs of each batch (one or more roots).
-        :meth:`sci_solver_callable` wraps this and hands qiskit-addon-sqd the
+        :meth:`sci_solver_callable` wraps this and hands qiskit-sqd the
         ground state per batch, so single-root callers never touch this method
         directly.
 
@@ -476,7 +476,7 @@ class EnergyCalculatorBase(ABC):
 
         Note - to get from bitstrings into ci_strs you can use:
         ```
-        from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+        from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
         ci_strs = bitstring_matrix_to_ci_strs(bitstrings_to_use, open_shell=False) #or open_shell==True, depending on your case
         ```
 
@@ -561,8 +561,8 @@ class EnergyCalculatorBase(ABC):
         """
         Diagonalize each batch's CI-string subspace, returning ground states.
 
-        The qiskit-addon-sqd entry point: matches the ``sci_solver`` signature
-        expected by ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``.
+        The qiskit-sqd entry point: matches the ``sci_solver`` signature
+        expected by ``qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian``.
         Thin wrapper over :meth:`sci_solver_callable_eigen_states` that keeps
         each batch's ground state (root 0) and discards the excited states,
         since the SQD recovery loop consumes only the ground state. To access
@@ -570,7 +570,7 @@ class EnergyCalculatorBase(ABC):
 
         Note - to get from bitstrings into ci_strs you can use:
         ```
-        from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+        from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
         ci_strs = bitstring_matrix_to_ci_strs(bitstrings_to_use, open_shell=False) #or open_shell==True, depending on your case
         ```
 

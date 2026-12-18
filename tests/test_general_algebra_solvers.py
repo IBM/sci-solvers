@@ -19,7 +19,7 @@ from itertools import combinations
 
 import numpy as np
 import pytest
-from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
+from qiskit_sqd.fermion import diagonalize_fermionic_hamiltonian
 
 from sci_solvers.eigen_problem import EigenProblem, SymmetrizedEigenProblem
 from sci_solvers.energy_calculation_base import EnergyCalculatorBase
