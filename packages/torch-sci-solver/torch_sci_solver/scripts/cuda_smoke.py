@@ -73,8 +73,8 @@ def _load_integrals(fcidump_path):
 
 def _build_anchor3_basis(L, n_a, n_b, shots_path):
     """Build anchor3 basis."""
-    from qiskit_addon_sqd.configuration_recovery import recover_configurations
-    from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+    from qiskit_sqd.configuration_recovery import recover_configurations
+    from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
 
     from torch_sci_solver.shots import load_shots
 

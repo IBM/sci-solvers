@@ -42,7 +42,7 @@ class TorchSCISolver(EnergyCalculatorBase):
     :class:`~sci_solvers.eigen_states.EigenStates` then holds ``states[0]``
     (ground state) through ``states[n_roots - 1]`` (highest solved root),
     ascending in energy — read excited states from ``states[1:]``. The
-    qiskit-addon-sqd recovery loop (driven via
+    qiskit-sqd recovery loop (driven via
     :meth:`~sci_solvers.energy_calculation_base.EnergyCalculatorBase.sci_solver_callable`)
     still consumes only the ground state, so raising ``n_roots`` is free for the
     hot loop and surfaces excited states only to callers that read them. This
@@ -189,7 +189,7 @@ class TorchSCISolver(EnergyCalculatorBase):
         """
         Diagonalize each batch via our homegrown torch_sci implementation.
 
-        Positional signature matches ``qiskit_addon_sqd.fermion.solve_sci_batch``
+        Positional signature matches ``qiskit_sqd.fermion.solve_sci_batch``
         (``ci_strings, one_body, two_body, norb, nelec`` plus ``spin_sq``); the
         remaining keyword knobs are this solver's own and are **not** PySCF's —
         the torch engine runs its own Davidson, nothing routes to

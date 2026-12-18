@@ -1,9 +1,9 @@
 """Adapter exposing this package's torch matvec + Davidson + RDM machinery
-as a ``sci_solver`` for ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``.
+as a ``sci_solver`` for ``qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian``.
 
 Why use this instead of the in-house ``sqd_loop``?
 
-The qiskit_addon_sqd loop provides several production features that the
+The qiskit_sqd loop provides several production features that the
 package's standalone ``sqd_loop`` doesn't (and shouldn't reinvent):
 
 - ``max_dim``        — basis-size cap per spin sector. The right primary
@@ -24,7 +24,7 @@ own.
 
 Typical use::
 
-    from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
+    from qiskit_sqd.fermion import diagonalize_fermionic_hamiltonian
     from torch_sci_solver.torch_impl.qiskit_adapter import make_torch_sci_solver
 
     solver = make_torch_sci_solver(device='cuda', chunk_size=2_000_000)
@@ -72,7 +72,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple,
 
 import numpy as np
 import torch
-from qiskit_addon_sqd.fermion import SCIResult, SCIState
+from qiskit_sqd.fermion import SCIResult, SCIState
 
 from torch_sci_solver.torch_impl.davidson import basis_init_vector_torch, davidson_torch
 from torch_sci_solver.torch_impl.determinants import _signed_int64
@@ -329,7 +329,7 @@ def _popcount64(arr: np.ndarray) -> np.ndarray:
 
     Standard bit-twiddling SWAR (SIMD-Within-A-Register). Works for non-
     negative int64 values, which is the FCI-string encoding produced by
-    qiskit-addon-sqd's ``bitstring_matrix_to_ci_strs``. Ported verbatim
+    qiskit-sqd's ``bitstring_matrix_to_ci_strs``. Ported verbatim
     from SBD's wrapper so behaviour matches bit-for-bit.
     """
     x = arr.astype(np.int64, copy=True)
@@ -2613,7 +2613,7 @@ class TorchSCISolver:
         ab_factorization: Literal["off", "cholesky"] = "off",
         ab_factorization_tol: float = 1e-10,
     ) -> None:
-        """Build a ``sci_solver`` callable matching the qiskit_addon_sqd contract.
+        """Build a ``sci_solver`` callable matching the qiskit_sqd contract.
 
         Args:
             device:           torch device for the diag (typically 'cuda').
@@ -2779,13 +2779,13 @@ class TorchSCISolver:
                               need that instead).
 
         Returns:
-            A callable matching ``qiskit_addon_sqd.fermion.solve_sci_batch``::
+            A callable matching ``qiskit_sqd.fermion.solve_sci_batch``::
 
                 sci_solver(ci_strings, one_body, two_body, norb, nelec, *,
                               spin_sq=None, **kwargs) -> list[SCIResult]
 
             suitable as the ``sci_solver=...`` argument of
-            ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``.
+            ``qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian``.
 
             Notes on the kwargs surface:
               - ``spin_sq=None`` (default) — no penalty. Bit-identical to the
@@ -2861,8 +2861,8 @@ class TorchSCISolver:
                               measurement bitstrings — instead of blowing them up
                               through the product.
 
-                              **GDB is not a drop-in for qiskit_addon_sqd's outer loop.**
-                              ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``
+                              **GDB is not a drop-in for qiskit_sqd's outer loop.**
+                              ``qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian``
                               dedups its bitstring matrix independently per spin
                               (via ``bitstring_matrix_to_ci_strs``) and passes
                               the resulting per-spin-unique arrays to the
@@ -3435,7 +3435,7 @@ class TorchSCISolver:
         self.stats = {
             "n_calls": 0,
             "n_subspaces": 0,
-            "t_recovery_gap": 0.0,  # CPU; qiskit_addon_sqd's recovery + bookkeeping
+            "t_recovery_gap": 0.0,  # CPU; qiskit_sqd's recovery + bookkeeping
             "t_integrals_build": 0.0,  # one-time, after first call this is ~0
             "t_seed": 0.0,  # connected-seed reorder (0 if seed_strategy='smallest_int')
             "t_setup": 0.0,  # helpers + hii + W per subspace
@@ -8131,7 +8131,7 @@ class TorchSCISolver:
         call_spin_lambda = davidson["call_spin_lambda"]
 
         t_call_start = _time.perf_counter()
-        # Recovery gap = time since last sci_solver call (= qiskit_addon_sqd's
+        # Recovery gap = time since last sci_solver call (= qiskit_sqd's
         # recovery + outer-loop bookkeeping). For the first call this is 0.
         if self._last_exit is not None:
             gap = t_call_start - self._last_exit
@@ -8635,7 +8635,7 @@ class TorchSCISolver:
             )
 
         # Dedup matches SBD's LoadAlphaDets → sort_bitarray → std::unique
-        # behaviour. qiskit_addon_sqd's bitstring_matrix_to_ci_strs
+        # behaviour. qiskit_sqd's bitstring_matrix_to_ci_strs
         # deduplicates the input bitstrings BEFORE recovery, but
         # recover_configurations can probabilistically bit-flip two
         # different noisy bitstrings to the same recovered CI string.
@@ -9429,7 +9429,7 @@ class TorchSCISolver:
             hii_for_davidson = hii + _lam * (_S2_op.diagonal().real - _target)
 
         # When the basis is αβ-symmetric (the SBD-style ``bdet = adet``
-        # construction used by qiskit_addon_sqd's ``symmetrize_spin=True``
+        # construction used by qiskit_sqd's ``symmetrize_spin=True``
         # path), build a projection onto the αβ-swap-symmetric subspace
         # and feed it to Davidson. Without this, accumulated round-off
         # in the chunked matvec lets the antisymmetric (triplet) sector
@@ -11473,7 +11473,7 @@ class TorchSCISolver:
             # with parallel length-N ci_strs_a / ci_strs_b arrays — the pair-
             # native form. A previous version of this code allocated an
             # ``(M_α_unique, M_β_unique)`` sparse 2D matrix to be
-            # bit-shape-compatible with qiskit_addon_sqd.fermion.SCIState (so
+            # bit-shape-compatible with qiskit_sqd.fermion.SCIState (so
             # ``diagonalize_fermionic_hamiltonian``'s carryover step could
             # unpack ``.shape[1]``). At large scale
             # (``M_α_unique ≈ M_β_unique ≈ 200k``) that allocation is 320 GB

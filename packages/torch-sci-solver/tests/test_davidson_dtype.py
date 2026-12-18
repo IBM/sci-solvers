@@ -31,7 +31,7 @@ import pytest
 import torch
 
 pytest.importorskip("pyscf")
-pytest.importorskip("qiskit_addon_sqd")
+pytest.importorskip("qiskit_sqd")
 
 from pyscf.fci import cistring  # noqa: E402
 from test_init_vectors import (  # noqa: E402

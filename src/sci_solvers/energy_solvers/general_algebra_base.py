@@ -35,7 +35,7 @@ from typing import Any, List, Tuple
 
 import numpy as np
 import torch
-from qiskit_addon_sqd.fermion import SCIResult, SCIState
+from qiskit_sqd.fermion import SCIResult, SCIState
 
 from sci_solvers.eigen_problem import (
     EigenProblem,
@@ -922,7 +922,7 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
 
         When ``compute_rdm2`` is ``True`` the spin-summed 2-RDM is also built and
         the energy is recomputed from the RDMs as ``<dm1, h> + 1/2 <dm2, eri>``,
-        matching ``qiskit_addon_sqd.fermion.solve_sci``. When ``False`` the
+        matching ``qiskit_sqd.fermion.solve_sci``. When ``False`` the
         adapter's eigenvalue is used and ``rdm2`` is left ``None``.
 
         The real branch builds the RDMs with PySCF's ``selected_ci``, which needs

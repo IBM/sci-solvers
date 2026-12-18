@@ -2,7 +2,7 @@
 
 Verifies that:
 1. ``solve_sci_batch_multiroot`` with ``n_roots=1`` produces the same ground-state
-   energy as ``qiskit_addon_sqd.fermion.solve_sci_batch`` (the qiskit path used by
+   energy as ``qiskit_sqd.fermion.solve_sci_batch`` (the qiskit path used by
    ``PySCFSolver`` when ``n_roots=1``).
 2. ``solve_sci_batch_multiroot`` with ``n_roots > 1`` returns a spectrum that matches
    PySCF's ``kernel_fixed_space`` reference (the same call, just with ``nroots`` passed
@@ -33,7 +33,7 @@ from itertools import combinations
 import numpy as np
 import pytest
 from pyscf.fci import selected_ci as pyscf_selected_ci
-from qiskit_addon_sqd.fermion import solve_sci_batch
+from qiskit_sqd.fermion import solve_sci_batch
 
 from sci_solvers.eigen_states import EigenStates
 from sci_solvers.energy_solvers.pyscf_solver import PySCFSolver, solve_sci_batch_multiroot

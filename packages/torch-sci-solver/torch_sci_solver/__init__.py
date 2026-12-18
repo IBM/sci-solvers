@@ -6,14 +6,14 @@ depends only on ``torch`` and ``numpy``.
 
 The optional integration with the SQD configuration-recovery loop
 (``solve_fermion``, ``solve_sci_batch``, ``make_torch_sci_solver``) mirrors the
-API of :mod:`qiskit_addon_sqd.fermion` and requires the ``sqd`` extra. These
+API of :mod:`qiskit_sqd.fermion` and requires the ``sqd`` extra. These
 symbols are imported lazily, so ``import torch_sci_solver`` stays light and does
-not pull in ``qiskit-addon-sqd``:
+not pull in ``qiskit-sqd``:
 
 .. code-block:: python
 
     from torch_sci_solver import make_torch_sci_solver
-    from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
+    from qiskit_sqd.fermion import diagonalize_fermionic_hamiltonian
 
     solver = make_torch_sci_solver(device="cuda")  # auto-selects Triton on GPU
     result = diagonalize_fermionic_hamiltonian(
@@ -32,7 +32,7 @@ SPDX-License-Identifier: Apache-2.0
 
 __version__ = "0.8.0"
 
-# Lazily forwarded from the optional qiskit-addon-sqd integration module so the
+# Lazily forwarded from the optional qiskit-sqd integration module so the
 # base package imports without the ``sqd`` extra installed.
 _LAZY_EXPORTS = frozenset({
     "make_torch_sci_solver",

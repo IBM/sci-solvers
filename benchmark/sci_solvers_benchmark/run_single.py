@@ -47,7 +47,7 @@ from typing import Any
 
 import numpy as np
 from jsonargparse import CLI
-from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
 
 from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData

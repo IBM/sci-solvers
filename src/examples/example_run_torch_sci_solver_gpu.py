@@ -9,7 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 
 from functools import partial
 
-from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
+from qiskit_sqd.fermion import diagonalize_fermionic_hamiltonian
 from torch_sci_solver._paths import (
     fcidump_path,
     shots_path,

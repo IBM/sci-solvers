@@ -830,7 +830,7 @@ def test_serial_spin_sq_operator_norb70_matches_dense() -> None:
 
 def test_adapter_norb70_serial_penalty_matches_tiled_and_dense() -> None:
     """Serial and ``(P, 1)`` tiled spin_sq penalties agree with a dense oracle."""
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     if not (dist.is_available() and dist.is_gloo_available()):
         pytest.skip("torch.distributed with the gloo backend is required")
     from torch_sci_solver.torch_impl.qiskit_adapter import make_torch_sci_solver
@@ -911,7 +911,7 @@ def test_adapter_norb70_serial_penalty_matches_tiled_and_dense() -> None:
 
 def test_adapter_norb70_matches_scalar_reference() -> None:
     """The TPB solver energy equals a dense scalar-reference diagonalization."""
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     from torch_sci_solver import solve_sci_batch
 
     h1, eri = _norb70_integrals()
@@ -1419,7 +1419,7 @@ def test_wide_pair_warm_start_and_init_vectors(complex_integrals: bool) -> None:
     non-superset extension raises, and an ``init_vectors`` entry laid out in a
     reversed caller order (limb rows) seeds the exact cold eigenvector.
     """
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     from torch_sci_solver.torch_impl.qiskit_adapter import make_torch_sci_solver
 
     h1, eri, pairs_a, pairs_b = _wide_gdb_system()

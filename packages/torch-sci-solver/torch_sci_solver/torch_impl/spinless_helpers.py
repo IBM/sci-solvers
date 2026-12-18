@@ -67,7 +67,7 @@ def _chunk_dets(n_per_det: int, kind: str, budget_bytes: int) -> int:
 
 @dataclass(frozen=True)
 class SpinlessSCIState:
-    """Spinless analog of ``qiskit_addon_sqd.fermion.SCIState``.
+    """Spinless analog of ``qiskit_sqd.fermion.SCIState``.
 
     ``SCIState`` requires ``amplitudes.shape == (len(ci_strs_a), len(ci_strs_b))``
     -- a Cartesian alpha/beta product. A spinless basis is a single length-N

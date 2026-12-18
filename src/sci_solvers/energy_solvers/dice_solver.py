@@ -375,7 +375,7 @@ class DICESolver(EnergyCalculatorBase):
         **kwargs: Any,
     ) -> List[EigenStates]:
         """
-        Matches :func:`qiskit_addon_sqd.fermion.solve_sci_batch` signature.
+        Matches :func:`qiskit_sqd.fermion.solve_sci_batch` signature.
 
         Run HCI on each batch via DICE.
 

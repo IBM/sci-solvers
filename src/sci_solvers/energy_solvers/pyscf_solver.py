@@ -6,7 +6,7 @@ convergence signal surfaced on every result and multi-root support.
 
 Single-root path (``n_roots == 1``)
 -------------------------------------
-Calls ``qiskit_addon_sqd.fermion.solve_sci`` per batch via
+Calls ``qiskit_sqd.fermion.solve_sci`` per batch via
 :meth:`PySCFSolver._solve_one_with_convergence`, which monkey-patches
 ``SelectedCI`` to capture the Davidson ``converged`` flag that
 ``solve_sci`` would otherwise discard. Returns
@@ -15,7 +15,7 @@ can check ``result.state``.
 
 Multi-root path (``n_roots > 1``)
 ------------------------------------
-``qiskit_addon_sqd`` cannot be used because its ``solve_sci`` is
+``qiskit_sqd`` cannot be used because its ``solve_sci`` is
 hard-wired for a single root.  The module-level
 :func:`solve_sci_batch_multiroot` helper calls ``kernel_fixed_space``
 directly with ``nroots > 1``, iterates over the returned list of CI
@@ -41,7 +41,7 @@ from typing import Any, List, Tuple, cast
 import numpy as np
 from pyscf import fci
 from pyscf.fci.selected_ci import cre_des_linkstr, des_des_linkstr
-from qiskit_addon_sqd.fermion import SCIState, solve_sci
+from qiskit_sqd.fermion import SCIState, solve_sci
 
 from sci_solvers.eigen_states import EigenStates, SCIResultWithConvergence
 from sci_solvers.energy_calculation_base import (
@@ -96,7 +96,7 @@ def solve_sci_batch_multiroot(
     one :class:`~sci_solvers.eigen_states.SCIResultWithConvergence` per root.
 
     Energy is always recomputed from the 1- and 2-RDMs (matching
-    ``qiskit_addon_sqd.fermion.solve_sci``), because the raw Davidson
+    ``qiskit_sqd.fermion.solve_sci``), because the raw Davidson
     eigenvalue is unreliable when ``fix_spin_`` is active — it includes the
     spin-penalty shift and is not the true Hamiltonian energy.
 
@@ -416,7 +416,7 @@ class PySCFSolver(EnergyCalculatorBase):
         ci_strs_batches = cast(List[Tuple[np.ndarray, np.ndarray]], ci_strs_batches)
 
         if self.nroots == 1:
-            # Single-root path goes through qiskit-addon-sqd's solve_sci, which
+            # Single-root path goes through qiskit-sqd's solve_sci, which
             # splats kwargs into kernel_fixed_space, so translate to PySCF's own
             # max_space here (nroots == 1 makes the widening zero, but route it
             # through the shared helper so the validation still applies).
@@ -552,8 +552,8 @@ class PySCFSolver(EnergyCalculatorBase):
             )
 
         # SCIResult is frozen, so rebuild rather than mutate. Copy every field
-        # through as-is (rdm1/rdm2, and `carryover` on qiskit-addon-sqd >= 0.14),
-        # so a field upstream adds is not silently dropped by a hand-kept list.
+        # through as-is (rdm1/rdm2, and `carryover`), so a field upstream adds
+        # is not silently dropped by a hand-kept list.
         return SCIResultWithConvergence(
             **{f.name: getattr(sci_result, f.name) for f in fields(sci_result)},
             state=state,
