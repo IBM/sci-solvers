@@ -496,7 +496,7 @@ def test_full_rdm_request_takes_the_route() -> None:
 def test_route_decision_is_logged(caplog) -> None:
     """The INFO log names the route taken, or the flat fallback reason."""
     h, e, strs, nmo, nelec = _small_collinear_problem()
-    caplog.set_level(logging.INFO, logger="torch_sci_solver.torch_impl.qiskit_adapter")
+    caplog.set_level(logging.INFO, logger="sci_solvers.torch.impl.qiskit_adapter")
 
     routed, _ = _solver_with_init_spy("auto")
     result = routed([strs], h, e, nmo, nelec)[0].states[0]
@@ -521,7 +521,7 @@ def test_spin_flip_fallback_is_logged(caplog) -> None:
     e_bad[4, 0, 5, 1] = v
     e_bad[1, 5, 0, 4] = v
     e_bad[5, 1, 4, 0] = v
-    caplog.set_level(logging.INFO, logger="torch_sci_solver.torch_impl.qiskit_adapter")
+    caplog.set_level(logging.INFO, logger="sci_solvers.torch.impl.qiskit_adapter")
 
     solver, _ = _solver_with_init_spy("auto")
     result = solver([strs], h, e_bad, nmo, nelec)[0].states[0]
