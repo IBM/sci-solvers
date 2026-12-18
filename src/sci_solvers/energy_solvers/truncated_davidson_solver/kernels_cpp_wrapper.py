@@ -48,8 +48,10 @@ except ImportError as exc:
         "compile) -- the install still succeeds because the default numba "
         "backend needs no compiler.\n"
         "To enable the C++ backend, ensure a C++ compiler (g++/clang++) is on "
-        "PATH and rebuild:\n"
+        "PATH (on macOS also `brew install libomp` for OpenMP) and rebuild. In a clone:\n"
         "    uv pip install -e . --reinstall-package sci_solvers\n"
+        "  or, from PyPI (the wheel contains no compiled code; this builds the sdist):\n"
+        "    pip install --no-binary sci-solvers --force-reinstall --no-deps sci-solvers\n"
         "  (set CXX=... to pick a specific compiler). Or simply use the default "
         "backend='numba', which is equivalent in results."
     ) from exc

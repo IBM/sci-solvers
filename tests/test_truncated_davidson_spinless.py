@@ -150,7 +150,10 @@ def test_spinless_full_canonical_matches_dense_oracle(nroots):
 
 def test_spinless_cpp_backend_matches_dense_oracle():
     """The C++ kernels solve the complex spinless embedding like the dense oracle."""
-    pytest.importorskip("sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper")
+    pytest.importorskip(
+        "sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper",
+        exc_type=ImportError,
+    )
     nmo, n_particles, nroots = 6, 3, 2
     hcore, eri = _random_complex_hermitian_spinorbital_integrals(nmo, seed=30)
     strs = _canonical_strings(nmo, n_particles)
@@ -356,7 +359,8 @@ def test_collinear_solver_matches_dense_on_every_backend(backend):
     """Collinear flat solves agree with the dense flat operator on all backends."""
     if backend == "cpp":
         pytest.importorskip(
-            "sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper"
+            "sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper",
+            exc_type=ImportError,
         )
     n_half, n_up, n_down, nroots, seed = 3, 2, 1, 3, 1
     hcore, eri, hcore_so, eri_so, strs_a, strs_b, flat = _collinear_flat_problem(

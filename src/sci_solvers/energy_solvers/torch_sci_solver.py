@@ -1,7 +1,7 @@
 """
-torch_sci_solver-based sci_solver implementation.
+sci_solvers.torch-based sci_solver implementation.
 
-Wraps ``torch_sci_solver``'s matvec + Davidson + RDM stack (via
+Wraps ``sci_solvers.torch``'s matvec + Davidson + RDM stack (via
 ``make_torch_sci_solver``) in this package's :class:`EnergyCalculatorBase`
 contract. Runs on GPU by default (``device="cuda"``) and falls back to CPU;
 suited to large active spaces where the torch batched matvec is fastest.
@@ -18,7 +18,7 @@ SPDX-License-Identifier: Apache-2.0
 
 import os
 from dataclasses import replace
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
@@ -47,7 +47,7 @@ class TorchSCISolver(EnergyCalculatorBase):
     still consumes only the ground state, so raising ``n_roots`` is free for the
     hot loop and surfaces excited states only to callers that read them. This
     mirrors the general-algebra solvers' ``nroots`` (named ``n_roots`` here to
-    match the underlying ``torch_sci_solver`` package).
+    match the underlying ``sci_solvers.torch`` package).
     """
 
     complex_capable = True  # dtype=torch.complex128 opt-in; see __init__'s dtype arg
@@ -97,7 +97,7 @@ class TorchSCISolver(EnergyCalculatorBase):
                 its real default raises rather than silently dropping the
                 imaginary part. The underlying engine selects the supported
                 arithmetic for the dtype, basis and device; see
-                ``torch_sci_solver.torch_impl.qiskit_adapter.TorchSCISolver``'s
+                ``sci_solvers.torch.impl.qiskit_adapter.TorchSCISolver``'s
                 ``matvec_impl`` docs.
             davidson_block_size: Davidson subspace size — vectors accumulated
                 before a restart (default ``20``). Total matvec work is roughly
@@ -126,7 +126,7 @@ class TorchSCISolver(EnergyCalculatorBase):
                 states from ``states[1:]``. Must not exceed
                 ``davidson_block_size`` (auto-tuned when that is ``None``).
         """
-        from torch_sci_solver.torch_impl.qiskit_adapter import make_torch_sci_solver
+        from sci_solvers.torch.impl.qiskit_adapter import make_torch_sci_solver
 
         # Backwards-compatible alias: older callers spell the full-RDM request
         # ``compute_rdm2``. Translate it to the engine's ``compute_full_rdm``
@@ -252,7 +252,7 @@ class TorchSCISolver(EnergyCalculatorBase):
                 :meth:`last_call_subspace_stats` (TPB and GDB). Raises ``ValueError``
                 on a length mismatch or together with ``probe_state``.
             **kwargs: Additional kwargs forwarded to the underlying
-                ``torch_sci_solver`` engine — e.g. ``tol`` (per-call Davidson
+                ``sci_solvers.torch`` engine — e.g. ``tol`` (per-call Davidson
                 residual threshold, overriding ``davidson_tolerance``),
                 ``spin_penalty_lambda``.
 
@@ -329,7 +329,7 @@ class TorchSCISolver(EnergyCalculatorBase):
         # an earlier call's.
         self._last_call_log_entry = None
         self._last_probe_states = None
-        log_len = len(self._solver.stats.get("per_call_log", []))
+        log_len = len(cast(list[Any], self._solver.stats.get("per_call_log", [])))
         ans = self._solver(
             ci_strings=ci_strs_batches,
             one_body_tensor=hcore,
@@ -346,7 +346,11 @@ class TorchSCISolver(EnergyCalculatorBase):
         # list is a side channel, so keep the result list as ``ans``.
         if isinstance(ans, tuple) and len(ans) == 2:
             ans, self._last_probe_states = ans
-        log = self._solver.stats.get("per_call_log", [])
+        # The torch engine is intentionally treated as an untyped implementation
+        # boundary; after unpacking its optional warm-start side channel, results
+        # are a mutable sequence of EigenStates-like values.
+        ans = cast(list[Any], ans)
+        log = cast(list[Any], self._solver.stats.get("per_call_log", []))
         if len(log) > log_len:
             self._last_call_log_entry = log[-1]
         # Convergence check: inspect the ground-state root (states[0]) of each
@@ -369,7 +373,7 @@ class TorchSCISolver(EnergyCalculatorBase):
     def config(self) -> dict[str, Any]:
         """JSON-friendly requested/resolved engine configuration.
 
-        Delegates to the underlying ``torch_sci_solver`` engine so workflows do
+        Delegates to the underlying ``sci_solvers.torch`` engine so workflows do
         not need to reach into ``self._solver`` for the mode, device, dtype,
         distributed launch config or ``gdb_kwargs``.
         """

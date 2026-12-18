@@ -42,8 +42,8 @@ jobs:
         with:
           enable-cache: true
       - name: Install
-        run: uv sync --extra cpu --extra benchmark
+        run: uv sync --extra cpu --group benchmark
       - name: mypy
-        run: uv run --extra cpu --extra benchmark mypy
+        run: uv run --extra cpu --group benchmark mypy
       - name: Tests
-        run: uv run --extra cpu --extra benchmark pytest -m "not slow" -n auto -v --durations=15
+        run: uv run --extra cpu --group benchmark pytest -m "not slow" -n auto -v --durations=15

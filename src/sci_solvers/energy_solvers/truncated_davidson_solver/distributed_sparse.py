@@ -1,7 +1,7 @@
 """Distributed sparse state-vector support for the truncated Davidson torch backend.
 
 The global flat determinant index ``[0, dim)`` is partitioned contiguously with
-torch-sci's :func:`~torch_sci_solver.torch_impl.distributed_davidson.partition_vector`;
+torch-sci's :func:`~sci_solvers.torch.impl.distributed_davidson.partition_vector`;
 every rank stores only keys in its ``[start, stop)`` block. Keys stay global and
 sorted, so the per-rank sparse vectors use the same compact representation as
 the single-process solver.
@@ -37,8 +37,9 @@ from pathlib import Path
 
 import torch
 import torch.distributed as ptdist
-from torch_sci_solver.torch_impl.distributed_davidson import GlobalSum, partition_vector
-from torch_sci_solver.torch_impl.distributed_solver import (
+
+from sci_solvers.torch.impl.distributed_davidson import GlobalSum, partition_vector
+from sci_solvers.torch.impl.distributed_solver import (
     _rank_device,
     parse_distributed_config,
 )

@@ -4,7 +4,7 @@ Our native PyTorch/Triton solver supports CPU, CUDA, Apple MPS and distributed
 solving, with TPB, GDB and spinless bases. Start with the
 [feature examples](../../packages/torch-sci-solver/README.md). The
 [wrapper API](../api/sci_solvers/energy_solvers/torch_sci_solver.md) and
-[engine API](../api/torch_sci_solver/torch_impl/qiskit_adapter.md) document the
+[engine API](../api/sci_solvers/torch/impl/qiskit_adapter.md) document the
 complete signatures and types.
 
 ## Usage
@@ -59,7 +59,7 @@ one ground-state result per batch; energies are electronic.
 For GDB, preserve the original pairing. `bitstring_matrix_to_ci_strs` and
 `compute_energy(bitstring_matrix_batches=...)` produce independent spin sets for
 TPB. For a GDB SQD loop, use
-`torch_sci_solver.diagonalize_fermionic_hamiltonian_pairs`.
+`sci_solvers.torch.diagonalize_fermionic_hamiltonian_pairs`.
 
 TPB amplitudes have shape `(n_alpha_strings, n_beta_strings)`; GDB and spinless
 amplitudes are flat. Integer strings wider than 64 bits use multiple 64-bit limbs.
@@ -166,14 +166,14 @@ explicit distributed tile spec still fall back to the flat engine.
 The decision is no longer silent: every solve logs one INFO line per subspace naming
 either the pair route or the flat fallback reason, and each routed
 `SCIResult` carries `spinless_collinear_pair=True` (`False` on the flat path). The line
-goes to the `torch_sci_solver.torch_impl.qiskit_adapter` stdlib logger (rank 0 in a
+goes to the `sci_solvers.torch.impl.qiskit_adapter` stdlib logger (rank 0 in a
 distributed solve), so enable INFO logging on that logger to see it; the result flag is
 always available. The occupancy diagonal is chunked over determinants, so its memory no
 longer scales with the basis size; the full-RDM tensor sizes (`nmo**4` and the
 connected-set `B`) are unchanged. An internal per-process override
 (`solver._spinless_collinear = "off"`, used by the tests and the A/B benchmark) forces
 the flat path; it is not part of the public API. The bridge lives in
-`torch_sci_solver.torch_impl.spinless_pair_bridge`.
+`sci_solvers.torch.impl.spinless_pair_bridge`.
 
 ## Warm start from a previous state (`init_vectors`)
 

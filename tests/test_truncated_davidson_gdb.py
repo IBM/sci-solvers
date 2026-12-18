@@ -35,6 +35,7 @@ def _require_cpp(backend: str) -> None:
         pytest.importorskip(
             "sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper",
             reason="C++ kernel extension not built (run `uv sync` / `uv pip install -e .`)",
+            exc_type=ImportError,
         )
 
 

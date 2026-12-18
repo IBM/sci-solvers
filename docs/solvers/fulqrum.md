@@ -25,6 +25,21 @@ CXX="$PWD/scripts/energy_solvers/clang_omp.sh" uv sync --extra fulqrum
 Apple's Command Line Tools are required. If reinstalling a build made without the
 wrapper, add `--reinstall-package fulqrum --no-cache`.
 
+With pip on macOS (from PyPI): first activate the virtual environment you install
+`sci-solvers` into (for example `source .venv/bin/activate`; this is not needed with uv, which
+uses the clone's `.venv` itself), because the wrapper runs the environment's `python` from
+`PATH` to find `torch`. fulqrum builds without build
+isolation, so `cython` must be installed first, and the wrapper script comes from a clone of
+this repository:
+
+```console
+pip install sci-solvers cython
+CXX=/path/to/sci-solvers/scripts/energy_solvers/clang_omp.sh \
+    pip install --no-build-isolation "sci-solvers[fulqrum]"
+```
+
+On Linux the system GCC is enough: `pip install "sci-solvers[fulqrum]"`.
+
 ## Usage
 
 ```python

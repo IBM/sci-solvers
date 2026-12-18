@@ -18,7 +18,13 @@ There are two input datasets:
 From the repository root:
 
 ```console
-uv sync --extra benchmark
+uv sync --group benchmark
+```
+
+Without a clone, install it from the git subdirectory (it uses the released `sci-solvers`):
+
+```console
+pip install "sci-solvers-benchmark @ git+https://github.com/IBM/sci-solvers#subdirectory=benchmark"
 ```
 
 The solvers come with `sci_solvers` itself; only the optional ones need their own extra,
@@ -123,7 +129,8 @@ configuration, and the CPU, RAM and GPU of the machine.
 ## Layout
 
 This directory, `benchmark/`, holds the Python package `sci_solvers_benchmark` (its
-import name; the distribution is `sci-solvers-benchmark`), the configurations and the
+import name; the distribution is `sci-solvers-benchmark`, installed on demand and not part
+of the `sci-solvers` package on PyPI), the configurations and the
 ladder script:
 
 ```

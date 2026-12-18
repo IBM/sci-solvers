@@ -18,7 +18,7 @@ from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
 
 pytest.importorskip(
     "sci_solvers_benchmark",
-    reason="benchmark package not installed (`uv sync --extra benchmark`)",
+    reason="benchmark package not installed (`uv sync --group benchmark`)",
 )
 
 from sci_solvers_benchmark import prepare_quantum, prepare_synthetic  # noqa: E402

@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip(
-    "qiskit_addon_dice_solver",
+    "qiskit_addon_dice_solver.dice_solver",
     reason="qiskit-addon-dice-solver is not importable",
     exc_type=ImportError,
 )

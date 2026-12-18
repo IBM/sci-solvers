@@ -14,7 +14,7 @@ produces (e.g. ``pbc_hamiltonian_generator``'s ``spinor_mo`` integrals).
 This module builds a complex-Hermitian **selected** CI operator directly over an
 arbitrary list of ``N``-particle spin-orbital determinants, with **no** spin
 assumption. It reuses the package's spin-agnostic scalar Slater-Condon core in
-``torch_sci_solver.sbd_ref.determinants`` (``one_excite`` / ``two_excite`` /
+``sci_solvers.torch.sbd_ref.determinants`` (``one_excite`` / ``two_excite`` /
 ``parity`` / ``orbital_difference``), which indexes arbitrary spin-orbital
 bitmasks and carries ``complex128`` through unchanged. Only the diagonal
 :func:`_zero_excite_spinless` is reimplemented locally to drop the same-spin
@@ -150,7 +150,7 @@ def _zero_excite_spinless(det: int, n_spinorb: int, I0, I1, I2):
     lives in the integrals, not in an orbital-index parity rule). Carries complex
     values through unchanged.
     """
-    from torch_sci_solver.sbd_ref.determinants import getocc
+    from sci_solvers.torch.sbd_ref.determinants import getocc
 
     energy = I0
     for i in range(n_spinorb):
@@ -172,7 +172,7 @@ def _hij_spinless(det_a: int, det_b: int, n_spinorb: int, I0, I1, I2):
     one- and two-excitation branches reuse ``sbd_ref``'s ``one_excite`` /
     ``two_excite`` unchanged -- they are spin-agnostic and complex-safe.
     """
-    from torch_sci_solver.sbd_ref.determinants import (
+    from sci_solvers.torch.sbd_ref.determinants import (
         one_excite,
         orbital_difference,
         two_excite,
