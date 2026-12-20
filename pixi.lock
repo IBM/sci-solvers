@@ -62,6 +62,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/0c/4c/b075da0092003d9a55cf2ecc1cae9384a1ca4f650d51b00fc59875fe76f6/ipdb-0.13.13-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0f/88/7c548de1f6c2ade7c931a3282da73f9274fa6a1531091be682f89c85efb9/jupyter_client-8.10.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/78/918aaff2864a8829d061db40acb9da04c89e5c3a01d65932b34432ebd78b/stevedore-5.10.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/15/5c/0ddfea422be4fd80aa7aaa99fc03186f1d259b71e2817ab39004af270c97/qiskit_sqd-1.0.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/15/d5/a8f9149b97cced9e1f4bff92ff0b6206120e2c853ae774d7020d6ecd8fa8/fqdn-1.6.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/16/10/4192a5cea09ebbc41c534f57bd0d8f0fb42a8e810632cda6e37f072c59fd/mypy-2.4.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/18/24/bad3ac4271589df29cf5ce2f5ae490518a5739358052bd0d61209e6fea54/charset_normalizer-3.5.2-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
@@ -156,6 +157,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/9d/7a/d968e294073affff457b041c2be9868a40c1c71f4a35fcc1e45e5493067b/pytest_cov-7.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9e/51/17023c0f8f1869d8806b979a2bffa3f861f26a3f1a66b094288323fba52f/rfc3986_validator-0.1.1-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9e/c3/059298687310d527a58bb01f3b1965787ee3b40dce76752eda8b44e9a2c5/pexpect-4.9.0-py2.py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9f/b0/d5e9a3634400461388590e672ff0df07b856150ce9231d1446e0adfe42b6/jupyter_builder-1.3.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
@@ -256,6 +258,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/0c/4c/b075da0092003d9a55cf2ecc1cae9384a1ca4f650d51b00fc59875fe76f6/ipdb-0.13.13-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0f/88/7c548de1f6c2ade7c931a3282da73f9274fa6a1531091be682f89c85efb9/jupyter_client-8.10.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/78/918aaff2864a8829d061db40acb9da04c89e5c3a01d65932b34432ebd78b/stevedore-5.10.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/15/5c/0ddfea422be4fd80aa7aaa99fc03186f1d259b71e2817ab39004af270c97/qiskit_sqd-1.0.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/15/d5/a8f9149b97cced9e1f4bff92ff0b6206120e2c853ae774d7020d6ecd8fa8/fqdn-1.6.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/16/10/4192a5cea09ebbc41c534f57bd0d8f0fb42a8e810632cda6e37f072c59fd/mypy-2.4.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/18/24/bad3ac4271589df29cf5ce2f5ae490518a5739358052bd0d61209e6fea54/charset_normalizer-3.5.2-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
@@ -350,6 +353,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/9d/7a/d968e294073affff457b041c2be9868a40c1c71f4a35fcc1e45e5493067b/pytest_cov-7.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9e/51/17023c0f8f1869d8806b979a2bffa3f861f26a3f1a66b094288323fba52f/rfc3986_validator-0.1.1-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9e/c3/059298687310d527a58bb01f3b1965787ee3b40dce76752eda8b44e9a2c5/pexpect-4.9.0-py2.py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9f/b0/d5e9a3634400461388590e672ff0df07b856150ce9231d1446e0adfe42b6/jupyter_builder-1.3.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
@@ -502,6 +506,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6d/18/83376915176eb058cb86470eb7396388a13350b09a8f233a79303bbcbc5b/pure_eval-0.2.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/6d/7c/1a0ff3de50087ad98750bdd123d2f561ab2a1aade6c1565c704758476c9b/qiskit_sqd-1.0.0-cp312-abi3-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/6f/c2/0f5e29b1e9c0f99d60d1f1aa8f2451023dd116cd05f33f304074c4a79c58/tornado-6.6.2-cp311-abi3-macosx_10_9_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/70/e8/6b0c288c50942d78193696c9f15f9a0874f5178aa0ddf40f83d9924b3e8d/scipy-1.18.1-cp314-cp314-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/71/3b/ddf4b07be846bfa361683729b5948c9c61a87fbdf09e69540d8e586bb7c5/babel-2.19.0-py3-none-any.whl
@@ -529,6 +534,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/9d/7a/d968e294073affff457b041c2be9868a40c1c71f4a35fcc1e45e5493067b/pytest_cov-7.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9e/51/17023c0f8f1869d8806b979a2bffa3f861f26a3f1a66b094288323fba52f/rfc3986_validator-0.1.1-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9e/c3/059298687310d527a58bb01f3b1965787ee3b40dce76752eda8b44e9a2c5/pexpect-4.9.0-py2.py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/7e/537aba4b7f54397a374d2f6a6fc93e9c8015e18553f31a4a7b7dbced48b5/ruff-0.17.3-py3-none-macosx_11_0_arm64.whl
@@ -620,6 +626,7 @@ environments:
       - pypi: git+https://github.com/Qiskit/qiskit-addon-dice-solver?rev=58c45f4106396914ce496c09e21dcb2be073dc34#58c45f4106396914ce496c09e21dcb2be073dc34
       - pypi: https://files.pythonhosted.org/packages/0b/c5/ad1b7abe266258812b6c0e1d6702fdbe1c41dc222258dd842784920bef02/qiskit_addon_sqd-0.14.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/78/918aaff2864a8829d061db40acb9da04c89e5c3a01d65932b34432ebd78b/stevedore-5.10.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/15/5c/0ddfea422be4fd80aa7aaa99fc03186f1d259b71e2817ab39004af270c97/qiskit_sqd-1.0.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/1e/39/c58835ec8392a91b8d7bad83760eafc3085f64788b722ec2b44a27b3ca3e/nvidia_cuda_nvrtc-13.2.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/1e/77/dc8c558f7593132cf8fefec57c4f60c83b16941c574ac5f619abb3ae7933/dill-0.4.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/23/c5/661a73a9042fc5f81cdd5fe6e89f4170b3b33f7962e709987e2b5e5f1381/nvidia_cufile-1.17.1.22-py3-none-manylinux_2_27_x86_64.whl
@@ -651,6 +658,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/80/23/40c688c435b1a3277ace67da9f0774e93a2f7e65c8aab6cf6d2eb6ec913a/jaxlib-0.12.1-cp314-cp314-manylinux_2_27_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/8f/db/d7282caf7ab03af44d5d6fdbaa019b35c7d7f1c90588b839c07cba640d6a/markupsafe-3.0.4-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/ec/80ffcc38ffd28798a31563485a7c35d7d7ccebad83d388717442731e7477/rustworkx-0.18.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/a4/1f/fcdce1061fba2bfb2e9bfda01fbd8132d5f7522a4f7c8e2b2f629d54ee38/numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -697,6 +705,7 @@ environments:
       - pypi: git+https://github.com/Qiskit/qiskit-addon-dice-solver?rev=58c45f4106396914ce496c09e21dcb2be073dc34#58c45f4106396914ce496c09e21dcb2be073dc34
       - pypi: https://files.pythonhosted.org/packages/0b/c5/ad1b7abe266258812b6c0e1d6702fdbe1c41dc222258dd842784920bef02/qiskit_addon_sqd-0.14.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/78/918aaff2864a8829d061db40acb9da04c89e5c3a01d65932b34432ebd78b/stevedore-5.10.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/15/5c/0ddfea422be4fd80aa7aaa99fc03186f1d259b71e2817ab39004af270c97/qiskit_sqd-1.0.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/1e/39/c58835ec8392a91b8d7bad83760eafc3085f64788b722ec2b44a27b3ca3e/nvidia_cuda_nvrtc-13.2.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/1e/77/dc8c558f7593132cf8fefec57c4f60c83b16941c574ac5f619abb3ae7933/dill-0.4.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/23/c5/661a73a9042fc5f81cdd5fe6e89f4170b3b33f7962e709987e2b5e5f1381/nvidia_cufile-1.17.1.22-py3-none-manylinux_2_27_x86_64.whl
@@ -728,6 +737,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/80/23/40c688c435b1a3277ace67da9f0774e93a2f7e65c8aab6cf6d2eb6ec913a/jaxlib-0.12.1-cp314-cp314-manylinux_2_27_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/8f/db/d7282caf7ab03af44d5d6fdbaa019b35c7d7f1c90588b839c07cba640d6a/markupsafe-3.0.4-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/ec/80ffcc38ffd28798a31563485a7c35d7d7ccebad83d388717442731e7477/rustworkx-0.18.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/a4/1f/fcdce1061fba2bfb2e9bfda01fbd8132d5f7522a4f7c8e2b2f629d54ee38/numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -784,6 +794,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/63/90/6ff27c51857224b6dc89a5b4d5b61cb921ef7e7294e895df74f853d8daa4/jax-0.12.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6a/b7/9366ed44ced9b7ef357ab48c94205280276db9d7f064aa3012a97227e966/h5py-3.16.0-cp314-cp314-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/6d/7c/1a0ff3de50087ad98750bdd123d2f561ab2a1aade6c1565c704758476c9b/qiskit_sqd-1.0.0-cp312-abi3-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/70/e8/6b0c288c50942d78193696c9f15f9a0874f5178aa0ddf40f83d9924b3e8d/scipy-1.18.1-cp314-cp314-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/71/40/de4380acb2bcc733f502a7c8562b08f741890741dcaa8a7f018c87acc060/pyyaml-6.0.4-cp314-cp314-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl
@@ -792,6 +803,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/8a/04/ff26bb464e61f83e0176deca01e72fffa779190bbb476011e89c45791589/torch-2.15.0-cp314-cp314-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/98/71/51867a1a1bcdcbf15cbe905107c0bcff99844d38fba3e92a3fa19ea45e4d/ml_dtypes-0.7.0-cp314-cp314-macosx_10_15_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/9c/e8/579b0353de0ba84621a2530fcccc4ca7ef9ca78e05697c1c4e3ce319a88a/pyscf-2.15.0-py3-none-macosx_11_0_arm64.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a8/2f/77a50c590181e0da3fc857622a163c7d66f5f43d9dba0e8d609c97b86f1c/jsonargparse-4.53.0-py3-none-any.whl
@@ -834,6 +846,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/07/d4/6cb0c23f8f3e7081c3af03ccf685a73cfa86af85725b9f4c44040e5f8858/cython-3.3.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/0b/c5/ad1b7abe266258812b6c0e1d6702fdbe1c41dc222258dd842784920bef02/qiskit_addon_sqd-0.14.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/78/918aaff2864a8829d061db40acb9da04c89e5c3a01d65932b34432ebd78b/stevedore-5.10.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/15/5c/0ddfea422be4fd80aa7aaa99fc03186f1d259b71e2817ab39004af270c97/qiskit_sqd-1.0.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/1e/39/c58835ec8392a91b8d7bad83760eafc3085f64788b722ec2b44a27b3ca3e/nvidia_cuda_nvrtc-13.2.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/1e/77/dc8c558f7593132cf8fefec57c4f60c83b16941c574ac5f619abb3ae7933/dill-0.4.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/23/c5/661a73a9042fc5f81cdd5fe6e89f4170b3b33f7962e709987e2b5e5f1381/nvidia_cufile-1.17.1.22-py3-none-manylinux_2_27_x86_64.whl
@@ -866,6 +879,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/80/23/40c688c435b1a3277ace67da9f0774e93a2f7e65c8aab6cf6d2eb6ec913a/jaxlib-0.12.1-cp314-cp314-manylinux_2_27_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/8f/db/d7282caf7ab03af44d5d6fdbaa019b35c7d7f1c90588b839c07cba640d6a/markupsafe-3.0.4-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/ec/80ffcc38ffd28798a31563485a7c35d7d7ccebad83d388717442731e7477/rustworkx-0.18.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/a4/1f/fcdce1061fba2bfb2e9bfda01fbd8132d5f7522a4f7c8e2b2f629d54ee38/numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -914,6 +928,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/07/d4/6cb0c23f8f3e7081c3af03ccf685a73cfa86af85725b9f4c44040e5f8858/cython-3.3.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/0b/c5/ad1b7abe266258812b6c0e1d6702fdbe1c41dc222258dd842784920bef02/qiskit_addon_sqd-0.14.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/78/918aaff2864a8829d061db40acb9da04c89e5c3a01d65932b34432ebd78b/stevedore-5.10.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/15/5c/0ddfea422be4fd80aa7aaa99fc03186f1d259b71e2817ab39004af270c97/qiskit_sqd-1.0.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/1e/39/c58835ec8392a91b8d7bad83760eafc3085f64788b722ec2b44a27b3ca3e/nvidia_cuda_nvrtc-13.2.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/1e/77/dc8c558f7593132cf8fefec57c4f60c83b16941c574ac5f619abb3ae7933/dill-0.4.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/23/c5/661a73a9042fc5f81cdd5fe6e89f4170b3b33f7962e709987e2b5e5f1381/nvidia_cufile-1.17.1.22-py3-none-manylinux_2_27_x86_64.whl
@@ -946,6 +961,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/80/23/40c688c435b1a3277ace67da9f0774e93a2f7e65c8aab6cf6d2eb6ec913a/jaxlib-0.12.1-cp314-cp314-manylinux_2_27_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/8f/db/d7282caf7ab03af44d5d6fdbaa019b35c7d7f1c90588b839c07cba640d6a/markupsafe-3.0.4-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/ec/80ffcc38ffd28798a31563485a7c35d7d7ccebad83d388717442731e7477/rustworkx-0.18.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/a4/1f/fcdce1061fba2bfb2e9bfda01fbd8132d5f7522a4f7c8e2b2f629d54ee38/numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -1004,6 +1020,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/63/90/6ff27c51857224b6dc89a5b4d5b61cb921ef7e7294e895df74f853d8daa4/jax-0.12.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6a/b7/9366ed44ced9b7ef357ab48c94205280276db9d7f064aa3012a97227e966/h5py-3.16.0-cp314-cp314-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/6d/7c/1a0ff3de50087ad98750bdd123d2f561ab2a1aade6c1565c704758476c9b/qiskit_sqd-1.0.0-cp312-abi3-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/70/e8/6b0c288c50942d78193696c9f15f9a0874f5178aa0ddf40f83d9924b3e8d/scipy-1.18.1-cp314-cp314-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/71/40/de4380acb2bcc733f502a7c8562b08f741890741dcaa8a7f018c87acc060/pyyaml-6.0.4-cp314-cp314-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl
@@ -1012,6 +1029,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/8a/04/ff26bb464e61f83e0176deca01e72fffa779190bbb476011e89c45791589/torch-2.15.0-cp314-cp314-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/98/71/51867a1a1bcdcbf15cbe905107c0bcff99844d38fba3e92a3fa19ea45e4d/ml_dtypes-0.7.0-cp314-cp314-macosx_10_15_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/9c/e8/579b0353de0ba84621a2530fcccc4ca7ef9ca78e05697c1c4e3ce319a88a/pyscf-2.15.0-py3-none-macosx_11_0_arm64.whl
+      - pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a8/2f/77a50c590181e0da3fc857622a163c7d66f5f43d9dba0e8d609c97b86f1c/jsonargparse-4.53.0-py3-none-any.whl
@@ -1564,7 +1582,7 @@ packages:
   - pyscf>=2.5 ; platform_machine != 'arm64' or sys_platform != 'darwin'
   - pyscf>=2.5,!=2.15.1 ; platform_machine == 'arm64' and sys_platform == 'darwin'
   - psutil
-  - qiskit-addon-sqd>=0.10
+  - qiskit-sqd>=1.0.0
   - torch>=2.3
   - nvidia-ml-py>=12.0
   - tqdm>=4.70.0
@@ -1593,7 +1611,7 @@ packages:
   - jsonargparse
   - psutil
   - nvidia-ml-py>=12.0
-  - qiskit-addon-sqd>=0.10
+  - qiskit-sqd>=1.0.0
   requires_python: '>=3.12,<4.0'
 - pypi: git+https://github.com/Qiskit/qiskit-addon-dice-solver?rev=58c45f4106396914ce496c09e21dcb2be073dc34#58c45f4106396914ce496c09e21dcb2be073dc34
   name: qiskit-addon-dice-solver
@@ -1861,6 +1879,59 @@ packages:
   name: stevedore
   version: 5.10.0
   sha256: 47c48dc09e75933106c1bba0a7690eef3b5acecdb807df6d47cc40b2532fa927
+  requires_python: '>=3.11'
+- pypi: https://files.pythonhosted.org/packages/15/5c/0ddfea422be4fd80aa7aaa99fc03186f1d259b71e2817ab39004af270c97/qiskit_sqd-1.0.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+  name: qiskit-sqd
+  version: 1.0.0
+  sha256: 50ab6ff6cb0ebf475f681c9adc384eebabe1fdf33c263cc1edb9b3c46e4a3ab9
+  requires_dist:
+  - qiskit>=2.0,<3
+  - numpy>=2.0
+  - pyscf>=2.15
+  - pyscf!=2.15.1 ; sys_platform == 'darwin'
+  - jaxlib>=0.4.30
+  - jax>=0.4.30
+  - scipy>=1.14.1
+  - coheriq>=0.2.0,<0.10
+  - fulqrum>=0.5.0 ; extra == 'fulqrum'
+  - primme>=3.2.3 ; extra == 'fulqrum'
+  - sbd-eigensolver>=1.7.3 ; extra == 'sbd'
+  - qiskit-sqd[docs,lint,nbtest,test] ; extra == 'dev'
+  - tox>=4.21.2 ; extra == 'dev'
+  - pytest>=8.0 ; extra == 'basetest'
+  - pytest-cov>=5.0 ; extra == 'basetest'
+  - qiskit-sqd[basetest] ; extra == 'test'
+  - qiskit-sqd[basetest] ; extra == 'mpitest'
+  - pytest-mpi>=0.6 ; extra == 'mpitest'
+  - mpi4py>=4.0 ; extra == 'mpitest'
+  - qiskit-sqd[basetest] ; extra == 'nbtest'
+  - nbmake>=1.5.0 ; extra == 'nbtest'
+  - ruff==0.17.6 ; extra == 'style'
+  - nbqa>=1.8.5 ; extra == 'style'
+  - qiskit-sqd[style] ; extra == 'lint'
+  - mypy==2.4.1 ; extra == 'lint'
+  - nbformat>=5.5.0 ; extra == 'lint'
+  - pylint==4.1.4 ; extra == 'lint'
+  - reno>=4.1 ; extra == 'lint'
+  - toml>=0.9.6 ; extra == 'lint'
+  - qiskit-sqd[fulqrum] ; extra == 'notebook-dependencies'
+  - qiskit-sqd[sbd] ; extra == 'notebook-dependencies'
+  - qiskit-addon-utils ; extra == 'notebook-dependencies'
+  - qiskit-aer ; extra == 'notebook-dependencies'
+  - matplotlib ; extra == 'notebook-dependencies'
+  - pylatexenc ; extra == 'notebook-dependencies'
+  - ffsim>=0.0.58 ; extra == 'notebook-dependencies'
+  - qiskit ; extra == 'notebook-dependencies'
+  - qiskit-ibm-runtime ; extra == 'notebook-dependencies'
+  - qiskit-sqd[notebook-dependencies,test] ; extra == 'docs'
+  - qiskit-sphinx-theme~=2.1.0 ; extra == 'docs'
+  - jupyter-sphinx ; extra == 'docs'
+  - sphinx-design ; extra == 'docs'
+  - sphinx-autodoc-typehints ; extra == 'docs'
+  - sphinx-copybutton ; extra == 'docs'
+  - sphinx-reredirects ; extra == 'docs'
+  - nbsphinx>=0.9.4 ; extra == 'docs'
+  - reno>=4.1 ; extra == 'docs'
   requires_python: '>=3.11'
 - pypi: https://files.pythonhosted.org/packages/15/d5/a8f9149b97cced9e1f4bff92ff0b6206120e2c853ae774d7020d6ecd8fa8/fqdn-1.6.0-py3-none-any.whl
   name: fqdn
@@ -3208,6 +3279,59 @@ packages:
   version: 2026.11.20
   sha256: 7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
   requires_python: '>=3.7'
+- pypi: https://files.pythonhosted.org/packages/6d/7c/1a0ff3de50087ad98750bdd123d2f561ab2a1aade6c1565c704758476c9b/qiskit_sqd-1.0.0-cp312-abi3-macosx_11_0_arm64.whl
+  name: qiskit-sqd
+  version: 1.0.0
+  sha256: e6c8a474238f08258aa11ea817e3be3c06d60412b755e2f5a83dfc8cbc893769
+  requires_dist:
+  - qiskit>=2.0,<3
+  - numpy>=2.0
+  - pyscf>=2.15
+  - pyscf!=2.15.1 ; sys_platform == 'darwin'
+  - jaxlib>=0.4.30
+  - jax>=0.4.30
+  - scipy>=1.14.1
+  - coheriq>=0.2.0,<0.10
+  - fulqrum>=0.5.0 ; extra == 'fulqrum'
+  - primme>=3.2.3 ; extra == 'fulqrum'
+  - sbd-eigensolver>=1.7.3 ; extra == 'sbd'
+  - qiskit-sqd[docs,lint,nbtest,test] ; extra == 'dev'
+  - tox>=4.21.2 ; extra == 'dev'
+  - pytest>=8.0 ; extra == 'basetest'
+  - pytest-cov>=5.0 ; extra == 'basetest'
+  - qiskit-sqd[basetest] ; extra == 'test'
+  - qiskit-sqd[basetest] ; extra == 'mpitest'
+  - pytest-mpi>=0.6 ; extra == 'mpitest'
+  - mpi4py>=4.0 ; extra == 'mpitest'
+  - qiskit-sqd[basetest] ; extra == 'nbtest'
+  - nbmake>=1.5.0 ; extra == 'nbtest'
+  - ruff==0.17.6 ; extra == 'style'
+  - nbqa>=1.8.5 ; extra == 'style'
+  - qiskit-sqd[style] ; extra == 'lint'
+  - mypy==2.4.1 ; extra == 'lint'
+  - nbformat>=5.5.0 ; extra == 'lint'
+  - pylint==4.1.4 ; extra == 'lint'
+  - reno>=4.1 ; extra == 'lint'
+  - toml>=0.9.6 ; extra == 'lint'
+  - qiskit-sqd[fulqrum] ; extra == 'notebook-dependencies'
+  - qiskit-sqd[sbd] ; extra == 'notebook-dependencies'
+  - qiskit-addon-utils ; extra == 'notebook-dependencies'
+  - qiskit-aer ; extra == 'notebook-dependencies'
+  - matplotlib ; extra == 'notebook-dependencies'
+  - pylatexenc ; extra == 'notebook-dependencies'
+  - ffsim>=0.0.58 ; extra == 'notebook-dependencies'
+  - qiskit ; extra == 'notebook-dependencies'
+  - qiskit-ibm-runtime ; extra == 'notebook-dependencies'
+  - qiskit-sqd[notebook-dependencies,test] ; extra == 'docs'
+  - qiskit-sphinx-theme~=2.1.0 ; extra == 'docs'
+  - jupyter-sphinx ; extra == 'docs'
+  - sphinx-design ; extra == 'docs'
+  - sphinx-autodoc-typehints ; extra == 'docs'
+  - sphinx-copybutton ; extra == 'docs'
+  - sphinx-reredirects ; extra == 'docs'
+  - nbsphinx>=0.9.4 ; extra == 'docs'
+  - reno>=4.1 ; extra == 'docs'
+  requires_python: '>=3.11'
 - pypi: https://files.pythonhosted.org/packages/6f/c2/0f5e29b1e9c0f99d60d1f1aa8f2451023dd116cd05f33f304074c4a79c58/tornado-6.6.2-cp311-abi3-macosx_10_9_universal2.whl
   name: tornado
   version: 6.6.2
@@ -3701,6 +3825,11 @@ packages:
   sha256: 7236d1e080e4936be2dc3e326cec0af72acf9212a7e1d060210e70a47e253523
   requires_dist:
   - ptyprocess>=0.5
+- pypi: https://files.pythonhosted.org/packages/9f/aa/979b006460d897e9f2ef9b4dd10808e73536d3cf961f218907fdc818e63d/coheriq-0.2.0-py3-none-any.whl
+  name: coheriq
+  version: 0.2.0
+  sha256: 685968c1e9658290e2777adbe777e41298152215410b50a0d489d6b4c4270e3f
+  requires_python: '>=3.10'
 - pypi: https://files.pythonhosted.org/packages/9f/b0/d5e9a3634400461388590e672ff0df07b856150ce9231d1446e0adfe42b6/jupyter_builder-1.3.0-py3-none-any.whl
   name: jupyter-builder
   version: 1.3.0

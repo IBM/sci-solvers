@@ -146,7 +146,7 @@ def test_solve_fermion_h2_on_mps_matches_cpu_fci():
     below float32 machine epsilon and would leave Davidson never actually
     converging (see qiskit_adapter.py's MPS tolerance warning)."""
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     from pyscf import ao2mo, fci, gto, scf
     from torch_sci_solver import make_torch_sci_solver
 

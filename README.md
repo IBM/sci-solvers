@@ -7,10 +7,10 @@
 
 Selected configuration interaction (SCI) eigensolvers behind one interface. Given sampled
 electronic configurations (for example from a quantum computer, in
-[sample-based quantum diagonalization](https://github.com/Qiskit/qiskit-addon-sqd)), each
+[sample-based quantum diagonalization](https://github.com/Qiskit/qiskit-sqd)), each
 solver diagonalizes the molecular Hamiltonian projected onto that subspace. The package
 wraps external diagonalizers, provides native CPU/GPU solvers, and ships build recipes for
-the external binaries. Every solver plugs into `qiskit-addon-sqd`'s SQD loop as its
+the external binaries. Every solver plugs into `qiskit-sqd`'s SQD loop as its
 `sci_solver`, or can be called standalone on CI-string batches.
 
 **⚡ [TorchSCISolver](https://github.com/IBM/sci-solvers/blob/main/packages/torch-sci-solver/README.md)** is our native PyTorch/Triton
@@ -246,7 +246,7 @@ See [`src/examples`](https://github.com/IBM/sci-solvers/tree/main/src/examples) 
 with the `torch_sci` solver:
 
 ```python
-from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
+from qiskit_sqd.fermion import diagonalize_fermionic_hamiltonian
 from sci_solvers.torch.shots import load_shots_bit_array
 
 from sci_solvers.energy_solvers.factory import create_solver

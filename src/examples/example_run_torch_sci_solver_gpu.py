@@ -9,7 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 
 from functools import partial
 
-from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
+from qiskit_sqd.fermion import diagonalize_fermionic_hamiltonian
 
 from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData

@@ -112,8 +112,8 @@ def sqd_loop(
     """
     if isinstance(device, str):
         device = torch.device(device)
-    from qiskit_addon_sqd.configuration_recovery import recover_configurations
-    from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+    from qiskit_sqd.configuration_recovery import recover_configurations
+    from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
 
     n_shots = len(bitstrings)
     probabilities = np.asarray(probabilities, dtype=np.float64).copy()

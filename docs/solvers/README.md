@@ -2,7 +2,7 @@
 
 All solvers diagonalize a Hamiltonian projected onto sampled determinant subspaces.
 Select a backend with `create_solver`; the shared interface supports direct calls
-and the `qiskit-addon-sqd` loop. Method papers and upstream code are linked in the
+and the `qiskit-sqd` loop. Method papers and upstream code are linked in the
 [solver list](../../README.md#supported-solvers).
 
 ## Usage

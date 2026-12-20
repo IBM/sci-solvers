@@ -10,7 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass
 from typing import List
 
-from qiskit_addon_sqd.fermion import SCIResult
+from qiskit_sqd.fermion import SCIResult
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ class EigenStates:
     ``states[1:]`` are the excited states, in ascending energy order.
 
     Single-root solvers return an ``EigenStates`` with exactly one element.
-    The qiskit-addon-sqd configuration-recovery loop consumes only the ground
+    The qiskit-sqd configuration-recovery loop consumes only the ground
     state; :meth:`~sci_solvers.energy_calculation_base.EnergyCalculatorBase.sci_solver_callable`
     unwraps ``states[0]`` per batch for it, while callers that want excited
     states read them from :meth:`sci_solver_callable_eigen_states`.
@@ -54,7 +54,7 @@ class EigenStates:
         states: The eigenstates for one batch, one :class:`SCIResult` per root,
             sorted by ascending energy. ``states[0]`` is the ground state.
             ``SCIResult.energy`` values are electronic only (no nuclear
-            repulsion), matching qiskit-addon-sqd's convention.
+            repulsion), matching qiskit-sqd's convention.
     """
 
     states: List[SCIResult]

@@ -74,7 +74,7 @@ class MemmapAmplitudes:
 class DeferredSCIState:
     """Worker-side stand-in for a qiskit ``SCIState`` with memmapped amplitudes.
 
-    ``qiskit_addon_sqd.fermion.SCIState.__post_init__`` validates
+    ``qiskit_sqd.fermion.SCIState.__post_init__`` validates
     ``amplitudes.shape`` against the string lists, so it cannot carry a
     :class:`MemmapAmplitudes` marker. Rank 0 returns this small placeholder for
     a large TPB hand-back instead; :func:`materialize_result` maps the file and
@@ -108,7 +108,7 @@ def _materialize_array(marker: MemmapAmplitudes) -> np.ndarray:
 def _materialize_state(state: Any) -> Any:
     """Replace marker amplitudes in one ``SCIState``-like object."""
     if isinstance(state, DeferredSCIState):
-        from qiskit_addon_sqd.fermion import SCIState
+        from qiskit_sqd.fermion import SCIState
 
         amplitudes = _materialize_array(state.amplitudes).reshape(state.shape)
         return SCIState(

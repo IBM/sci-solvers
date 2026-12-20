@@ -17,7 +17,7 @@ class HamiltonianData:
     """
     Hamiltonian data for energy calculations.
 
-    Note: Chemists' notation is assumed, as expected by qiskit-addon-sqd and pyscf.
+    Note: Chemists' notation is assumed, as expected by qiskit-sqd and pyscf.
     If you route integrals through ffsim instead, ffsim uses physicists' notation apply `eri.transpose(0, 2, 3, 1)` (or its inverse) at that boundary.
 
     Attributes:

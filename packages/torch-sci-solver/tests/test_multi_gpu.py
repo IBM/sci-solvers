@@ -36,7 +36,7 @@ import pytest
 import torch
 
 pyscf = pytest.importorskip("pyscf")
-pytest.importorskip("qiskit_addon_sqd")
+pytest.importorskip("qiskit_sqd")
 
 from pyscf import ao2mo, fci, gto, scf  # noqa: E402
 from torch_sci_solver import make_torch_sci_solver  # noqa: E402

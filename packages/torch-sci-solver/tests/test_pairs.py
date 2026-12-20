@@ -382,7 +382,7 @@ def _solve_via_torch_sci_solver_full_product(mol_atom, basis_name="sto-3g"):
 def test_solve_fermion_pair_mode_matches_product_h2():
     """H2/STO-3G via the high-level ``solve_fermion`` entry point."""
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     e_prod, e_pair, e_fci_elec, _, _, _ = _solve_via_torch_sci_solver_full_product(
         "H 0 0 0; H 0 0 0.74"
     )
@@ -394,7 +394,7 @@ def test_solve_fermion_pair_mode_matches_product_h2():
 def test_solve_fermion_pair_mode_matches_product_h4():
     """H4 chain — exercises α-doubles and αβ-doubles end-to-end."""
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     e_prod, e_pair, e_fci_elec, _, _, _ = _solve_via_torch_sci_solver_full_product(
         "H 0 0 0; H 0 0 0.74; H 0 0 1.48; H 0 0 2.22"
     )
@@ -410,15 +410,15 @@ def test_pair_mode_scistate_is_flat_pairsciestate(tmp_path: Path):
 
     An earlier version of this code returned a 2D
     ``(M_α_unique, M_β_unique)`` sparse SCIState to be shape-compatible
-    with ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``.
+    with ``qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian``.
     That allocation is 320 GB for a 200k × 200k unique-string basis and
     caused an OOM in production. Pair mode uses its own outer loop
     (:func:`diagonalize_fermionic_hamiltonian_pairs`), so the
-    qiskit-addon-sqd shape isn't required — the flat form is honest
+    qiskit-sqd shape isn't required — the flat form is honest
     and memory-linear in ``N``.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     (
         e_prod,
         e_pair,
@@ -454,7 +454,7 @@ def test_pair_mode_rejects_unequal_length_inputs():
     shape mismatch far downstream.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from pyscf import ao2mo, gto, scf
 
@@ -529,7 +529,7 @@ def test_pair_warm_start_matches_cold_solve_on_extended_h4():
         |warm(P₀ → P).energy − cold(P).energy| ≤ davidson_tolerance
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import make_torch_sci_solver
 
@@ -603,7 +603,7 @@ def test_pair_warm_start_rejects_non_superset():
     cached one, ``_dedup_and_check_pair_superset`` must raise cleanly.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import make_torch_sci_solver
 
@@ -648,7 +648,7 @@ def test_pair_warm_start_rejects_product_mode_state():
     solve — the two state types disagree on basis structure.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import make_torch_sci_solver
 
@@ -690,7 +690,7 @@ def test_pair_mode_connected_seed_matches_smallest_int_on_h4():
     different eigenstate.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     import itertools
 
     from pyscf import ao2mo, gto, scf
@@ -916,7 +916,7 @@ def test_solve_fermion_pair_mode_compute_full_rdm_matches_product_h4():
     product mode on the full product basis.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     import itertools
 
     from pyscf import ao2mo, gto, scf
@@ -1066,7 +1066,7 @@ def test_pair_spin_sq_apply_matches_product_on_h4():
 def test_solve_fermion_pair_mode_compute_spin_squared_matches_product_h4():
     """End-to-end ⟨S²⟩ diagnostic parity via ``compute_spin_squared=True``."""
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     import itertools
 
     from pyscf import ao2mo, gto, scf
@@ -1128,7 +1128,7 @@ def test_pair_mode_ab_projection_matches_product_on_closed_basis_h4():
     and should agree with product-mode.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     import itertools
 
     from pyscf import ao2mo, gto, scf
@@ -1190,7 +1190,7 @@ def test_pair_mode_spin_sq_penalty_recovers_singlet_h4():
     with the same penalty (both are singlets by construction).
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     import itertools
 
     from pyscf import ao2mo, gto, scf
@@ -1885,7 +1885,7 @@ def test_pair_on_fci_support_recovers_fci_energy_h4():
     reproduce the FCI electronic energy.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     from pyscf import gto
 
     h1, eri, norb, nelec, e_fci, alpha, beta, amps = _fci_pairs_and_amplitudes(
@@ -1921,7 +1921,7 @@ def test_pair_on_fci_support_plus_extras_still_recovers_fci_energy_h4():
     they carry no variational weight.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     from pyscf import gto
 
     h1, eri, norb, nelec, e_fci, alpha, beta, amps = _fci_pairs_and_amplitudes(
@@ -1963,11 +1963,11 @@ def test_pair_mode_returns_flat_pairsciestate_h4():
     string counts (320 GB at 200k × 200k unique strings). Pair mode
     consumes its own flat SCIState via
     :func:`diagonalize_fermionic_hamiltonian_pairs`; it is *not* a
-    drop-in for ``qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian``
+    drop-in for ``qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian``
     (that outer loop expects a 2D SCIState).
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     import itertools
 
     from pyscf import ao2mo, gto, scf
@@ -2027,7 +2027,7 @@ def _mol_full_bit_array_and_integrals(mol_atom):
     """Fixture: bit_array covering the full FCI space of a small molecule.
 
     Each row of the bit_array is one (α, β) pair encoded following
-    ``qiskit_addon_sqd.fermion.bitstring_matrix_to_ci_strs``'s convention:
+    ``qiskit_sqd.fermion.bitstring_matrix_to_ci_strs``'s convention:
     the left half (columns 0..norb-1) holds β occupancies with column 0
     as MSB (weight ``1 << (norb-1)``), and the right half holds α with
     the same MSB-first packing.
@@ -2093,7 +2093,7 @@ def _h4_full_bit_array_and_integrals():
 def test_solve_fermion_from_bit_array_pairs_matches_fci_h4(tmp_path: Path):
     """Full-FCI bit_array through the new entry point → recovers E_FCI."""
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import solve_fermion_from_bit_array_pairs
 
@@ -2127,7 +2127,7 @@ def test_solve_fermion_from_bit_array_pairs_matches_fci_h4(tmp_path: Path):
 def test_solve_fermion_from_bit_array_pairs_accepts_bool_matrix_input():
     """Accepts a pre-unpacked bool matrix as well as a BitArray."""
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import solve_fermion_from_bit_array_pairs
 
@@ -2156,7 +2156,7 @@ def test_solve_fermion_from_bit_array_pairs_postselects_noisy_rows_h4():
     physical rows.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from qiskit.primitives import BitArray
     from torch_sci_solver import solve_fermion_from_bit_array_pairs
@@ -2188,7 +2188,7 @@ def test_solve_fermion_from_bit_array_pairs_postselects_noisy_rows_h4():
 def test_solve_fermion_from_bit_array_pairs_raises_when_all_rows_dropped():
     """If postselect drops every row, the error names the cause."""
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from qiskit.primitives import BitArray
     from torch_sci_solver import solve_fermion_from_bit_array_pairs
@@ -2207,7 +2207,7 @@ def test_solve_fermion_from_bit_array_pairs_max_pairs_subsamples_h4():
     than the FCI on the full basis, still finite and below zero.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import solve_fermion_from_bit_array_pairs
 
@@ -2240,7 +2240,7 @@ def test_solve_fermion_from_bit_array_pairs_matches_fci_lih_asymmetric():
     closed-shell H4 the α↔β swap goes undetected; LiH catches it.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import solve_fermion_from_bit_array_pairs
 
@@ -2269,9 +2269,9 @@ def test_solve_fermion_from_bit_array_pairs_matches_bitstring_matrix_to_ci_strs(
     on strings coming from a Qiskit sample.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
-    from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+    from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
 
     fx = _mol_full_bit_array_and_integrals("H 0 0 0; H 0 0 0.74; H 0 0 1.48; H 0 0 2.22")
     unpacked = fx["bit_array"].to_bool_array().astype(bool)
@@ -2297,7 +2297,7 @@ def test_diagonalize_fermionic_hamiltonian_pairs_recovers_fci_on_clean_h4():
     together in pair mode without changing the answer on clean input.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import diagonalize_fermionic_hamiltonian_pairs
 
@@ -2328,7 +2328,7 @@ def test_diagonalize_fermionic_hamiltonian_pairs_recovers_noisy_h4():
     enough physical rows to lock onto the ground state).
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from qiskit.primitives import BitArray
     from torch_sci_solver import diagonalize_fermionic_hamiltonian_pairs
@@ -2372,7 +2372,7 @@ def test_diagonalize_fermionic_hamiltonian_pairs_full_recovered_pool_h4():
     36 rows) — both should recover E_FCI.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import diagonalize_fermionic_hamiltonian_pairs
 
@@ -2396,7 +2396,7 @@ def test_diagonalize_fermionic_hamiltonian_pairs_full_pool_rejects_bad_args():
     """``use_full_recovered_pool=True`` requires ``num_batches=1``; and
     the default (False) requires an explicit ``samples_per_batch``."""
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import diagonalize_fermionic_hamiltonian_pairs
 
@@ -2431,7 +2431,7 @@ def test_diagonalize_fermionic_hamiltonian_pairs_add_hf_pair_h4():
     the sampled bit_array excludes it.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from qiskit.primitives import BitArray
     from torch_sci_solver import diagonalize_fermionic_hamiltonian_pairs
@@ -2482,7 +2482,7 @@ def test_dump_pair_coupling_magnitudes_h4():
     2-electron chemistry integrals.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import (
         dump_pair_coupling_magnitudes,
@@ -2521,7 +2521,7 @@ def test_diagonalize_fermionic_hamiltonian_pairs_rejects_product_mode_solver():
     at the door, don't silently produce a wrong subspace.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import (
         diagonalize_fermionic_hamiltonian_pairs,
@@ -2548,7 +2548,7 @@ def test_solve_fermion_from_bit_array_pairs_matches_manual_workflow_h4():
     Both should be exactly the same code path, just packaged.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import solve_fermion, solve_fermion_from_bit_array_pairs
 
@@ -2596,7 +2596,7 @@ def test_pair_on_pruned_fci_support_energy_goes_up_h4():
     were low-amplitude, the projection is imperfect.
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
     from pyscf import gto
 
     h1, eri, norb, nelec, e_fci, alpha, beta, amps = _fci_pairs_and_amplitudes(
@@ -2785,7 +2785,7 @@ def test_gdb_block_matvec_solver_parity() -> None:
     must leave the ground-state energy unchanged (up to Davidson's tolerance).
     """
     pytest.importorskip("pyscf")
-    pytest.importorskip("qiskit_addon_sqd")
+    pytest.importorskip("qiskit_sqd")
 
     from torch_sci_solver import make_torch_sci_solver
 

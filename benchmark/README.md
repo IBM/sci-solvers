@@ -65,7 +65,7 @@ and the seed (default 42).
 
 Other molecules can be benchmarked the same way. Place each FCIDUMP and shots file in
 this layout (a bitstring is the beta occupations followed by the alpha occupations, the
-order `qiskit_addon_sqd` reads):
+order `qiskit_sqd` reads):
 
 ```
 <base_dir>/molecules/<name>/<name>.fcidump

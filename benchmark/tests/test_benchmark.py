@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import yaml
-from qiskit_addon_sqd.fermion import bitstring_matrix_to_ci_strs
+from qiskit_sqd.fermion import bitstring_matrix_to_ci_strs
 
 pytest.importorskip(
     "sci_solvers_benchmark",
@@ -173,7 +173,7 @@ class _FakeSolver:
 
     def sci_solver_callable_eigen_states(self, batches, _hcore, _eri, norb, nelec, **kwargs):
         """Return one root of energy -1 with amplitudes on the first determinant."""
-        from qiskit_addon_sqd.fermion import SCIResult, SCIState
+        from qiskit_sqd.fermion import SCIResult, SCIState
 
         from sci_solvers.eigen_states import EigenStates
 

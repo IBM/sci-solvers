@@ -1,4 +1,4 @@
-"""End-to-end test: factory-built TorchSCISolver + qiskit-addon-sqd loop on real SqDRIFT shots."""
+"""End-to-end test: factory-built TorchSCISolver + qiskit-sqd loop on real SqDRIFT shots."""
 
 __copyright__ = """
 (C) Copyright IBM Corp. 2026
@@ -10,7 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 import math
 
 from methane_reference import methane, methane_bit_array, methane_fci_energy
-from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
+from qiskit_sqd.fermion import SCIResult, SCIState, diagonalize_fermionic_hamiltonian
 
 from sci_solvers.energy_solvers.factory import create_solver
 
@@ -39,6 +39,10 @@ def test_torch_sci_via_factory_end_to_end():
         symmetrize_spin=True,
         seed=0,
     )
+    # Callers downstream of the solver do isinstance checks against qiskit_sqd's
+    # classes, so the objects the loop returns must be those exact classes.
+    assert isinstance(result, SCIResult)
+    assert isinstance(result.sci_state, SCIState)
     assert math.isfinite(result.energy)
     # Variational: never below the exact energy; on methane SQD recovers it to ~1e-6 Ha.
     e_fci = methane_fci_energy()

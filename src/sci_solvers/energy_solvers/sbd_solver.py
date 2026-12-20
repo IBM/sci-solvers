@@ -14,7 +14,7 @@ Two diagonalization modes are exposed through the ``mode`` constructor argument:
   ``mode="gdb"`` contract, the ``(strs_a, strs_b)`` arrays are treated as
   **parallel length-N pair lists** — index ``i`` defines determinant
   ``(alpha_i, beta_i)`` — NOT an outer product. This is deliberately *not* a
-  drop-in for qiskit-addon-sqd's per-spin recovery loop: feeding it a
+  drop-in for qiskit-sqd's per-spin recovery loop: feeding it a
   product-style ``(strs_a, strs_b)`` silently diagonalizes a different subspace.
 
 Spin handling
@@ -37,7 +37,7 @@ contract and convention as the general-algebra solvers' ``mode="gdb"``
 Returned energy
 ---------------
 Each ``SCIResult.energy`` is the ELECTRONIC energy only; callers add ``e_nuc``
-themselves, matching qiskit-addon-sqd's convention. When integrals are handed in
+themselves, matching qiskit-sqd's convention. When integrals are handed in
 memory the package writes a regenerated FCIDUMP with ECORE=0; when
 ``fcidump_path`` is given, the file's ECORE is subtracted so the contract holds.
 
@@ -80,7 +80,7 @@ from typing import Any, List, Tuple, cast
 
 import numpy as np
 import torch
-from qiskit_addon_sqd.fermion import SCIResult
+from qiskit_sqd.fermion import SCIResult
 
 from sci_solvers._mpi_singleton import configure_singleton_mpi
 from sci_solvers.eigen_problem import EigenProblem

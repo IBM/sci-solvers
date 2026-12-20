@@ -25,7 +25,7 @@ The torch kernel stores amplitudes in *interleaved-Wick* parity, which differs
 from PySCF's spin-block convention by a per-``(ia, ib)`` sign ``sigma``. We wrap
 that sign into ``matvec`` (``H_block = sigma . H_inter . sigma``) so the operator,
 its eigenvectors, and the amplitudes handed back are all in the spin-block
-convention the rest of the ecosystem (PySCF, qiskit-addon-sqd) expects.
+convention the rest of the ecosystem (PySCF, qiskit-sqd) expects.
 
 Conventions
 -----------
