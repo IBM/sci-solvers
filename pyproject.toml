@@ -1,16 +1,27 @@
 [project]
-name = "sci_solvers"
-version = "0.1.0"
+name = "sci-solvers"
+version = "0.2.0"
 description = "Selected configuration interaction (SCI) eigensolvers behind one interface: wrappers for external diagonalizers, native GPU solvers, and build recipes."
 authors = [{ name = "IBM Research" }]
 readme = "README.md"
 requires-python = ">=3.12,<4.0"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+keywords = ["quantum chemistry", "selected configuration interaction", "SCI", "SQD", "eigensolver", "pytorch", "qiskit"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 dependencies = [
     "numpy>=2.3.0",
     "scipy>=1.15.0",
     "loguru>=0.7.3",
-    "mpi4py>=4.0",
     "pyyaml",
     "jsonargparse",
     "numba>=0.66.0",
@@ -21,11 +32,18 @@ dependencies = [
     "pyscf>=2.5; sys_platform != 'darwin' or platform_machine != 'arm64'",
     "pyscf>=2.5,!=2.15.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "psutil",
-    "qiskit-addon-dice-solver",
     "qiskit-sqd>=1.0.0",
-    "torch-sci-solver",
+    "torch>=2.3",
+    "nvidia-ml-py>=12.0",
     "tqdm>=4.70.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/IBM/sci-solvers"
+Documentation = "https://ibm.github.io/sci-solvers/"
+Source = "https://github.com/IBM/sci-solvers"
+Issues = "https://github.com/IBM/sci-solvers/issues"
+Changelog = "https://github.com/IBM/sci-solvers/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # External diagonalizers usable via MultirootSCISolver's SLEPc/PRIMME adapters.
@@ -44,7 +62,11 @@ primme = ["primme"]
 # slepc tests skip). Complex work needs a complex-scalar PETSc build; use
 # arpack/lobpcg/davidson/primme otherwise.
 slepc = ["slepc4py", "slepc", "petsc"]
-external-solvers = ["sci_solvers[primme,slepc]"]
+# external-solvers: `primme` and `slepc` together.
+external-solvers = ["sci-solvers[primme,slepc]"]
+# mpi: mpi4py for the MPI paths (`distributed={"backend": "mpi"}` of the truncated Davidson
+# solver, and `sbd`). It installs from wheels; running MPI code needs an MPI library and launcher.
+mpi = ["mpi4py>=4.0"]
 # sbd: RIKEN's in-process SBD eigensolver (`import sbd`), backing the `"sbd"`
 # solver (TPB + GDB modes). It has NO PyPI wheel — the PyPI sdist (which carries
 # the vendored SBD sources) compiles a pybind11 extension against local MPI/BLAS
@@ -58,15 +80,19 @@ external-solvers = ["sci_solvers[primme,slepc]"]
 # >= 1.7.1: from 1.7.1 the package returns the TPB state in PySCF's sign
 # convention (sbd-eigensolver-python #62, backported in #63), which `SBDSolver`
 # relies on; 1.7.0 and earlier releases return SBD's own convention.
-sbd = ["sbd-eigensolver>=1.7.1"]
-# sbd-gpu: `sbd` plus a torch built on a CUDA 12 runtime (PyTorch cu126 index). The sbd GPU
-# backend links CUDA 12 (NVHPC 24.5); with a CUDA-13 torch loaded first it silently returns
-# Energy = 0 (see docs/solvers/sbd.md). Use `uv sync --extra sbd-gpu` on GPU
-# nodes; without it torch comes from PyPI (CUDA 13 today) and `SBDSolver` warns at construction.
-sbd-gpu = ["sci_solvers[sbd]", "torch"]
-# cpu: slim CPU-only torch wheel (PyTorch cpu index). Exists mainly so uv can fork the lock
-# between it and `sbd-gpu`; without a declared conflict uv resolves one torch for every install.
+sbd = ["sbd-eigensolver>=1.7.1", "sci-solvers[mpi]"]
+# sbd-gpu: `sbd` plus a torch built on a CUDA 12 runtime (PyTorch cu126 index), which the sbd
+# GPU backend requires (see docs/solvers/sbd.md). Use `uv sync --extra sbd-gpu` on GPU nodes;
+# `SBDSolver` warns at construction when another CUDA runtime is loaded.
+sbd-gpu = ["sci-solvers[sbd]", "torch"]
+# cpu: slim CPU-only torch wheel (PyTorch cpu index), selected by uv.
 cpu = ["torch"]
+# dice: the Qiskit Dice wrapper (`qiskit-addon-dice-solver`). In a clone, `uv sync --extra dice`
+# installs it from the git revision pinned in [tool.uv.sources] below. uv applies that table only
+# in the project it runs in, so a project that depends on sci-solvers installs the wrapper itself
+# (see docs/solvers/dice.md). The `Dice` executable is separate
+# (scripts/energy_solvers/build_dice.sh).
+dice = ["qiskit-addon-dice-solver>=0.3.0"]
 # fulqrum: IBM's subspace-Hamiltonian builder (`import fulqrum`), backing
 # `hamiltonian_backend="fulqrum"` on the general-algebra solvers. PyPI ships an
 # sdist only, so installing compiles its C++/Cython extension (OpenMP) locally;
@@ -77,15 +103,6 @@ cpu = ["torch"]
 # builds it; opt in with `uv sync --extra fulqrum`. The `<0.5` pin guards against API
 # changes in fulqrum's unreleased 0.5.
 fulqrum = ["fulqrum>=0.4.5,<0.5"]
-# benchmark: the cross-solver benchmark scripts under `benchmark/` (a workspace member).
-# Not needed to run any solver.
-benchmark = ["sci-solvers-benchmark"]
-# evsl: the EVSL spectrum-slicing adapter has NO PyPI package — EVSL is a native
-# C library built from source by `scripts/energy_solvers/build_evsl.sh`. There is
-# nothing to `pip install`; point the loader at the built `libevsl` via the
-# `SCI_SOLVERS_EVSL_LIB` env var (or place it on the system loader path). Listed
-# here only to document the adapter's dependency; the extra installs nothing.
-evsl = []
 
 [build-system]
 requires = ["setuptools>=83.0.0", "wheel", "pybind11>=2.12"]
@@ -95,10 +112,11 @@ build-backend = "setuptools.build_meta"
 include-package-data = true
 
 [tool.setuptools.packages]
-find = { where = ["src"], include = ["sci_solvers*"] }
+find = { where = ["src", "packages/torch-sci-solver"], include = ["sci_solvers*", "torch_sci_solver*"] }
 
 [tool.setuptools.package-data]
 "sci_solvers" = ["py.typed"]
+"sci_solvers.torch" = ["data/*.fcidump", "data/*.npz", "data/README.md"]
 # Ship the compiled C++ kernel extension in built wheels (opt-in `cpp` backend).
 "sci_solvers.energy_solvers.truncated_davidson_solver.cpp" = ["*.so", "*.pyd"]
 
@@ -166,22 +184,30 @@ requires-dist = ["numpy>=1.19", "petsc4py>=3.26,<3.27"]
 # #111), which no release contains yet (latest is 0.3.0), and
 # sci_solvers.energy_solvers._dice_compat patches two private upstream functions.
 qiskit-addon-dice-solver = { git = "https://github.com/Qiskit/qiskit-addon-dice-solver", rev = "58c45f4106396914ce496c09e21dcb2be073dc34" }
-torch-sci-solver = { workspace = true }
 sci-solvers-benchmark = { workspace = true }
 # The benchmark member depends on this root package, which uv resolves from the workspace.
-sci_solvers = { workspace = true }
+sci-solvers = { workspace = true }
 torch = [
     { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
     { index = "pytorch-cu126", extra = "sbd-gpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]
 
 [tool.uv.workspace]
-members = ["packages/*", "benchmark"]
+members = ["benchmark"]
 
 [dependency-groups]
+# benchmark: the cross-solver benchmark (`benchmark/`, a workspace member, import name
+# `sci_solvers_benchmark`, scripts `sci-bench-*`). It is not part of the published package:
+# `uv sync --group benchmark` installs it from a clone, pip users use the git subdirectory
+# install described in README.md.
+benchmark = ["sci-solvers-benchmark"]
 dev = [
     "ipdb",
+    # Not a published dependency (PyPI has no usable release). The [tool.uv.sources] git pin
+    # provides the multi-root API `DICESolver` needs, so `uv sync` and CI still install it.
+    "qiskit-addon-dice-solver>=0.3.0",
     "jupyter>=1.0.0",
+    "mpi4py>=4.0",
     "mypy>=1.0.0",
     "pre-commit>=4.0.1",
     "pytest>=9.0.3",
@@ -229,6 +255,8 @@ module = [
     "sci_solvers.complex_ci_problem",
     "sci_solvers.energy_solvers.davidson_solver",
     "sci_solvers.energy_solvers.general_algebra_base",
+    "sci_solvers.torch",
+    "sci_solvers.torch.*"
 ]
 ignore_errors = true
 
@@ -361,8 +389,7 @@ python = ">=3.12,<3.15"
 
 # pixi reads this manifest itself and ignores [tool.uv.sources], so repeat those sources.
 [tool.pixi.pypi-dependencies]
-sci_solvers = { path = ".", editable = true }
-torch-sci-solver = { path = "packages/torch-sci-solver", editable = true }
+sci-solvers = { path = ".", editable = true, extras = ["mpi"] }
 sci-solvers-benchmark = { path = "benchmark", editable = true }
 qiskit-addon-dice-solver = { git = "https://github.com/Qiskit/qiskit-addon-dice-solver", rev = "58c45f4106396914ce496c09e21dcb2be073dc34" }
 # Security floor: setuptools < 83 has a MANIFEST.in Unicode-normalization advisory.

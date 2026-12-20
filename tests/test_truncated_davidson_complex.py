@@ -246,7 +246,10 @@ def test_complex_capability_flag() -> None:
 
 def test_complex_cpp_backend_matches_dense_oracle() -> None:
     """Complex integrals solve through the C++ kernels and match the dense oracle."""
-    pytest.importorskip("sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper")
+    pytest.importorskip(
+        "sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper",
+        exc_type=ImportError,
+    )
     hcore, eri = _random_complex_hermitian_integrals(NORB, seed=31)
     strs_a, strs_b = _full_strings(NORB, NELEC)
     ref = _dense_spectrum(strs_a, strs_b, hcore, eri)[:2]

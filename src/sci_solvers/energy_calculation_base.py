@@ -152,8 +152,15 @@ def project_init_vector(
             the shape that mode takes.
     """
     import torch
-    from torch_sci_solver.torch_impl.qiskit_adapter import _first_index, _signed_int64_keys
-    from torch_sci_solver.torch_impl.spinless_helpers import _n_limbs_for, _split_to_limbs
+
+    from sci_solvers.torch.impl.qiskit_adapter import (
+        _first_index,
+        _signed_int64_keys,
+    )
+    from sci_solvers.torch.impl.spinless_helpers import (
+        _n_limbs_for,
+        _split_to_limbs,
+    )
 
     amps = np.asarray(prev_state.amplitudes)
     if amps.size == 0:

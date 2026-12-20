@@ -105,12 +105,12 @@ nav:
                   - slepc: api/sci_solvers/energy_solvers/general_algebra_solvers/slepc.md
                   - evsl: api/sci_solvers/energy_solvers/general_algebra_solvers/evsl.md
                   - pyscf_davidson: api/sci_solvers/energy_solvers/general_algebra_solvers/pyscf_davidson.md
-      - torch_sci_solver:
-          - qiskit: api/torch_sci_solver/qiskit.md
-          - shots: api/torch_sci_solver/shots.md
-          - torch_impl:
-              - qiskit_adapter: api/torch_sci_solver/torch_impl/qiskit_adapter.md
-              - pairs: api/torch_sci_solver/torch_impl/pairs.md
-              - spinless_helpers: api/torch_sci_solver/torch_impl/spinless_helpers.md
-              - sbdiag: api/torch_sci_solver/torch_impl/sbdiag.md
+      - sci_solvers.torch:
+          - qiskit: api/sci_solvers/torch/qiskit.md
+          - shots: api/sci_solvers/torch/shots.md
+          - impl:
+              - qiskit_adapter: api/sci_solvers/torch/impl/qiskit_adapter.md
+              - pairs: api/sci_solvers/torch/impl/pairs.md
+              - spinless_helpers: api/sci_solvers/torch/impl/spinless_helpers.md
+              - sbdiag: api/sci_solvers/torch/impl/sbdiag.md
   - Cite this work: references.md

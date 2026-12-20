@@ -244,7 +244,7 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
             device: Torch device for the matvec kernel (``"cpu"`` or ``"cuda"``).
             dtype: Torch float dtype for the matvec kernel.
             chunk_size: Matvec batch size for the torch kernel.
-            matvec_impl: ``torch_sci_solver`` matvec backend for the real-valued
+            matvec_impl: ``sci_solvers.torch`` matvec backend for the real-valued
                 path: ``"torch"`` (default, portable), ``"triton"`` (fused
                 kernel; CUDA + real dtype only, errors otherwise) or ``"auto"``
                 (``"triton"`` on CUDA when available, else ``"torch"``). The
@@ -343,8 +343,11 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
                 device = "cpu"
             if importlib.util.find_spec("fulqrum") is None:
                 raise ImportError(
-                    "hamiltonian_backend='fulqrum' needs the optional fulqrum package; "
-                    "install it with `uv sync --extra fulqrum`."
+                    "hamiltonian_backend='fulqrum' needs the optional fulqrum package. In a "
+                    "clone of sci-solvers, install it with `uv sync --extra fulqrum`. Otherwise "
+                    "install Cython and a C++ compiler with OpenMP, then run "
+                    '`pip install --no-build-isolation "sci-solvers[fulqrum]"`. See '
+                    "https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md."
                 )
         from sci_solvers.fulqrum_ci_problem import FULQRUM_MODES
 
@@ -841,7 +844,7 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
         ``Gba[p,q,r,s] = Gab[r,s,p,q]``. It equals ``Gab`` only when ``Gab`` is symmetric
         under that exchange, which holds for real integrals and for ``n_a == n_b``, but
         not for a complex open shell. The state is a
-        :class:`~torch_sci_solver.torch_impl.pairs.PairSCIState` carrying the flat
+        :class:`~sci_solvers.torch.impl.pairs.PairSCIState` carrying the flat
         amplitudes and the parallel pair-string lists.
 
         For complex Hermitian integrals the pair eigenvector is complex and the RDMs
@@ -849,8 +852,8 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
         ``rdm_pairs``); occupancies use the real diagonal and the energy is the real
         part of ``<dm1, h> + 1/2 <dm2, eri>``.
         """
-        from torch_sci_solver.torch_impl.pairs import PairSCIState
-        from torch_sci_solver.torch_impl.rdm_pairs import (
+        from sci_solvers.torch.impl.pairs import PairSCIState
+        from sci_solvers.torch.impl.rdm_pairs import (
             make_one_rdm_pair_torch,
             make_two_rdm_pair_torch,
         )

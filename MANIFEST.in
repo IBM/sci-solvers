@@ -1,0 +1,10 @@
+# The C++ kernel source is not discovered from the ext_modules list when setup.py loads it by path.
+include src/sci_solvers/energy_solvers/truncated_davidson_solver/cpp/kernels.cpp
+
+# The test suites (tests/test_gdb_sanity_checks.py imports src/sanity_checks) and the benchmark
+# workspace member that pyproject.toml refers to.
+graft tests
+graft packages/torch-sci-solver/tests
+graft benchmark
+graft src/sanity_checks
+global-exclude __pycache__ *.py[cod]

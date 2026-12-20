@@ -17,7 +17,7 @@ from qiskit_sqd.fermion import SCIResult
 class SCIResultWithConvergence(SCIResult):
     """An :class:`SCIResult` carrying the inner (Davidson) eigensolver's state.
 
-    Mirrors ``torch_sci_solver.torch_impl.qiskit_adapter.SCIResultWithConvergence``
+    Mirrors ``sci_solvers.torch.impl.qiskit_adapter.SCIResultWithConvergence``
     without depending on it (the torch package is standalone), so the dice,
     sbd and pyscf solvers can report convergence too.
 

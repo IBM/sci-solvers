@@ -12,7 +12,13 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
+
+try:
+    __version__ = version("sci-solvers")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
 
 # Make a subsequent bare `import sbd` safe on an HPC login node: sbd runs a
 # singleton MPI_Init at import that otherwise hangs probing the cluster fabric.
@@ -25,6 +31,7 @@ _configure_singleton_mpi()
 
 __all__ = [
     "EnergyCalculatorBase",
+    "__version__",
 ]
 
 if TYPE_CHECKING:

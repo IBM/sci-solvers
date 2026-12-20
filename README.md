@@ -3,7 +3,7 @@
 [![CI](https://github.com/IBM/sci-solvers/actions/workflows/ci.yml/badge.svg)](https://github.com/IBM/sci-solvers/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-Zensical-blue)](https://ibm.github.io/sci-solvers/)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://github.com/IBM/sci-solvers/blob/main/pyproject.toml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/IBM/sci-solvers/blob/main/LICENSE)
 
 Selected configuration interaction (SCI) eigensolvers behind one interface. Given sampled
 electronic configurations (for example from a quantum computer, in
@@ -13,7 +13,7 @@ wraps external diagonalizers, provides native CPU/GPU solvers, and ships build r
 the external binaries. Every solver plugs into `qiskit-sqd`'s SQD loop as its
 `sci_solver`, or can be called standalone on CI-string batches.
 
-**⚡ [TorchSCISolver](packages/torch-sci-solver/README.md)** is our native PyTorch/Triton
+**⚡ [TorchSCISolver](https://github.com/IBM/sci-solvers/blob/main/packages/torch-sci-solver/README.md)** is our native PyTorch/Triton
 solver for CPU, GPU and distributed diagonalization. Start with its feature examples,
 or browse the [documentation](https://ibm.github.io/sci-solvers/) and
 [Python API reference](https://ibm.github.io/sci-solvers/api/).
@@ -21,26 +21,68 @@ or browse the [documentation](https://ibm.github.io/sci-solvers/) and
 
 ## Installation
 
-Dependencies are managed with [uv](https://docs.astral.sh/uv/), which is the supported
-install. From a clone of this repository:
+### With uv (recommended)
+
+Dependencies are managed with [uv](https://docs.astral.sh/uv/). From a clone of this
+repository:
 
 ```console
 uv sync
 ```
 
-Optional backends are extras, e.g. `uv sync --extra fulqrum`, `--extra sbd`, or
-`--extra external-solvers` (PRIMME and SLEPc). `torch-sci-solver` (under
-`packages/torch-sci-solver`) is a workspace member installed by `uv sync`. Solvers that
-run an external binary (Dice, EVSL) need it built first; see
-[`scripts/energy_solvers/README.md`](scripts/energy_solvers/README.md).
+Optional backends are extras: `uv sync --extra fulqrum`, `--extra sbd`, `--extra dice`,
+`--extra mpi` (mpi4py), `--extra external-solvers` (PRIMME and SLEPc). The benchmark is a group:
+`uv sync --group benchmark`. `sci_solvers.torch` (code under
+`src/sci_solvers/torch`) is part
+of the `sci-solvers` package. Solvers that run an external binary (Dice, EVSL) need it built
+first; see [`scripts/energy_solvers/README.md`](https://github.com/IBM/sci-solvers/blob/main/scripts/energy_solvers/README.md).
+
+### With pip (from PyPI)
+
+```console
+pip install sci-solvers
+```
+
+The public API is under `sci_solvers`; its TorchSCI engine is
+`sci_solvers.torch`. `torch_sci_solver` remains a backwards-compatible alias but
+may be removed in a future major release.
+
+**Extras** (`pip install "sci-solvers[<extra>]"`) install source distributions: PyPI has no
+wheels for these packages, so each one builds on your computer and needs the listed
+native prerequisites:
+
+| Extra | Notes |
+|---|---|
+| `primme` | C compiler and BLAS/LAPACK headers (Xcode Command Line Tools on macOS) |
+| `slepc` | Builds PETSc and SLEPc; real scalars only. `external-solvers` = `primme` + `slepc` |
+| `mpi` | `mpi4py` for MPI runs (truncated Davidson `distributed` MPI backend); needs an MPI library and launcher. Included in `sbd` |
+| `sbd` | MPI (`mpicxx`) and BLAS; the GPU build needs the NVIDIA HPC SDK. See the [SBD guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/sbd.md) |
+| `sbd-gpu` | Prerequisite: install the CUDA 12.6 `torch` first (`pip install torch --index-url https://download.pytorch.org/whl/cu126`), which `sbd` requires. pip cannot select that index for you. The extra then installs the SBD Python bindings |
+| `fulqrum` | C++/Cython with OpenMP. See the [fulqrum guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md) (needs `cython` and `clang_omp.sh`) |
+
+For a CPU-only `torch` (smaller than the default PyPI build), install it before `sci-solvers`:
+`pip install torch --index-url https://download.pytorch.org/whl/cpu`.
+
+**Other optional dependencies:**
+- **Dice:** installing the wrapper at the tested revision and building the `Dice` binary are
+  described in the [Dice guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/dice.md).
+- **EVSL:** build `libevsl` with `scripts/energy_solvers/build_evsl.sh`
+  and set `SCI_SOLVERS_EVSL_LIB` to the path of the built shared library (the script prints it).
+- **Benchmark:** `pip install
+  "sci-solvers-benchmark @ git+https://github.com/IBM/sci-solvers#subdirectory=benchmark"`. See
+  [`benchmark/README.md`](https://github.com/IBM/sci-solvers/blob/main/benchmark/README.md).
+- **C++ kernel** (truncated Davidson `backend="cpp"`): the PyPI wheel has no compiled code, so
+  the kernel is built by reinstalling `sci-solvers` from its source distribution with a C++
+  compiler: `pip install --no-binary sci-solvers --force-reinstall --no-deps sci-solvers`.
+  On macOS, `brew install libomp` first to get a multi-threaded build.
 
 ## Supported solvers
 
 * **TorchSCISolver** (`torch_sci`) — our native PyTorch/Triton solver for CPU,
   GPU and distributed diagonalization, with TPB and GDB bases; see
-  [features](packages/torch-sci-solver/README.md),
+  [features](https://github.com/IBM/sci-solvers/blob/main/packages/torch-sci-solver/README.md),
   [API](https://ibm.github.io/sci-solvers/api/sci_solvers/energy_solvers/torch_sci_solver/)
-  and [code](src/sci_solvers/energy_solvers/torch_sci_solver.py).
+  and [code](https://github.com/IBM/sci-solvers/blob/main/src/sci_solvers/energy_solvers/torch_sci_solver.py).
 * **PySCF** (`pyscf`) — the selected-CI reference solver
   ([Sun et al., 2020, J. Chem. Phys.](https://doi.org/10.1063/5.0006074));
   see [code](https://github.com/pyscf/pyscf).
@@ -58,8 +100,8 @@ run an external binary (Dice, EVSL) need it built first; see
   [Cotton, 2022, J. Chem. Phys.](https://doi.org/10.1063/5.0115796))
   for real or complex Hermitian integrals, on spatial, spinless and explicit
   pair (GDB) bases, with an optional fully sparse torch/GPU backend;
-  see [code](src/sci_solvers/energy_solvers/truncated_davidson_solver) and
-  [guide](docs/solvers/truncated_davidson.md).
+  see [code](https://github.com/IBM/sci-solvers/tree/main/src/sci_solvers/energy_solvers/truncated_davidson_solver) and
+  [guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/truncated_davidson.md).
 * **General-algebra solvers** — **ARPACK**, **Davidson**, **LOBPCG**, **PRIMME**,
   **SLEPc**, **EVSL** and **PySCF Davidson**, with a shared Hamiltonian reduction
   and multi-root interface. Method references and code are listed below.
@@ -67,7 +109,7 @@ run an external binary (Dice, EVSL) need it built first; see
   supporting TPB, GDB and spinless systems with real or complex integrals.
   Select it with `hamiltonian_backend="fulqrum"` and install with `uv sync --extra fulqrum`;
   see [code](https://github.com/qiskit-community/fulqrum) and
-  [guide](docs/solvers/fulqrum.md).
+  [guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md).
 
 ### General-algebra solvers (multi-root)
 
@@ -82,7 +124,7 @@ interface returns the ground state of each batch.
   [SciPy interface](https://github.com/scipy/scipy).
 * **Davidson** (`davidson`) — our matrix-free block-Davidson implementation
   ([Davidson, 1975, J. Comput. Phys.](https://doi.org/10.1016/0021-9991(75)90065-0));
-  see [code](src/sci_solvers/energy_solvers/general_algebra_solvers/davidson.py).
+  see [code](https://github.com/IBM/sci-solvers/blob/main/src/sci_solvers/energy_solvers/general_algebra_solvers/davidson.py).
 * **LOBPCG** (`lobpcg`) — SciPy's block eigensolver with a diagonal preconditioner
   ([Knyazev, 2001, SIAM J. Sci. Comput.](https://doi.org/10.1137/S1064827500366124));
   see [code](https://github.com/scipy/scipy).
@@ -99,12 +141,12 @@ interface returns the ground state of each batch.
 * **EVSL** (`evsl`) — filtered Lanczos for interval eigenvalues
   ([Li et al., 2019, SIAM J. Sci. Comput.](https://doi.org/10.1137/18M1170935));
   see [code](https://github.com/eigs/EVSL). Requires a locally built `libevsl`;
-  see [build instructions](scripts/energy_solvers/README.md).
+  see [build instructions](https://github.com/IBM/sci-solvers/blob/main/scripts/energy_solvers/README.md).
 
 Install all external backends at once with `uv sync --extra external-solvers`.
 
 The general-algebra solvers share a Hamiltonian interface and support multi-root
-solving. See the [guide](docs/solvers/general_algebra.md) for basis modes,
+solving. See the [guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/general_algebra.md) for basis modes,
 spin projection and optional backends.
 
 ### TorchSCISolver basis modes: TPB vs GDB
@@ -116,8 +158,8 @@ spin projection and optional backends.
 
 For GDB, preserve the alpha/beta pairing. `bitstring_matrix_to_ci_strs` deduplicates
 spin sets independently and is intended for TPB. Use
-`torch_sci_solver.diagonalize_fermionic_hamiltonian_pairs` for a GDB SQD loop.
-See the [solver guide](docs/solvers/torch_sci.md) for input formats and options.
+`sci_solvers.torch.diagonalize_fermionic_hamiltonian_pairs` for a GDB SQD loop.
+See the [solver guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/torch_sci.md) for input formats and options.
 
 ### TorchSCISolver distributed diagonalization (one subspace across GPUs)
 
@@ -149,7 +191,7 @@ from Hartree–Fock excitation levels. GDB used FP32 arithmetic and Davidson sto
 TPB used FP64 arithmetic and FP32 Davidson storage. Davidson size was 20 for
 single-GPU GDB, 2 for eight-GPU GDB, and 4 for TPB. All runs used residual
 tolerance 5e-3.
-See the [distributed guide](docs/distributed_state_vector.md#capacity-and-memory)
+See the [distributed guide](https://github.com/IBM/sci-solvers/blob/main/docs/distributed_state_vector.md#capacity-and-memory)
 for settings and memory guidance.
 
 To distribute one TPB subspace across eight GPUs, save the following as `solve.py`
@@ -199,13 +241,13 @@ Each subspace must fit on one GPU. This setting parallelizes batches; use
 
 ## Example usage
 
-See [`src/examples`](src/examples) for runnable scripts, and
-[`docs/solvers`](docs/solvers/README.md) for a guide to every solver. A minimal SQD run
+See [`src/examples`](https://github.com/IBM/sci-solvers/tree/main/src/examples) for runnable scripts, and
+[`docs/solvers`](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/README.md) for a guide to every solver. A minimal SQD run
 with the `torch_sci` solver:
 
 ```python
 from qiskit_sqd.fermion import diagonalize_fermionic_hamiltonian
-from torch_sci_solver.shots import load_shots_bit_array
+from sci_solvers.torch.shots import load_shots_bit_array
 
 from sci_solvers.energy_solvers.factory import create_solver
 from sci_solvers.hamiltonian import HamiltonianData
@@ -253,7 +295,7 @@ Tests that need an external binary, a GPU, or an optional extra skip when it is 
 The FCIDUMPs and samples of SqDRIFT hardware shots of methane and benzoic acid (IDs 001 and
 182 of the [SQD molecules dataset](https://doi.org/10.5281/zenodo.23286514)) used by some
 tests are bundled (see
-[`packages/torch-sci-solver/torch_sci_solver/data/README.md`](packages/torch-sci-solver/torch_sci_solver/data/README.md)).
+[`src/sci_solvers/torch/data/README.md`](https://github.com/IBM/sci-solvers/blob/main/src/sci_solvers/torch/data/README.md)).
 
 Lint, format, and type-check:
 
@@ -280,14 +322,14 @@ with `git commit -s`.
 
 ## License
 
-[Apache License 2.0](LICENSE). Every source file carries the header in
-[`LICENSE.tmpl`](LICENSE.tmpl).
+[Apache License 2.0](https://github.com/IBM/sci-solvers/blob/main/LICENSE). Every source file carries the header in
+[`LICENSE.tmpl`](https://github.com/IBM/sci-solvers/blob/main/LICENSE.tmpl).
 
 Parts of `torch-sci-solver` are modified Python ports of RIKEN's
-[SBD](https://github.com/r-ccs-cms/sbd) (Apache-2.0); see [`NOTICE`](NOTICE) for the
+[SBD](https://github.com/r-ccs-cms/sbd) (Apache-2.0); see [`NOTICE`](https://github.com/IBM/sci-solvers/blob/main/NOTICE) for the
 copyright holders. The bundled test data is from the SQD molecules dataset
 (CDLA-Permissive-2.0); see
-[`packages/torch-sci-solver/torch_sci_solver/data/README.md`](packages/torch-sci-solver/torch_sci_solver/data/README.md).
+[`src/sci_solvers/torch/data/README.md`](https://github.com/IBM/sci-solvers/blob/main/src/sci_solvers/torch/data/README.md).
 
 ## Citation
 

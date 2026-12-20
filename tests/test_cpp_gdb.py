@@ -30,6 +30,7 @@ from torch_sci_solver.torch_impl.rdm_pairs import _inter_to_block_signs_pair
 cpp = pytest.importorskip(
     "sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper",
     reason="C++ kernel extension not built (run `uv sync` / `uv pip install -e .`)",
+    exc_type=ImportError,
 )
 from sci_solvers.eigen_problem import PairCIProblem  # noqa: E402
 from sci_solvers.energy_solvers.truncated_davidson_solver.calc_trunc_pcr import (  # noqa: E402

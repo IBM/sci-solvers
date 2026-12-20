@@ -10,7 +10,7 @@ Two diagonalization modes are exposed through the ``mode`` constructor argument:
   directly to the package's :func:`sbd.sbd_solver.solve_sci_batch`.
 
 - ``mode="gdb"`` (General-Determinant Basis): each batch's subspace is an
-  explicit sparse determinant list. Following ``torch_sci_solver``'s established
+  explicit sparse determinant list. Following ``sci_solvers.torch``'s established
   ``mode="gdb"`` contract, the ``(strs_a, strs_b)`` arrays are treated as
   **parallel length-N pair lists** — index ``i`` defines determinant
   ``(alpha_i, beta_i)`` — NOT an outer product. This is deliberately *not* a
@@ -29,10 +29,10 @@ convention PySCF and ``SCIState`` assume by a per-determinant-pair sign. In
 ``SCIState`` it returns itself, so downstream ``<S^2>`` and RDMs are correct without a
 further conversion here; converting again would put the signs back and give a singlet a
 spuriously large ``<S^2>`` even though the energy is exact. ``mode="gdb"`` instead
-returns a flat :class:`~torch_sci_solver.torch_impl.pairs.PairSCIState` over the
+returns a flat :class:`~sci_solvers.torch.impl.pairs.PairSCIState` over the
 diagonalized ``(alpha_i, beta_i)`` pairs, left in interleaved-Wick parity — the same
 contract and convention as the general-algebra solvers' ``mode="gdb"``
-(``torch_sci_solver``'s pair RDM builders assume it by default).
+(``sci_solvers.torch``'s pair RDM builders assume it by default).
 
 Returned energy
 ---------------
@@ -81,7 +81,6 @@ from typing import Any, List, Tuple, cast
 import numpy as np
 import torch
 from qiskit_sqd.fermion import SCIResult
-from torch_sci_solver.torch_impl.pairs import PairSCIState
 
 from sci_solvers._mpi_singleton import configure_singleton_mpi
 from sci_solvers.eigen_problem import EigenProblem
@@ -92,6 +91,7 @@ from sci_solvers.energy_calculation_base import (
     reject_spinless_nelec,
 )
 from sci_solvers.hamiltonian import HamiltonianData
+from sci_solvers.torch.impl.pairs import PairSCIState
 
 _VALID_MODES = ("tpb", "gdb")
 
@@ -228,8 +228,16 @@ class SBDSolver(EnergyCalculatorBase):
 
         # Lazy import so the class stays importable/registrable without the
         # optional `sbd` backend installed (mirrors TorchSCISolver).
-        import sbd
-        from sbd.device_config import DeviceConfig
+        try:
+            import sbd
+            from sbd.device_config import DeviceConfig
+        except ImportError as exc:
+            raise ImportError(
+                "SBDSolver requires the `sbd` package. Install the optional extra: "
+                '`uv sync --extra sbd` in a clone of sci-solvers, or `pip install "sci-solvers[sbd]"`. It builds '
+                "from source against MPI and BLAS; see "
+                "https://github.com/IBM/sci-solvers/blob/main/docs/solvers/sbd.md."
+            ) from exc
 
         super().__init__(hamiltonian=hamiltonian, symmetrize_spin=symmetrize_spin, verbose=verbose)
 
@@ -460,7 +468,7 @@ class SBDSolver(EnergyCalculatorBase):
         treated as parallel length-N lists: determinant ``i`` is ``(alpha_i,
         beta_i)``, encoded into one ``2 * norb``-bit configuration with bit
         ``2k`` = alpha orbital ``k`` and bit ``2k + 1`` = beta orbital ``k`` (the
-        convention shared by ``sbd.gdb_diag`` and ``torch_sci_solver``).
+        convention shared by ``sbd.gdb_diag`` and ``sci_solvers.torch``).
         """
         from sbd.sbd_solver import (
             SBD_DEFAULT_BIT_LENGTH,
@@ -667,7 +675,7 @@ def _pack_gdb_dets(
     Each determinant is a ``2 * norb``-bit configuration where bit ``2k`` is the
     occupation of spin-alpha orbital ``k`` and bit ``2k + 1`` that of spin-beta
     orbital ``k`` — the encoding ``sbd.gdb_diag`` documents and
-    ``torch_sci_solver`` shares. A determinant is the backend's word-vector form:
+    ``sci_solvers.torch`` shares. A determinant is the backend's word-vector form:
     a ``list[size_t]`` where word ``w`` holds interleaved bits
     ``[w * bit_length, (w + 1) * bit_length)`` little-endian — exactly what
     ``backend.from_string`` produces. Duplicate ``(alpha, beta)`` pairs collapse

@@ -79,8 +79,9 @@ def _import_mpi():
         raise ImportError(
             "distributed={'backend': 'mpi'} requires the mpi4py package and a "
             "working MPI runtime, which are not available in this environment. "
-            "Install the package (it is a project dependency, so `uv sync` or "
-            "`pip install mpi4py` provides it) and launch the solver with an MPI "
+            "Install the `mpi` extra (`uv sync --extra mpi` in a clone, or "
+            '`pip install "sci-solvers[mpi]"`), which needs an MPI library, and launch the '
+            "solver with an MPI "
             "launcher, e.g. `mpiexec -n 2 python script.py` or "
             "`srun -n 2 python script.py`."
         ) from exc

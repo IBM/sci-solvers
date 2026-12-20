@@ -203,7 +203,7 @@ It is fully sparse: it never allocates a dense CI vector or a dense Hamiltonian,
 and it generates determinant connections in chunks. `chunk_size` bounds the
 torch backend's scratch memory. The integral bundles, Slater-Condon evaluators,
 on-the-fly diagonals and the flat spinless excitation stream come from
-`torch_sci_solver`; only the sparse container, connection chunking and Davidson
+`sci_solvers.torch`; only the sparse container, connection chunking and Davidson
 driver are local.
 
 `kernel` selects the connection kernel for `backend="torch"`. `"auto"` (default)
@@ -292,7 +292,8 @@ The torch backend is reserved for the separate `gloo`/`nccl` transport;
 requesting MPI with `backend="torch"` raises rather than silently changing
 engines. `mpi4py` is imported lazily; if it or a working MPI
 runtime is unavailable, only an MPI solve raises an `ImportError` naming
-`mpi4py` and the launcher command.
+`mpi4py` and the launcher command. `mpi4py` comes with the `mpi` extra
+(`uv sync --extra mpi` in a clone, `pip install "sci-solvers[mpi]"`); it needs an MPI library.
 
 `spin_sq` has no native effect. `symmetrize_spin` performs post-solve amplitude
 symmetrization rather than spin projection.

@@ -64,7 +64,8 @@ class SlepcSolver(SpinFilterMixin, GeneralAlgebraSolverBase):
         except ImportError as exc:
             raise ImportError(
                 "SlepcSolver requires slepc4py. Install the optional extra: "
-                "`uv sync --extra slepc` (or --extra external-solvers)."
+                '`uv sync --extra slepc` in a clone of sci-solvers, or `pip install "sci-solvers[slepc]"` '
+                "(`external-solvers` includes it). It builds PETSc and SLEPc from source, which is slow."
             ) from exc
 
         comm = self.comm or PETSc.COMM_SELF
