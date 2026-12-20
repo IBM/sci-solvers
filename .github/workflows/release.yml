@@ -126,7 +126,8 @@ jobs:
         with:
           enable-cache: false
       - name: Build a wheel from the sdist with the C++ kernel
-        run: uv build --no-sources --wheel --out-dir dist-from-sdist dist/*.tar.gz
+        # The wheel must match the Python of the test environment below (3.12), not the runner default.
+        run: uv build --python 3.12 --no-sources --wheel --out-dir dist-from-sdist dist/*.tar.gz
       - name: The wheel is platform-tagged and holds the compiled kernel
         run: |
           ls dist-from-sdist
