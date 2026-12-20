@@ -31,7 +31,7 @@ uv sync
 ```
 
 Optional backends are extras: `uv sync --extra fulqrum`, `--extra sbd`, `--extra dice`,
-`--extra external-solvers` (PRIMME and SLEPc). The benchmark is a group:
+`--extra mpi` (mpi4py), `--extra external-solvers` (PRIMME and SLEPc). The benchmark is a group:
 `uv sync --group benchmark`. `sci_solvers.torch` (code under
 `src/sci_solvers/torch`) is part
 of the `sci-solvers` package. Solvers that run an external binary (Dice, EVSL) need it built
@@ -55,6 +55,7 @@ native prerequisites:
 |---|---|
 | `primme` | C compiler and BLAS/LAPACK headers (Xcode Command Line Tools on macOS) |
 | `slepc` | Builds PETSc and SLEPc; real scalars only. `external-solvers` = `primme` + `slepc` |
+| `mpi` | `mpi4py` for MPI runs (truncated Davidson `distributed` MPI backend); needs an MPI library and launcher. Included in `sbd` |
 | `sbd` | MPI (`mpicxx`) and BLAS; the GPU build needs the NVIDIA HPC SDK. See the [SBD guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/sbd.md) |
 | `sbd-gpu` | Prerequisite: install the CUDA 12.6 `torch` first (`pip install torch --index-url https://download.pytorch.org/whl/cu126`), which `sbd` requires. pip cannot select that index for you. The extra then installs the SBD Python bindings |
 | `fulqrum` | C++/Cython with OpenMP. See the [fulqrum guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md) (needs `cython` and `clang_omp.sh`) |

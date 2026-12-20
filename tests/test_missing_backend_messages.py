@@ -44,3 +44,12 @@ def test_sbd_missing_message(monkeypatch):
     _hide(monkeypatch, "sbd", "sbd.device_config")
     with pytest.raises(ImportError, match=r"sci-solvers\[sbd\]"):
         create_solver("sbd", symmetrize_spin=True)
+
+
+def test_mpi_missing_message(monkeypatch):
+    """The MPI transport names the mpi extra when ``mpi4py`` cannot be imported."""
+    from sci_solvers.energy_solvers.truncated_davidson_solver import distributed_mpi
+
+    _hide(monkeypatch, "mpi4py", "mpi4py.MPI")
+    with pytest.raises(ImportError, match=r"sci-solvers\[mpi\]"):
+        distributed_mpi._import_mpi()

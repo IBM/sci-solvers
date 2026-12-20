@@ -9,6 +9,9 @@ First release on PyPI.
 
 ### Changed
 
+- `mpi4py` is no longer a base dependency. It is the new `mpi` extra (`uv sync --extra mpi`,
+  `pip install "sci-solvers[mpi]"`), which the `sbd` extra includes. Install it to use the MPI
+  backend of the truncated Davidson solver.
 - One distribution, `sci-solvers`, now exposes the TorchSCI engine at
   `sci_solvers.torch`. `torch_sci_solver` is retained as a backwards-compatible
   alias and may be removed in a future major release. The separate `torch-sci-solver` project

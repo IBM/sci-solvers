@@ -3413,7 +3413,6 @@ source = { editable = "." }
 dependencies = [
     { name = "jsonargparse" },
     { name = "loguru" },
-    { name = "mpi4py" },
     { name = "numba" },
     { name = "numpy" },
     { name = "nvidia-ml-py" },
@@ -3446,13 +3445,18 @@ external-solvers = [
 fulqrum = [
     { name = "fulqrum" },
 ]
+mpi = [
+    { name = "mpi4py" },
+]
 primme = [
     { name = "primme" },
 ]
 sbd = [
+    { name = "mpi4py" },
     { name = "sbd-eigensolver" },
 ]
 sbd-gpu = [
+    { name = "mpi4py" },
     { name = "sbd-eigensolver" },
     { name = "torch", version = "2.14.1+cu126", source = { registry = "https://download.pytorch.org/whl/cu126" }, marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-11-sci-solvers-sbd-gpu') or (extra == 'extra-11-sci-solvers-cpu' and extra == 'extra-11-sci-solvers-sbd-gpu')" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple/" }, marker = "(platform_machine != 'x86_64' and extra == 'extra-11-sci-solvers-sbd-gpu') or (sys_platform != 'linux' and extra == 'extra-11-sci-solvers-sbd-gpu') or (extra == 'extra-11-sci-solvers-cpu' and extra == 'extra-11-sci-solvers-sbd-gpu')" },
@@ -3470,6 +3474,7 @@ benchmark = [
 dev = [
     { name = "ipdb" },
     { name = "jupyter" },
+    { name = "mpi4py" },
     { name = "mypy" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -3485,7 +3490,7 @@ requires-dist = [
     { name = "fulqrum", marker = "extra == 'fulqrum'", specifier = ">=0.4.5,<0.5" },
     { name = "jsonargparse" },
     { name = "loguru", specifier = ">=0.7.3" },
-    { name = "mpi4py", specifier = ">=4.0" },
+    { name = "mpi4py", marker = "extra == 'mpi'", specifier = ">=4.0" },
     { name = "numba", specifier = ">=0.66.0" },
     { name = "numpy", specifier = ">=2.3.0" },
     { name = "nvidia-ml-py", specifier = ">=12.0" },
@@ -3498,6 +3503,7 @@ requires-dist = [
     { name = "qiskit-addon-dice-solver", marker = "extra == 'dice'", git = "https://github.com/Qiskit/qiskit-addon-dice-solver?rev=58c45f4106396914ce496c09e21dcb2be073dc34" },
     { name = "qiskit-addon-sqd", specifier = ">=0.10" },
     { name = "sbd-eigensolver", marker = "extra == 'sbd'", specifier = ">=1.7.1" },
+    { name = "sci-solvers", extras = ["mpi"], marker = "extra == 'sbd'", editable = "." },
     { name = "sci-solvers", extras = ["primme", "slepc"], marker = "extra == 'external-solvers'", editable = "." },
     { name = "sci-solvers", extras = ["sbd"], marker = "extra == 'sbd-gpu'", editable = "." },
     { name = "scipy", specifier = ">=1.15.0" },
@@ -3510,13 +3516,14 @@ requires-dist = [
     { name = "torch", marker = "(platform_machine != 'x86_64' and extra == 'sbd-gpu') or (sys_platform != 'linux' and extra == 'sbd-gpu')" },
     { name = "tqdm", specifier = ">=4.70.0" },
 ]
-provides-extras = ["primme", "slepc", "external-solvers", "sbd", "sbd-gpu", "cpu", "dice", "fulqrum"]
+provides-extras = ["primme", "slepc", "external-solvers", "mpi", "sbd", "sbd-gpu", "cpu", "dice", "fulqrum"]
 
 [package.metadata.requires-dev]
 benchmark = [{ name = "sci-solvers-benchmark", editable = "benchmark" }]
 dev = [
     { name = "ipdb" },
     { name = "jupyter", specifier = ">=1.0.0" },
+    { name = "mpi4py", specifier = ">=4.0" },
     { name = "mypy", specifier = ">=1.0.0" },
     { name = "pre-commit", specifier = ">=4.0.1" },
     { name = "pytest", specifier = ">=9.0.3" },

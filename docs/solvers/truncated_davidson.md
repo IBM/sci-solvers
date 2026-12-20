@@ -292,7 +292,8 @@ The torch backend is reserved for the separate `gloo`/`nccl` transport;
 requesting MPI with `backend="torch"` raises rather than silently changing
 engines. `mpi4py` is imported lazily; if it or a working MPI
 runtime is unavailable, only an MPI solve raises an `ImportError` naming
-`mpi4py` and the launcher command.
+`mpi4py` and the launcher command. `mpi4py` comes with the `mpi` extra
+(`uv sync --extra mpi` in a clone, `pip install "sci-solvers[mpi]"`); it needs an MPI library.
 
 `spin_sq` has no native effect. `symmetrize_spin` performs post-solve amplitude
 symmetrization rather than spin projection.

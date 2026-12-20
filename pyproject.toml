@@ -22,7 +22,6 @@ dependencies = [
     "numpy>=2.3.0",
     "scipy>=1.15.0",
     "loguru>=0.7.3",
-    "mpi4py>=4.0",
     "pyyaml",
     "jsonargparse",
     "numba>=0.66.0",
@@ -65,6 +64,9 @@ primme = ["primme"]
 slepc = ["slepc4py", "slepc", "petsc"]
 # external-solvers: `primme` and `slepc` together.
 external-solvers = ["sci-solvers[primme,slepc]"]
+# mpi: mpi4py for the MPI paths (`distributed={"backend": "mpi"}` of the truncated Davidson
+# solver, and `sbd`). It installs from wheels; running MPI code needs an MPI library and launcher.
+mpi = ["mpi4py>=4.0"]
 # sbd: RIKEN's in-process SBD eigensolver (`import sbd`), backing the `"sbd"`
 # solver (TPB + GDB modes). It has NO PyPI wheel — the PyPI sdist (which carries
 # the vendored SBD sources) compiles a pybind11 extension against local MPI/BLAS
@@ -78,7 +80,7 @@ external-solvers = ["sci-solvers[primme,slepc]"]
 # >= 1.7.1: from 1.7.1 the package returns the TPB state in PySCF's sign
 # convention (sbd-eigensolver-python #62, backported in #63), which `SBDSolver`
 # relies on; 1.7.0 and earlier releases return SBD's own convention.
-sbd = ["sbd-eigensolver>=1.7.1"]
+sbd = ["sbd-eigensolver>=1.7.1", "sci-solvers[mpi]"]
 # sbd-gpu: `sbd` plus a torch built on a CUDA 12 runtime (PyTorch cu126 index), which the sbd
 # GPU backend requires (see docs/solvers/sbd.md). Use `uv sync --extra sbd-gpu` on GPU nodes;
 # `SBDSolver` warns at construction when another CUDA runtime is loaded.
@@ -205,6 +207,7 @@ dev = [
     # provides the multi-root API `DICESolver` needs, so `uv sync` and CI still install it.
     "qiskit-addon-dice-solver>=0.3.0",
     "jupyter>=1.0.0",
+    "mpi4py>=4.0",
     "mypy>=1.0.0",
     "pre-commit>=4.0.1",
     "pytest>=9.0.3",
@@ -386,7 +389,7 @@ python = ">=3.12,<3.15"
 
 # pixi reads this manifest itself and ignores [tool.uv.sources], so repeat those sources.
 [tool.pixi.pypi-dependencies]
-sci-solvers = { path = ".", editable = true }
+sci-solvers = { path = ".", editable = true, extras = ["mpi"] }
 sci-solvers-benchmark = { path = "benchmark", editable = true }
 qiskit-addon-dice-solver = { git = "https://github.com/Qiskit/qiskit-addon-dice-solver", rev = "58c45f4106396914ce496c09e21dcb2be073dc34" }
 # Security floor: setuptools < 83 has a MANIFEST.in Unicode-normalization advisory.

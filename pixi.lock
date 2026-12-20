@@ -1558,7 +1558,6 @@ packages:
   - numpy>=2.3.0
   - scipy>=1.15.0
   - loguru>=0.7.3
-  - mpi4py>=4.0
   - pyyaml
   - jsonargparse
   - numba>=0.66.0
@@ -1574,7 +1573,9 @@ packages:
   - slepc ; extra == 'slepc'
   - petsc ; extra == 'slepc'
   - sci-solvers[primme,slepc] @ ./ ; extra == 'external-solvers'
+  - mpi4py>=4.0 ; extra == 'mpi'
   - sbd-eigensolver>=1.7.1 ; extra == 'sbd'
+  - sci-solvers[mpi] @ ./ ; extra == 'sbd'
   - sci-solvers[sbd] @ ./ ; extra == 'sbd-gpu'
   - torch ; platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'sbd-gpu'
   - torch ; (platform_machine != 'x86_64' and extra == 'sbd-gpu') or (sys_platform != 'linux' and extra == 'sbd-gpu')
