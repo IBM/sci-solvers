@@ -60,7 +60,8 @@ class PrimmeSolver(SpinFilterMixin, GeneralAlgebraSolverBase):
         except ImportError as exc:
             raise ImportError(
                 "PrimmeSolver requires primme. Install the optional extra: "
-                "`uv sync --extra primme` (or --extra external-solvers)."
+                '`uv sync --extra primme` in a clone of sci-solvers, or `pip install "sci-solvers[primme]"` '
+                "(`external-solvers` includes it). It builds from source and needs a C compiler."
             ) from exc
 
         n = problem.dim

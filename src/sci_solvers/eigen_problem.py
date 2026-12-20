@@ -4,7 +4,7 @@ These two objects are backend-agnostic and useful beyond the energy solvers:
 
 * :class:`EigenProblem` owns the Hamiltonian representation for one sampled
   ``alpha x beta`` CI subspace. It exposes a matrix-free ``matvec`` (via
-  ``torch_sci_solver``'s batched kernel), a lazily assembled sparse matrix, the
+  ``sci_solvers.torch``'s batched kernel), a lazily assembled sparse matrix, the
   diagonal (for preconditioning), and a scipy ``LinearOperator`` view. Anything
   that needs to diagonalize a projected CI Hamiltonian can consume it without
   pulling in the SQD pipeline or a specific eigensolver.
@@ -15,7 +15,7 @@ These two objects are backend-agnostic and useful beyond the energy solvers:
   alpha<->beta swap symmetry and exposes one ``+/-1`` parity sector on a packed,
   roughly half-size basis, so an adapter solves the smaller block unchanged.
 
-The matrix-free ``matvec`` reuses ``torch_sci_solver``'s batched Hamiltonian
+The matrix-free ``matvec`` reuses ``sci_solvers.torch``'s batched Hamiltonian
 kernel (already a hard dependency). PySCF's ``contract_2e`` builds the same
 operator but is orders of magnitude slower at large active spaces (seconds per
 matvec at ``norb`` ~ 36 vs sub-millisecond for the torch kernel), which would
@@ -44,7 +44,7 @@ SPDX-License-Identifier: Apache-2.0
 
 
 from dataclasses import dataclass
-from typing import Callable, Tuple
+from typing import Any, Callable, Tuple
 
 import numpy as np
 import scipy.sparse as sps
@@ -79,7 +79,10 @@ def resolve_matvec_impl(matvec_impl: str, device, dtype) -> str:
     a silent downgrade, so a mis-set benchmark config fails loudly.
     ``"batched"`` is a deprecated alias for ``"torch"`` and logs a warning.
     """
-    from torch_sci_solver.torch_impl.matvec_dispatch import MATVEC_IMPLS, _normalize_matvec_impl
+    from sci_solvers.torch.impl.matvec_dispatch import (
+        MATVEC_IMPLS,
+        _normalize_matvec_impl,
+    )
 
     if matvec_impl not in ("auto",) + tuple(MATVEC_IMPLS):
         raise ValueError(
@@ -91,7 +94,7 @@ def resolve_matvec_impl(matvec_impl: str, device, dtype) -> str:
         if dtype.is_complex or dev.type != "cuda":
             return "torch"
         try:
-            from torch_sci_solver.torch_impl.mult_triton import _HAVE_TRITON
+            from sci_solvers.torch.impl.mult_triton import _HAVE_TRITON
         except Exception:
             _HAVE_TRITON = False
         return "triton" if _HAVE_TRITON else "torch"
@@ -113,7 +116,7 @@ class EigenProblem:
     """Projected Hamiltonian on ``span{|a>|b>}``, flat index ``ia * Nb + ib``.
 
     The subspace is the Cartesian product of the alpha and beta CI strings.
-    ``matvec`` and ``hdiag`` are backed by ``torch_sci_solver``'s batched kernel
+    ``matvec`` and ``hdiag`` are backed by ``sci_solvers.torch``'s batched kernel
     (fast at large ``norb``); ``sigma`` bridges its interleaved-Wick parity to
     the spin-block convention so the operator and eigenvectors match PySCF. All
     representations are cached on first use.
@@ -145,7 +148,7 @@ class EigenProblem:
             device: Torch device for the matvec kernel (``"cpu"`` or ``"cuda"``).
             dtype: Torch float dtype (float64 recommended for stability).
             chunk_size: Matvec batch size for the torch kernel.
-            matvec_impl: ``torch_sci_solver`` matvec backend — ``"torch"``
+            matvec_impl: ``sci_solvers.torch`` matvec backend — ``"torch"``
                 (default, portable Torch kernel), ``"triton"`` (fused Triton
                 kernel; real dtype, CUDA only) or ``"auto"`` (``"triton"`` on
                 CUDA when available, else ``"torch"``). ``"batched"`` is a
@@ -167,7 +170,7 @@ class EigenProblem:
         self._H: sps.csr_matrix | None = None
         self._ctx_cache: tuple[Callable, Callable, torch.Tensor, torch.Tensor] | None = None
 
-    # ---- matrix-free matvec (torch_sci_solver batched kernel) ------------
+    # ---- matrix-free matvec (sci_solvers.torch batched kernel) ------------
     def _ctx(self) -> tuple[Callable, Callable, torch.Tensor, torch.Tensor]:
         """Cache the torch matvec/matmat closures, diagonal, and spin-block signs.
 
@@ -180,13 +183,15 @@ class EigenProblem:
         (flattened, length ``dim``).
         """
         if self._ctx_cache is None:
-            from torch_sci_solver.sbd_ref.integrals import setup_integrals_from_pyscf_h1_eri
-            from torch_sci_solver.torch_impl.helpers import generate_all_torch_helpers
-            from torch_sci_solver.torch_impl.integrals import to_torch_integrals
-            from torch_sci_solver.torch_impl.matvec_dispatch import build_matvec
-            from torch_sci_solver.torch_impl.mult import make_diag_terms_torch
-            from torch_sci_solver.torch_impl.rdm import _inter_to_block_signs
-            from torch_sci_solver.torch_impl.sbdiag import _to_int64_python
+            from sci_solvers.torch.impl.helpers import generate_all_torch_helpers
+            from sci_solvers.torch.impl.integrals import to_torch_integrals
+            from sci_solvers.torch.impl.matvec_dispatch import build_matvec
+            from sci_solvers.torch.impl.mult import make_diag_terms_torch
+            from sci_solvers.torch.impl.rdm import _inter_to_block_signs
+            from sci_solvers.torch.impl.sbdiag import _to_int64_python
+            from sci_solvers.torch.sbd_ref.integrals import (
+                setup_integrals_from_pyscf_h1_eri,
+            )
 
             adets = _to_int64_python(self.strs_a.tolist())
             bdets = _to_int64_python(self.strs_b.tolist())
@@ -821,10 +826,10 @@ class PairCIProblem:
     Where :class:`EigenProblem` spans the *Cartesian product* of the alpha and
     beta CI strings (flat index ``ia * Nb + ib``), this problem spans an explicit
     parallel list of ``(alpha_i, beta_i)`` pairs — the "GDB" / general-determinant
-    basis contract used by ``SBDSolver`` and ``torch_sci_solver``. The dimension is
+    basis contract used by ``SBDSolver`` and ``sci_solvers.torch``. The dimension is
     the number of *pairs*, not the product ``Na * Nb``.
 
-    It is backed directly by ``torch_sci_solver``'s vendored **pair engine**
+    It is backed directly by ``sci_solvers.torch``'s vendored **pair engine**
     (``pairs``/``mult_pairs``/``rdm_pairs``/``pair_helpers``), which applies the
     full-determinant Slater--Condon rules to a pair basis. That kernel carries **no
     per-spin parity factorization and no ``sigma`` fold** — the amplitudes are
@@ -905,7 +910,7 @@ class PairCIProblem:
 
         # Build the (deduped, lex-sorted) pair basis eagerly so `dim`, `strs_a`,
         # and `strs_b` reflect the *basis* order the amplitudes come back in.
-        from torch_sci_solver.torch_impl.pairs import pair_basis_from_arrays
+        from sci_solvers.torch.impl.pairs import pair_basis_from_arrays
 
         self.pair_basis = pair_basis_from_arrays(
             strs_a.tolist(), strs_b.tolist(), device=self.device
@@ -915,11 +920,14 @@ class PairCIProblem:
         self.strs_a = self.pair_basis.alpha_of_pair.cpu().numpy().astype(np.int64)
         self.strs_b = self.pair_basis.beta_of_pair.cpu().numpy().astype(np.int64)
 
-        self.pair_helpers = None
+        # The torch pair engine is currently outside the public typing boundary.
+        # Keep this lazy cache untyped rather than importing its implementation
+        # types at module import time.
+        self.pair_helpers: Any = None
         self._ctx_cache: tuple[Callable, torch.Tensor] | None = None
         self._H: sps.csr_matrix | None = None
 
-    # ---- matrix-free matvec (torch_sci_solver pair kernel) ---------------
+    # ---- matrix-free matvec (sci_solvers.torch pair kernel) ---------------
     def _ctx(self) -> tuple[Callable, torch.Tensor]:
         """Cache the pair matvec closure and the Hamiltonian diagonal.
 
@@ -930,11 +938,11 @@ class PairCIProblem:
         operator is already in the amplitude convention the RDM builders expect.
         """
         if self._ctx_cache is None:
-            from torch_sci_solver.torch_impl.mult_pairs import (
+            from sci_solvers.torch.impl.mult_pairs import (
                 make_diag_terms_pair_torch,
                 mult_pair_torch,
             )
-            from torch_sci_solver.torch_impl.pair_helpers import generate_pair_helpers
+            from sci_solvers.torch.impl.pair_helpers import generate_pair_helpers
 
             if self.is_complex:
                 from sci_solvers.complex_ci_problem import _complex_torch_integrals
@@ -943,10 +951,10 @@ class PairCIProblem:
                     self.hcore, self.eri, self.norb, self.device, self.dtype
                 )
             else:
-                from torch_sci_solver.sbd_ref.integrals import (
+                from sci_solvers.torch.impl.integrals import to_torch_integrals
+                from sci_solvers.torch.sbd_ref.integrals import (
                     setup_integrals_from_pyscf_h1_eri,
                 )
-                from torch_sci_solver.torch_impl.integrals import to_torch_integrals
 
                 i0, i1, i2 = setup_integrals_from_pyscf_h1_eri(self.hcore, self.eri, 0.0)
                 integrals = to_torch_integrals(i0, i1, i2, device=self.device, dtype=self.dtype)

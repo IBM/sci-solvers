@@ -27,6 +27,7 @@ from pyscf.fci import cistring
 cpp = pytest.importorskip(
     "sci_solvers.energy_solvers.truncated_davidson_solver.kernels_cpp_wrapper",
     reason="C++ kernel extension not built (run `uv sync` / `uv pip install -e .`)",
+    exc_type=ImportError,
 )
 from sci_solvers.complex_ci_problem import build_selected_complex_ci_problem  # noqa: E402
 from sci_solvers.energy_solvers.truncated_davidson_solver import numba_kernels as nb  # noqa: E402

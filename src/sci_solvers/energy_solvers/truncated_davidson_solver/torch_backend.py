@@ -20,25 +20,25 @@ the incremental subspace and its ``torch.linalg.eigh`` solve, and the
 support-driven product enumeration (torch-sci has no sparse-support product
 excitation table).
 
-Everything physics-related is reused from ``torch_sci_solver``:
+Everything physics-related is reused from ``sci_solvers.torch``:
 
 * integral bundles: ``sbd_ref.integrals.setup_integrals_from_pyscf_h1_eri``
-  plus ``torch_impl.integrals.to_torch_integrals`` for real spatial problems,
-  ``torch_impl.integrals.to_torch_integrals_spinless`` for the flat spinless
+  plus ``impl.integrals.to_torch_integrals`` for real spatial problems,
+  ``impl.integrals.to_torch_integrals_spinless`` for the flat spinless
   embedding, and :func:`sci_solvers.complex_ci_problem._complex_torch_integrals`
   for complex spatial problems;
 * Slater-Condon evaluators: ``one_excite_batch``, ``two_excite_batch``,
   ``zero_excite_batch`` and ``zero_excite_batch_spinless`` from
-  ``torch_impl.determinants``;
-* diagonals: ``make_diag_terms_torch`` (``torch_impl.mult``) and
-  ``make_diag_terms_spinless_torch`` (``torch_impl.mult_spinless``) when
+  ``impl.determinants``;
+* diagonals: ``make_diag_terms_torch`` (``impl.mult``) and
+  ``make_diag_terms_spinless_torch`` (``impl.mult_spinless``) when
   ``precomputed_diag=True``;
 * spinless determinant enumeration: ``SpinlessBasis`` /
   ``spinless_basis_from_array`` and the support-driven ``_stream_spinless``
-  stream from ``torch_impl.spinless_helpers``;
+  stream from ``impl.spinless_helpers``;
 * the interleaved-to-spin-block sign factor from
-  ``torch_impl.rdm_pairs._inter_to_block_signs_pair`` and the occupancy/upper-
-  triangle primitives from ``torch_impl.pair_helpers``;
+  ``impl.rdm_pairs._inter_to_block_signs_pair`` and the occupancy/upper-
+  triangle primitives from ``impl.pair_helpers``;
 * connection kernels: the entry-parallel Triton kernels
   ``apply_single_entries`` / ``apply_double_entries`` on CUDA when Triton is
   importable (``kernel="auto"``), with the batched evaluators as the CPU and
@@ -97,36 +97,6 @@ import numpy as np
 import torch
 from pyscf.fci import cistring
 from scipy.optimize import linear_sum_assignment
-from torch_sci_solver.sbd_ref.integrals import setup_integrals_from_pyscf_h1_eri
-from torch_sci_solver.torch_impl.determinants import (
-    det_from_alpha_beta_batch,
-    one_excite_batch,
-    two_excite_batch,
-    zero_excite_batch,
-    zero_excite_batch_spinless,
-)
-from torch_sci_solver.torch_impl.integrals import (
-    to_torch_integrals,
-    to_torch_integrals_spinless,
-)
-from torch_sci_solver.torch_impl.mult import make_diag_terms_torch
-from torch_sci_solver.torch_impl.mult_entries_triton import (
-    _HAVE_TRITON,
-    apply_double_entries,
-    apply_single_entries,
-)
-from torch_sci_solver.torch_impl.mult_pairs import make_diag_terms_pair_torch
-from torch_sci_solver.torch_impl.mult_spinless import make_diag_terms_spinless_torch
-from torch_sci_solver.torch_impl.pair_helpers import (
-    _bit_positions_of_pattern_multilimb,
-    _triu_indices,
-)
-from torch_sci_solver.torch_impl.pairs import pair_basis_from_arrays
-from torch_sci_solver.torch_impl.rdm_pairs import _inter_to_block_signs_pair
-from torch_sci_solver.torch_impl.spinless_helpers import (
-    _stream_spinless,
-    spinless_basis_from_array,
-)
 
 from sci_solvers.energy_solvers.truncated_davidson_solver import distributed_sparse as _dsp
 from sci_solvers.energy_solvers.truncated_davidson_solver.hamiltonian import (
@@ -134,6 +104,36 @@ from sci_solvers.energy_solvers.truncated_davidson_solver.hamiltonian import (
     insert_reference_strings,
 )
 from sci_solvers.hamiltonian import HamiltonianData
+from sci_solvers.torch.impl.determinants import (
+    det_from_alpha_beta_batch,
+    one_excite_batch,
+    two_excite_batch,
+    zero_excite_batch,
+    zero_excite_batch_spinless,
+)
+from sci_solvers.torch.impl.integrals import (
+    to_torch_integrals,
+    to_torch_integrals_spinless,
+)
+from sci_solvers.torch.impl.mult import make_diag_terms_torch
+from sci_solvers.torch.impl.mult_entries_triton import (
+    _HAVE_TRITON,
+    apply_double_entries,
+    apply_single_entries,
+)
+from sci_solvers.torch.impl.mult_pairs import make_diag_terms_pair_torch
+from sci_solvers.torch.impl.mult_spinless import make_diag_terms_spinless_torch
+from sci_solvers.torch.impl.pair_helpers import (
+    _bit_positions_of_pattern_multilimb,
+    _triu_indices,
+)
+from sci_solvers.torch.impl.pairs import pair_basis_from_arrays
+from sci_solvers.torch.impl.rdm_pairs import _inter_to_block_signs_pair
+from sci_solvers.torch.impl.spinless_helpers import (
+    _stream_spinless,
+    spinless_basis_from_array,
+)
+from sci_solvers.torch.sbd_ref.integrals import setup_integrals_from_pyscf_h1_eri
 
 #: Diagnostics of the most recent ``truncated_davidson_torch`` call.
 #: ``max_tensor_elems`` is the largest dynamic scratch tensor allocated (chunk

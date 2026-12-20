@@ -100,8 +100,8 @@ export LD_LIBRARY_PATH=\$DICE_BUILD_BASE_DIR/env_for_dice/lib:\$LD_LIBRARY_PATH
 Next steps to use this build with sci-solvers
 ============================================
 
-The Python wrapper (qiskit-addon-dice-solver) is installed by 'uv sync'
-directly from git (see pyproject.toml [tool.uv.sources]); it does not
+The Python wrapper (qiskit-addon-dice-solver) is installed by
+'uv sync --extra dice' directly from git (see pyproject.toml [tool.uv.sources]); it does not
 need this build to be present. This script only produces the C++
 'Dice' binary (+ its boost/hdf5 libraries) at
   $DICE_BUILD_BASE_DIR/qiskit-addon-dice-solver/qiskit_addon_dice_solver/bin/

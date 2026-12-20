@@ -4,7 +4,7 @@ Energy solver implementations.
 This module contains concrete implementations of EnergyCalculatorBase
 using different backends:
 - PySCF (CPU, single-node)
-- torch_sci_solver (GPU, CPU, single-node)
+- sci_solvers.torch (GPU, CPU, single-node)
 - DICE (CPU, MPI-based)
 - sbd (GPU, RIKEN's accelerated solver, MPI-based)
 """

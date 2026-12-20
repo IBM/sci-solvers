@@ -30,6 +30,7 @@ __copyright__ = """
 SPDX-License-Identifier: Apache-2.0
 """
 
+import inspect
 import os
 import shutil
 import subprocess
@@ -59,6 +60,14 @@ _TOLERANCES: ContextVar[tuple[float, float | None]] = ContextVar(
     "dice_davidson_tolerances", default=_DEFAULT_TOLERANCES
 )
 
+# The multi-root API (`n_roots`) that DICESolver needs is missing from the 0.3.0 release;
+# only the git revision pinned in pyproject.toml has it. Treat an older install as unusable.
+if _upstream is not None and "n_roots" not in inspect.signature(_upstream.solve_hci).parameters:
+    _UPSTREAM_IMPORT_ERROR = ImportError(
+        "the installed qiskit-addon-dice-solver lacks multi-root support (`n_roots`)"
+    )
+    _upstream = None  # type: ignore[assignment]
+
 _upstream_write_input_files = _upstream._write_input_files if _upstream is not None else None
 
 
@@ -67,13 +76,24 @@ def upstream_available() -> bool:
     return _upstream is not None
 
 
+_DICE_INSTALL_HELP = (
+    "Dice is not installed with the base package. In a clone of sci-solvers, `uv sync --extra "
+    "dice` installs the wrapper. Elsewhere, install it from GitHub (needs a Rust toolchain on "
+    "PATH; use `uv add` instead of `pip install` in a uv project):\n"
+    '  pip install "qiskit-addon-dice-solver @ git+https://github.com/Qiskit/'
+    'qiskit-addon-dice-solver@58c45f4106396914ce496c09e21dcb2be073dc34"\n'
+    "then build the `Dice` binary with scripts/energy_solvers/build_dice.sh from a clone of "
+    "https://github.com/IBM/sci-solvers and point DICE_BINARY at it. Details: "
+    "https://github.com/IBM/sci-solvers/blob/main/docs/solvers/dice.md"
+)
+
+
 def _require_upstream() -> None:
-    """Raise the captured import error when Dice's Python API is unavailable."""
+    """Raise an ``ImportError`` with install instructions when Dice's Python API is unavailable."""
     if _upstream is None:
+        cause = _UPSTREAM_IMPORT_ERROR or ImportError("qiskit_addon_dice_solver is not installed")
         raise ImportError(
-            "qiskit_addon_dice_solver could not be imported, so the Dice solver is "
-            f"unavailable: {_UPSTREAM_IMPORT_ERROR}. Reinstall the package (see "
-            "scripts/energy_solvers/README.md) or use a different solver."
+            f"The Dice solver is unavailable: {cause}. {_DICE_INSTALL_HELP}"
         ) from _UPSTREAM_IMPORT_ERROR
 
 

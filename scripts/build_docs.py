@@ -68,20 +68,20 @@ API = {
     "sci_solvers.energy_solvers.general_algebra_solvers.slepc": ["SlepcSolver"],
     "sci_solvers.energy_solvers.general_algebra_solvers.evsl": ["EvslSolver"],
     "sci_solvers.energy_solvers.general_algebra_solvers.pyscf_davidson": ["PyscfDavidsonSolver"],
-    "torch_sci_solver.qiskit": [
+    "sci_solvers.torch.qiskit": [
         "make_torch_sci_solver",
         "solve_fermion",
         "solve_sci_batch",
         "solve_fermion_from_bit_array_pairs",
         "diagonalize_fermionic_hamiltonian_pairs",
     ],
-    "torch_sci_solver.shots": ["load_shots", "shots_to_bit_array", "load_shots_bit_array"],
-    "torch_sci_solver.torch_impl.qiskit_adapter": [
+    "sci_solvers.torch.shots": ["load_shots", "shots_to_bit_array", "load_shots_bit_array"],
+    "sci_solvers.torch.impl.qiskit_adapter": [
         "TorchSCISolver",
         "EigenStates",
         "SCIResultWithConvergence",
     ],
-    "torch_sci_solver.torch_impl.pairs": [
+    "sci_solvers.torch.impl.pairs": [
         "PairSCIState",
         "PairBasis",
         "StructuralPairBlock",
@@ -89,8 +89,8 @@ API = {
         "pair_basis_from_arrays",
         "structural_pair_basis_from_blocks",
     ],
-    "torch_sci_solver.torch_impl.spinless_helpers": ["SpinlessSCIState", "SpinlessBasis"],
-    "torch_sci_solver.torch_impl.sbdiag": ["diag_torch"],
+    "sci_solvers.torch.impl.spinless_helpers": ["SpinlessSCIState", "SpinlessBasis"],
+    "sci_solvers.torch.impl.sbdiag": ["diag_torch"],
 }
 API_PAGES = {
     f"docs/api/{module.replace('.', '/')}.md": f"api/{module.replace('.', '/')}.md"

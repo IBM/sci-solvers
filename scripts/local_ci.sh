@@ -53,11 +53,11 @@ if [ "$gpu" = 1 ]; then
     sbd_env="${ENERGY_SOLVERS_BUILD_ROOT:-$REPO_ROOT/build/energy_solvers}/sbd_env.sh"
     # shellcheck disable=SC1090
     source "$sbd_env"
-    extras=(--extra sbd-gpu --extra benchmark)
+    extras=(--extra sbd-gpu --group benchmark)
     tests=(pytest -n "$workers")
 else
     export UV_PROJECT_ENVIRONMENT="$REPO_ROOT/build/local_ci_venv"
-    extras=(--extra cpu --extra benchmark)
+    extras=(--extra cpu --group benchmark)
     tests=(pytest -m "not slow" -n "$workers" -v --durations=15)
 fi
 

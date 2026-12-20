@@ -11,6 +11,11 @@ default and needs no compiler. So if no C++ compiler is available, or the
 extension fails to compile, we print a warning and finish the build *without*
 the extension rather than failing the whole install. Requesting ``backend="cpp"``
 at runtime then raises a clear error (see ``kernels_cpp_wrapper.py``).
+
+Setting the environment variable ``SCI_SOLVERS_SKIP_CPP_EXTENSION=1`` skips the extension on
+purpose: the build then produces a pure Python ``py3-none-any`` wheel. The release build sets
+it, so the PyPI wheel carries no compiled code; ``pip install --no-binary sci-solvers
+sci-solvers`` builds the extension from the sdist.
 """
 
 __copyright__ = """
@@ -20,6 +25,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -59,14 +65,21 @@ class _OptionalBuildExt(_pybind_build_ext):
             self.extensions = [e for e in self.extensions if e is not ext]
 
 
-try:
-    _ext_modules = _cpp_build.ext_modules()
-except Exception as exc:  # noqa: BLE001 -- e.g. no compiler resolvable at all
+if os.environ.get("SCI_SOLVERS_SKIP_CPP_EXTENSION") == "1":
     print(
-        f"WARNING: skipping the optional C++ kernel extension: {exc}. "
-        f"The default numba backend is unaffected; only backend='cpp' is disabled.",
+        "Skipping the optional C++ kernel extension: SCI_SOLVERS_SKIP_CPP_EXTENSION=1.",
         file=sys.stderr,
     )
     _ext_modules = []
+else:
+    try:
+        _ext_modules = _cpp_build.ext_modules()
+    except Exception as exc:  # noqa: BLE001 -- e.g. no compiler resolvable at all
+        print(
+            f"WARNING: skipping the optional C++ kernel extension: {exc}. "
+            f"The default numba backend is unaffected; only backend='cpp' is disabled.",
+            file=sys.stderr,
+        )
+        _ext_modules = []
 
 setup(ext_modules=_ext_modules, cmdclass={"build_ext": _OptionalBuildExt})
