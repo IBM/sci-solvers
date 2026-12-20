@@ -47,15 +47,16 @@ The public API is under `sci_solvers`; its TorchSCI engine is
 `sci_solvers.torch`. `torch_sci_solver` remains a backwards-compatible alias but
 may be removed in a future major release.
 
-**Extras** (`pip install "sci-solvers[<extra>]"`) build from source, so they need the listed
-prerequisites:
+**Extras** (`pip install "sci-solvers[<extra>]"`) install source distributions: PyPI has no
+wheels for these packages, so each one builds on your computer and needs the listed
+native prerequisites:
 
 | Extra | Notes |
 |---|---|
 | `primme` | C compiler and BLAS/LAPACK headers (Xcode Command Line Tools on macOS) |
 | `slepc` | Builds PETSc and SLEPc; real scalars only. `external-solvers` = `primme` + `slepc` |
 | `sbd` | MPI (`mpicxx`) and BLAS; the GPU build needs the NVIDIA HPC SDK. See the [SBD guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/sbd.md) |
-| `sbd-gpu` | `sbd` plus `torch`; install the CUDA 12.6 `torch` first (`pip install torch --index-url https://download.pytorch.org/whl/cu126`), which `sbd` requires |
+| `sbd-gpu` | Prerequisite: install the CUDA 12.6 `torch` first (`pip install torch --index-url https://download.pytorch.org/whl/cu126`), which `sbd` requires. pip cannot select that index for you. The extra then installs the SBD Python bindings |
 | `fulqrum` | C++/Cython with OpenMP. See the [fulqrum guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md) (needs `cython` and `clang_omp.sh`) |
 
 For a CPU-only `torch` (smaller than the default PyPI build), install it before `sci-solvers`:

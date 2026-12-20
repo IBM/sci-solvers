@@ -343,8 +343,11 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
                 device = "cpu"
             if importlib.util.find_spec("fulqrum") is None:
                 raise ImportError(
-                    "hamiltonian_backend='fulqrum' needs the optional fulqrum package; "
-                    "install it with `uv sync --extra fulqrum`."
+                    "hamiltonian_backend='fulqrum' needs the optional fulqrum package. In a "
+                    "clone of sci-solvers, install it with `uv sync --extra fulqrum`. Otherwise "
+                    "install Cython and a C++ compiler with OpenMP, then run "
+                    '`pip install --no-build-isolation "sci-solvers[fulqrum]"`. See '
+                    "https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md."
                 )
         from sci_solvers.fulqrum_ci_problem import FULQRUM_MODES
 
