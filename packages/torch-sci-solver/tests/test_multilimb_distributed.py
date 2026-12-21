@@ -172,7 +172,8 @@ def _norb70_integrals() -> tuple[np.ndarray, np.ndarray]:
 def _torch_system(adets: list[int], bdets: list[int], h1: np.ndarray, eri: np.ndarray) -> tuple:
     """Torch integrals, limb strings, helpers, ``hii`` and a random probe vector."""
     I0, I1, I2 = setup_integrals_from_pyscf_h1_eri_vec(h1, eri, 0.0)
-    integrals = to_torch_integrals(I0, I1, I2, device="cpu")
+    # The compact ERI keeps the 70-orbital system near 3.6 GB; the dense torch copy doubled it.
+    integrals = to_torch_integrals(I0, I1, I2, device="cpu", compact_eri=True)
     del I1, I2
     adets_t = _limb_tensor(adets)
     bdets_t = _limb_tensor(bdets)
