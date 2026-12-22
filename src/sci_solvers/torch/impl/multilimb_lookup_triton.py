@@ -18,14 +18,14 @@ except Exception:
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["row_count"])
     def _lookup_kernel(
         rows,
         queries,
         hits,
         indices,
         query_count,
-        row_count: tl.constexpr,
+        row_count,
         limbs: tl.constexpr,
         steps: tl.constexpr,
         block: tl.constexpr,
