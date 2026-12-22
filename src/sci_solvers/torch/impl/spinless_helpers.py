@@ -415,6 +415,7 @@ def _stream_spinless(
     src_dets: "Tensor | None" = None,
     target_dets: "Tensor | None" = None,
     lookup: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]] = _found_in_multilimb,
+    verified_labels: Tensor | None = None,
 ) -> Iterator[dict[str, Tensor]]:
     """Yield chunks of flat single (``order=1``) or double (``order=2``) excitations.
 
@@ -465,7 +466,24 @@ def _stream_spinless(
         occ_pos = _bit_positions_of_pattern_multilimb(src_chunk, n_spinorb, n_particles)
         empty_pos = _bit_positions_of_pattern_multilimb(src_chunk ^ string_mask, n_spinorb, n_empty)
 
-        if order == 1:
+        if verified_labels is not None:
+            occupied_labels = verified_labels[occ_pos]
+            empty_labels = verified_labels[empty_pos]
+            if order == 2:
+                occupied_labels = occupied_labels[:, an_i] ^ occupied_labels[:, an_j]
+                empty_labels = empty_labels[:, cr_i] ^ empty_labels[:, cr_j]
+            allowed = occupied_labels.unsqueeze(2) == empty_labels.unsqueeze(1)
+            ordinal = allowed.flatten().nonzero().flatten()
+            local = ordinal // n_per_det
+            occupied = (ordinal % n_per_det) // empty_labels.shape[1]
+            empty = ordinal % empty_labels.shape[1]
+            k_bra = local + cs
+            if order == 1:
+                an0, cr0 = occ_pos[local, occupied], empty_pos[local, empty]
+            else:
+                an0, an1 = occ_pos[local, an_i[occupied]], occ_pos[local, an_j[occupied]]
+                cr0, cr1 = empty_pos[local, cr_i[empty]], empty_pos[local, cr_j[empty]]
+        elif order == 1:
             an0 = occ_pos.unsqueeze(-1).expand(-1, -1, n_empty).reshape(-1)
             cr0 = empty_pos.unsqueeze(-2).expand(-1, n_particles, -1).reshape(-1)
         else:
@@ -476,13 +494,14 @@ def _stream_spinless(
             cr0 = empty_pos[:, cr_i].unsqueeze(-2).expand(-1, n_op, -1).reshape(-1)
             cr1 = empty_pos[:, cr_j].unsqueeze(-2).expand(-1, n_op, -1).reshape(-1)
 
-        k_bra = (
-            torch
-            .arange(cs, ce, dtype=torch.int64, device=device)
-            .unsqueeze(-1)
-            .expand(-1, n_per_det)
-            .reshape(-1)
-        )
+        if verified_labels is None:
+            k_bra = (
+                torch
+                .arange(cs, ce, dtype=torch.int64, device=device)
+                .unsqueeze(-1)
+                .expand(-1, n_per_det)
+                .reshape(-1)
+            )
         if order == 1:
             target = _flip_bits(src_dets[k_bra], an0, cr0)
         else:
@@ -589,6 +608,27 @@ class SpinlessHelpers:
     basis: SpinlessBasis
     budget_bytes: int = DEFAULT_BUDGET_BYTES
     last_nnz: dict[str, int] = field(default_factory=dict)
+    parity_labels: tuple[int, ...] | None = None
+
+    @cached_property
+    def _verified_labels(self) -> Tensor | None:
+        labels = self.parity_labels
+        if labels is None:
+            return None
+        if len(labels) != self.basis.n_spinorb or any(label not in (0, 1) for label in labels):
+            raise ValueError("parity_labels must supply one binary label per orbital")
+        rows = self.basis.dets
+        folded = torch.zeros_like(rows[:, 0])
+        for limb in range(rows.shape[1]):
+            mask = sum(
+                int(label) << bit for bit, label in enumerate(labels[64 * limb : 64 * (limb + 1)])
+            )
+            folded ^= rows[:, limb] & _to_signed_int64(mask)
+        for shift in (32, 16, 8, 4, 2, 1):
+            folded ^= folded >> shift
+        if not torch.all((folded & 1) == (folded[0] & 1)):
+            return None
+        return torch.tensor(labels, dtype=torch.bool, device=rows.device)
 
     @cached_property
     def _two_limb_keys(self) -> _TwoLimbKeys | None:
@@ -649,6 +689,7 @@ class SpinlessHelpers:
             device=self.basis.device,
             budget_bytes=self.budget_bytes,
             lookup=lookup,
+            verified_labels=self._verified_labels,
         )
 
     def _counted(self, name: str, gen: Iterator[dict[str, Tensor]]) -> Iterator[dict[str, Tensor]]:
@@ -670,6 +711,7 @@ def generate_spinless_helpers(
     basis: SpinlessBasis,
     *,
     budget_bytes: "int | None" = None,
+    parity_labels: tuple[int, ...] | None = None,
 ) -> SpinlessHelpers:
     """Build the streaming excitation-table accessor for a :class:`SpinlessBasis`.
 
@@ -677,4 +719,8 @@ def generate_spinless_helpers(
     flat analogue of
     :func:`~sci_solvers.torch.impl.pair_helpers.generate_pair_helpers`.
     """
-    return SpinlessHelpers(basis=basis, budget_bytes=resolve_budget_bytes(budget_bytes))
+    return SpinlessHelpers(
+        basis=basis,
+        budget_bytes=resolve_budget_bytes(budget_bytes),
+        parity_labels=parity_labels,
+    )
