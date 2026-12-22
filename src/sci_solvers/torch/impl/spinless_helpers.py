@@ -35,7 +35,8 @@ SPDX-License-Identifier: Apache-2.0
 
 
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Optional
+from functools import cached_property
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 import torch
@@ -369,6 +370,36 @@ def basis_init_vector_spinless_torch(
     return w
 
 
+@dataclass(frozen=True)
+class _TwoLimbKeys:
+    first: Tensor
+    second: Tensor
+    keys: Tensor
+
+    @classmethod
+    def from_rows(cls, rows: Tensor) -> "_TwoLimbKeys | None":
+        """Index sorted two-limb rows, or return None if no int64 index can be built."""
+        if rows.shape[1] != 2 or not rows.shape[0]:
+            return None
+        first, first_uid = torch.unique_consecutive(rows[:, 0], return_inverse=True)
+        second, second_uid = torch.unique(rows[:, 1], sorted=True, return_inverse=True)
+        if first.numel() * second.numel() >= 1 << 63:
+            return None
+        return cls(first, second, first_uid * second.numel() + second_uid)
+
+    def lookup(self, rows: Tensor, queries: Tensor) -> tuple[Tensor, Tensor]:
+        """Return exact hits and clamped predecessor indices in signed lexicographic order."""
+        first = queries[:, 0].contiguous()
+        first_uid = torch.searchsorted(self.first, first)
+        present = (first_uid < self.first.numel()) & (
+            self.first[first_uid.clamp(max=self.first.numel() - 1)] == first
+        )
+        past_second = torch.searchsorted(self.second, queries[:, 1].contiguous(), right=True)
+        past_key = first_uid * self.second.numel() + torch.where(present, past_second, 0)
+        uid = (torch.searchsorted(self.keys, past_key) - 1).clamp_min(0)
+        return (rows[uid] == queries).all(dim=1), uid
+
+
 def _stream_spinless(
     *,
     dets: Tensor,
@@ -379,6 +410,7 @@ def _stream_spinless(
     budget_bytes: int,
     src_dets: "Tensor | None" = None,
     target_dets: "Tensor | None" = None,
+    lookup: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]] = _found_in_multilimb,
 ) -> Iterator[dict[str, Tensor]]:
     """Yield chunks of flat single (``order=1``) or double (``order=2``) excitations.
 
@@ -452,7 +484,7 @@ def _stream_spinless(
         else:
             target = _flip_bits(src_dets[k_bra], an0, cr0, an1, cr1)
 
-        found, k_ket = _found_in_multilimb(target_dets, target)
+        found, k_ket = lookup(target_dets, target)
         if not found.any():
             continue
 
@@ -554,6 +586,10 @@ class SpinlessHelpers:
     budget_bytes: int = DEFAULT_BUDGET_BYTES
     last_nnz: dict[str, int] = field(default_factory=dict)
 
+    @cached_property
+    def _two_limb_keys(self) -> _TwoLimbKeys | None:
+        return _TwoLimbKeys.from_rows(self.basis.dets)
+
     def singles(self) -> Iterator[dict[str, Tensor]]:
         """Stream flat single excitations, chunk by chunk."""
         return self._counted("singles", self._stream(order=1))
@@ -596,6 +632,8 @@ class SpinlessHelpers:
         return connected, self._counted("connected_singles", chunks)
 
     def _stream(self, *, order: int) -> Iterator[dict[str, Tensor]]:
+        keys = self._two_limb_keys
+        lookup = _found_in_multilimb if keys is None else keys.lookup
         return _stream_spinless(
             dets=self.basis.dets,
             n_spinorb=self.basis.n_spinorb,
@@ -603,6 +641,7 @@ class SpinlessHelpers:
             order=order,
             device=self.basis.device,
             budget_bytes=self.budget_bytes,
+            lookup=lookup,
         )
 
     def _counted(self, name: str, gen: Iterator[dict[str, Tensor]]) -> Iterator[dict[str, Tensor]]:
