@@ -6,13 +6,9 @@ alpha/beta factorization: the wavefunction lives over an explicit list of
 or an ``(alpha, beta)`` pair list. This module is the flat-determinant
 analogue of :mod:`sci_solvers.torch.impl.pairs` (the basis container +
 initial-vector helper) and
-:mod:`sci_solvers.torch.impl.pair_helpers` (the streaming excitation-
-table generator) — genuinely simpler than both, since there is no per-spin
-partner/uid bookkeeping to maintain: each basis row already *is* the unique
-element, so membership testing is a single ``torch.searchsorted`` against the
-sorted determinant list, with no "expand over partners sharing a spectator"
-step (:func:`~sci_solvers.torch.impl.pair_helpers._stream_same_spin_dedup`'s
-whole reason to exist).
+:mod:`sci_solvers.torch.impl.pair_helpers` (the streaming excitation-table
+generator). Each basis row represents one determinant. Move discovery checks
+membership in the sorted determinant table without tracking spin partners.
 
 Excitation enumeration mirrors :func:`~sci_solvers.torch.impl.pair_helpers.
 _stream_same_spin` (the non-dedup reference there): for each determinant,
@@ -174,9 +170,7 @@ class SpinlessBasis:
             determinants` for the per-limb bit layout — compares first),
             which is :func:`torch.unique`'s own ``dim=0`` row order and is
             *not* the dets' numeric order once ``n_limbs > 1``. Lookups only
-            need self-consistency with that order (every one goes through
-            :func:`~sci_solvers.torch.impl.pair_helpers.
-            _found_in_multilimb`, which compares limbs in the same order) —
+            need self-consistency with that order,
             but the sort order is *not* semantically neutral: the Davidson
             seed used to assume index 0 was the HF determinant, which this
             order only guarantees while ``n_limbs == 1``. The seed is now
@@ -436,9 +430,8 @@ def _stream_spinless(
 
     For each determinant in the chunk, enumerate every way to annihilate
     ``order`` occupied spin-orbitals and create ``order`` empty ones over the
-    whole ``[0, n_spinorb)`` space (no alpha/beta split), keep the candidates
-    whose excited determinant is also in ``target_dets``, via
-    :func:`sci_solvers.torch.impl.pair_helpers._found_in_multilimb`. Mirrors
+    whole ``[0, n_spinorb)`` space (no alpha/beta split). Use ``lookup`` to keep
+    the candidates whose excited determinant is also in ``target_dets``. Mirrors
     :func:`sci_solvers.torch.impl.pair_helpers._stream_same_spin` with
     the per-spin split removed (one enumeration over the full orbital space
     instead of one per spin sector).

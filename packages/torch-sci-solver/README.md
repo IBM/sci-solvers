@@ -215,6 +215,10 @@ solver = make_torch_sci_solver(device="cuda", dtype=torch.complex128)
 results = solver([strs], hcore, eri, nmo, n_total)
 ```
 
+On a single GPU, the flat spinless Triton solver uses fused move discovery
+by default for one- or two-limb bases with at least 100,000 determinants. Set `fused_moves=False` to opt out.
+Standalone Triton lookup uses the same kernel for all widths of two limbs or more.
+
 <a id="feature-spin-sq-penalty"></a>
 ### ⟨S²⟩ penalty
 

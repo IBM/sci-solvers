@@ -2856,6 +2856,13 @@ class TorchSCISolver:
                               and logs a future-removal warning. Use ``"torch"``
                               for identical behavior; prefer ``"auto"`` for
                               available Triton acceleration.
+            fused_moves:      Spinless single-device move discovery. ``"auto"`` uses fused
+                              discovery on supported CUDA bases. ``False`` or ``"off"`` disables it.
+                              ``True`` or ``"on"`` bypasses the automatic size and width thresholds,
+                              not device or backend requirements.
+            parity_labels:    Optional binary orbital labels, indexed by determinant bit.
+                              Single-device flat move generation checks every basis row;
+                              mixed parity or absent labels leave discovery unrestricted.
             mode:             Basis-space mode, ``"tpb"`` (default) or ``"gdb"``.
 
                               ``"tpb"`` — *tensor product basis*, the historical

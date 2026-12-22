@@ -113,8 +113,8 @@ def mult_spinless_torch(
             on the basis's device.
         chunk_size: max entries per Slater-Condon batch, applied within each
             streamed chunk.
-        triton_matvec: route the singles and doubles tables to the
-            entry-parallel Triton kernels
+        triton_matvec: use Triton membership lookup for supported multi-limb tables and
+            route entries to the entry-parallel Triton kernels
             (:func:`~sci_solvers.torch.impl.mult_entries_triton.
             apply_single_entries`, :func:`~sci_solvers.torch.impl.
             mult_entries_triton.apply_double_entries`). An unsupported
