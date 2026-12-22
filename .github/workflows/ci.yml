@@ -1,6 +1,7 @@
 name: CI
 
-# scripts/local_ci.sh runs these same steps locally; keep the two in sync.
+# scripts/local_ci.sh runs these same checks locally. CI additionally shards the tests
+# (core, torch a-g, torch h-z) so each job finishes well within the hosted-runner lifetime.
 
 on:
   push:
@@ -27,6 +28,25 @@ jobs:
     runs-on: ubuntu-latest
     # A hung distributed test would otherwise block the job for GitHub's 6 h default.
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Test file names are split at g/h so every file is covered; keep new test
+          # files starting with a letter for this to hold. The split also separates the
+          # distributed/gdb family (a-g) from the multilimb/pairs family (h-z).
+          - name: core
+            paths: "tests benchmark/tests"
+            workers: "auto"
+            dist: load
+          - name: torch-a
+            paths: "packages/torch-sci-solver/tests/test_[a-g]*.py"
+            workers: "auto"
+            dist: loadscope
+          - name: torch-b
+            paths: "packages/torch-sci-solver/tests/test_[h-z]*.py"
+            workers: "auto"
+            dist: loadscope
     env:
       # Pin the interpreter to the tested one; uv otherwise picks the newest release.
       UV_PYTHON: "3.13"
@@ -36,14 +56,22 @@ jobs:
       MKL_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       NUMBA_NUM_THREADS: "1"
+      # glibc creates a malloc arena per thread; cap it so the multi-process test runs
+      # (xdist workers plus spawned gloo ranks) do not inflate RSS on the 16 GB runner.
+      MALLOC_ARENA_MAX: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+      - name: Runner resources
+        run: nproc && free -h && df -h /
       - name: Install
         run: uv sync --extra cpu --group benchmark
       - name: mypy
         run: uv run --extra cpu --group benchmark mypy
-      - name: Tests
-        run: uv run --extra cpu --group benchmark pytest -m "not slow" -n auto -v --durations=15
+      - name: Tests (${{ matrix.name }})
+        run: >
+          uv run --extra cpu --group benchmark pytest -m "not slow"
+          -n ${{ matrix.workers }} --dist ${{ matrix.dist }} -v --durations=15
+          ${{ matrix.paths }}
