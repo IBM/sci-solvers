@@ -440,7 +440,7 @@ def test_fulqrum_backend_without_fulqrum_raises_import_error(monkeypatch) -> Non
             None if name == "fulqrum" else find_spec(name, *args, **kwargs)
         ),
     )
-    with pytest.raises(ImportError, match="uv sync --extra fulqrum"):
+    with pytest.raises(ImportError, match="temporarily empty"):
         create_solver("arpack", symmetrize_spin=False, hamiltonian_backend="fulqrum")
 
 

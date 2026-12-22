@@ -30,8 +30,11 @@ repository:
 uv sync
 ```
 
-Optional backends are extras: `uv sync --extra fulqrum`, `--extra sbd`, `--extra dice`,
-`--extra mpi` (mpi4py), `--extra external-solvers` (PRIMME and SLEPc). The benchmark is a group:
+Optional backends are extras: `--extra sbd`, `--extra dice`, `--extra mpi` (mpi4py),
+`--extra external-solvers` (PRIMME and SLEPc). The `fulqrum` extra is temporarily a placeholder
+because upstream fulqrum depends on the vulnerable `orjson`; see the
+[guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md) for the manual
+patched install. The benchmark is a group:
 `uv sync --group benchmark`. `sci_solvers.torch` (code under
 `src/sci_solvers/torch`) is part
 of the `sci-solvers` package. Solvers that run an external binary (Dice, EVSL) need it built
@@ -107,9 +110,11 @@ For a CPU-only `torch` (smaller than the default PyPI build), install it before 
   and multi-root interface. Method references and code are listed below.
 * **Fulqrum** — an alternative CPU Hamiltonian builder for the general-algebra solvers,
   supporting TPB, GDB and spinless systems with real or complex integrals.
-  Select it with `hamiltonian_backend="fulqrum"` and install with `uv sync --extra fulqrum`;
-  see [code](https://github.com/qiskit-community/fulqrum) and
+  Select it with `hamiltonian_backend="fulqrum"`; the `fulqrum` extra is temporarily a
+  placeholder (upstream depends on the vulnerable `orjson`), so install a patched fulqrum
+  manually as described in the
   [guide](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md).
+  See [code](https://github.com/qiskit-community/fulqrum).
 
 ### General-algebra solvers (multi-root)
 

@@ -8,37 +8,41 @@ TPB, GDB and spinless bases accept real or complex Hermitian integrals.
 
 ## Installation
 
-Fulqrum is an optional extra compiled locally from source.
+Fulqrum is compiled locally from source.
 
-On Linux:
+**The `fulqrum` extra is temporarily a placeholder and installs nothing.** fulqrum
+0.4.5 and 0.5.0 depend on `orjson`, which has unfixed vulnerabilities, and import it
+unconditionally from `fulqrum/utils/io.py`. The extra keeps its name so existing
+commands (`uv sync --extra fulqrum`, `pip install "sci-solvers[fulqrum]"`) still
+resolve, but you must install a patched fulqrum yourself until upstream publishes a
+release that uses `meteorjson` instead.
 
-```console
-uv sync --extra fulqrum
-```
-
-On macOS, use the compiler wrapper to link against PyTorch's OpenMP runtime:
-
-```console
-CXX="$PWD/scripts/energy_solvers/clang_omp.sh" uv sync --extra fulqrum
-```
-
-Apple's Command Line Tools are required. If reinstalling a build made without the
-wrapper, add `--reinstall-package fulqrum --no-cache`.
-
-With pip on macOS (from PyPI): first activate the virtual environment you install
-`sci-solvers` into (for example `source .venv/bin/activate`; this is not needed with uv, which
-uses the clone's `.venv` itself), because the wrapper runs the environment's `python` from
-`PATH` to find `torch`. fulqrum builds without build
-isolation, so `cython` must be installed first, and the wrapper script comes from a clone of
-this repository:
+A patched 0.4.5 source differs in two places: `fulqrum/utils/io.py` changes
+`import orjson` to `import meteorjson as orjson`, and `requirements.txt` replaces
+`orjson` with `meteorjson`. Install such a source without build isolation:
 
 ```console
-pip install sci-solvers cython
-CXX=/path/to/sci-solvers/scripts/energy_solvers/clang_omp.sh \
-    pip install --no-build-isolation "sci-solvers[fulqrum]"
+git clone https://github.com/Qiskit/qiskit-fulqrum
+# apply the two changes above, then:
+uv pip install --no-build-isolation ./qiskit-fulqrum
 ```
 
-On Linux the system GCC is enough: `pip install "sci-solvers[fulqrum]"`.
+If you accept the orjson risk, the unpatched upstream package works the same way:
+`uv pip install --no-build-isolation fulqrum`.
+
+Cython and a C++ compiler with OpenMP are required. On Linux the system GCC is
+enough. On macOS, use the compiler wrapper to link against PyTorch's OpenMP runtime
+(the wrapper runs the environment's `python` from `PATH` to find `torch`, so activate
+the virtual environment first when using pip):
+
+```console
+CXX="$PWD/scripts/energy_solvers/clang_omp.sh" \
+    uv pip install --no-build-isolation ./qiskit-fulqrum
+```
+
+Apple's Command Line Tools are required. fulqrum builds without build isolation, so
+`cython` must be installed first. If reinstalling a build made without the wrapper,
+add `--force-reinstall --no-cache`.
 
 ## Usage
 
