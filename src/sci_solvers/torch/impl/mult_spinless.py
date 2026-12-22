@@ -135,7 +135,7 @@ def mult_spinless_torch(
     single_chunk = _entry_chunk(chunk_size, budget, _BYTES_PER_SINGLE_ENTRY)
     double_chunk = _entry_chunk(chunk_size, budget, _BYTES_PER_DOUBLE_ENTRY)
 
-    for t in helpers.singles():
+    for t in helpers.singles(triton_lookup=triton_matvec):
         if triton_matvec and apply_single_entries(
             Wb,
             T,
@@ -160,7 +160,7 @@ def mult_spinless_torch(
             chunk_size=single_chunk,
         )
 
-    for t in helpers.doubles():
+    for t in helpers.doubles(triton_lookup=triton_matvec):
         if triton_matvec and apply_double_entries(
             Wb,
             T,

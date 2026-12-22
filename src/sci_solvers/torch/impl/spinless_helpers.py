@@ -44,6 +44,10 @@ from torch import Tensor
 
 from sci_solvers.torch.impl.davidson import SEED_NOISE_SCALE
 from sci_solvers.torch.impl.helpers import _n_limbs
+from sci_solvers.torch.impl.multilimb_lookup_triton import (
+    lookup_multilimb_triton,
+    supports_multilimb_lookup,
+)
 from sci_solvers.torch.impl.pair_helpers import (
     DEFAULT_BUDGET_BYTES,
     _bit_positions_of_pattern_multilimb,
@@ -590,13 +594,13 @@ class SpinlessHelpers:
     def _two_limb_keys(self) -> _TwoLimbKeys | None:
         return _TwoLimbKeys.from_rows(self.basis.dets)
 
-    def singles(self) -> Iterator[dict[str, Tensor]]:
+    def singles(self, *, triton_lookup: bool = False) -> Iterator[dict[str, Tensor]]:
         """Stream flat single excitations, chunk by chunk."""
-        return self._counted("singles", self._stream(order=1))
+        return self._counted("singles", self._stream(order=1, triton_lookup=triton_lookup))
 
-    def doubles(self) -> Iterator[dict[str, Tensor]]:
+    def doubles(self, *, triton_lookup: bool = False) -> Iterator[dict[str, Tensor]]:
         """Stream flat double excitations, chunk by chunk."""
-        return self._counted("doubles", self._stream(order=2))
+        return self._counted("doubles", self._stream(order=2, triton_lookup=triton_lookup))
 
     def connected_singles(self) -> tuple[Tensor, Iterator[dict[str, Tensor]]]:
         """Connected-set singles table for the 2-RDM Gram term.
@@ -631,9 +635,12 @@ class SpinlessHelpers:
         )
         return connected, self._counted("connected_singles", chunks)
 
-    def _stream(self, *, order: int) -> Iterator[dict[str, Tensor]]:
-        keys = self._two_limb_keys
-        lookup = _found_in_multilimb if keys is None else keys.lookup
+    def _stream(self, *, order: int, triton_lookup: bool) -> Iterator[dict[str, Tensor]]:
+        if triton_lookup and supports_multilimb_lookup(self.basis.dets):
+            lookup = lookup_multilimb_triton
+        else:
+            keys = self._two_limb_keys
+            lookup = _found_in_multilimb if keys is None else keys.lookup
         return _stream_spinless(
             dets=self.basis.dets,
             n_spinorb=self.basis.n_spinorb,
