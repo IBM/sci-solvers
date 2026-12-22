@@ -37,7 +37,7 @@ SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass, field
 from functools import cached_property
 from math import comb
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 
 import numpy as np
 import torch
@@ -68,6 +68,18 @@ from sci_solvers.torch.impl.pairs import (
 # per-pair spectator key — just the candidate's excitation indices, its
 # target determinant, and the searchsorted result.
 _TEMPS_PER_CANDIDATE = {"singles": 8, "doubles": 12}
+_AUTO_FUSED_MIN_ROWS = 100_000
+FusedMoves = Literal["auto", "on", "off"] | bool
+
+
+def _fused_moves_policy(value: FusedMoves) -> Literal["auto", "on", "off"]:
+    if value is True:
+        return "on"
+    if value is False:
+        return "off"
+    if value not in ("auto", "on", "off"):
+        raise ValueError(f"fused_moves must be 'auto', 'on', 'off', True or False, got {value!r}")
+    return value
 
 
 def _chunk_dets(n_per_det: int, kind: str, budget_bytes: int) -> int:
@@ -612,11 +624,17 @@ class SpinlessHelpers:
     budget_bytes: int = DEFAULT_BUDGET_BYTES
     last_nnz: dict[str, int] = field(default_factory=dict)
     parity_labels: tuple[int, ...] | None = None
-    fused_moves: bool = False
+    fused_moves: FusedMoves = "auto"
 
     @cached_property
     def _use_fused_moves(self) -> bool:
-        return self.fused_moves and moves_available(self.basis.dets, self.basis.n_spinorb)
+        policy = _fused_moves_policy(self.fused_moves)
+        if policy == "off" or (
+            policy == "auto"
+            and (self.basis.n_limbs not in (1, 2) or self.basis.dim < _AUTO_FUSED_MIN_ROWS)
+        ):
+            return False
+        return moves_available(self.basis.dets, self.basis.n_spinorb)
 
     @cached_property
     def _verified_labels(self) -> Tensor | None:
@@ -772,7 +790,7 @@ def generate_spinless_helpers(
     *,
     budget_bytes: "int | None" = None,
     parity_labels: tuple[int, ...] | None = None,
-    fused_moves: bool = False,
+    fused_moves: FusedMoves = "auto",
 ) -> SpinlessHelpers:
     """Build the streaming excitation-table accessor for a :class:`SpinlessBasis`.
 
