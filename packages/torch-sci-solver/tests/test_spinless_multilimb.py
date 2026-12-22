@@ -38,13 +38,16 @@ import itertools
 import numpy as np
 import pytest
 import torch
+from torch_sci_solver.torch_impl import multilimb_lookup_triton as lookup_backend
 from torch_sci_solver.torch_impl.integrals import to_torch_integrals_spinless
 from torch_sci_solver.torch_impl.mult_spinless import (
     make_diag_terms_spinless_torch,
     mult_spinless_torch,
 )
+from torch_sci_solver.torch_impl.pair_helpers import _found_in_multilimb
 from torch_sci_solver.torch_impl.rdm_spinless import spinless_rdm12_torch
 from torch_sci_solver.torch_impl.spinless_helpers import (
+    _TwoLimbKeys,
     dets_to_python_ints,
     generate_spinless_helpers,
     spinless_basis_from_array,
@@ -67,6 +70,91 @@ DEVICE_PARAMS = [
 # n_particles=3 already means dim > 50k (tens of GB dense), so only 1 and 2
 # are used.
 SYSTEMS = [(65, 2, 20), (70, 2, 21), (70, 1, 22)]
+
+
+@pytest.mark.parametrize("limbs", range(1, 9))
+@pytest.mark.parametrize("device", DEVICE_PARAMS)
+def test_limb_width_smoke(limbs: int, device: str) -> None:
+    """Check all single-electron moves between the first and last bit of every limb."""
+    orbitals = [64 * limb + bit for limb in range(limbs) for bit in (0, 63)]
+    rows = np.array([1 << orbital for orbital in orbitals], dtype=object)
+    basis = spinless_basis_from_array(rows, 64 * limbs, 1, device=device)
+    if device == "cuda" and limbs > 1 and (not torch.version.cuda or lookup_backend.triton is None):
+        pytest.skip("requires NVIDIA Triton lookup")
+    assert basis.n_limbs == limbs
+    assert lookup_backend.supports_multilimb_lookup(basis.dets) == (device == "cuda" and limbs > 1)
+    helpers = generate_spinless_helpers(basis)
+    fields = ("k_bra", "k_ket", "an0", "cr0")
+    actual = [
+        move
+        for chunk in helpers.singles(triton_lookup=True)
+        for move in zip(*(chunk[field].tolist() for field in fields), strict=True)
+    ]
+    ordered = [int(row).bit_length() - 1 for row in dets_to_python_ints(basis.dets)]
+    assert sorted(ordered) == orbitals
+    expected = [
+        (src, dst, ordered[src], ordered[dst])
+        for src, dst in itertools.permutations(range(len(ordered)), 2)
+    ]
+    assert sorted(actual) == expected
+
+
+@pytest.mark.parametrize("device", DEVICE_PARAMS)
+def test_two_limb_lookup_predecessors(device: str) -> None:
+    """Both hits and misses retain the reference row index, even at signed limits."""
+    limit = torch.iinfo(torch.int64)
+    rows = torch.tensor([[-3, limit.min], [-3, 1], [2, 1], [4, limit.max]], device=device)
+    keys = _TwoLimbKeys.from_rows(rows)
+    assert keys is not None
+    values = torch.tensor([limit.min, -4, -3, -1, 0, 1, 2, 3, 4, limit.max], device=device)
+    queries = torch.cartesian_prod(values, values)
+    for batch in (queries, queries[:0]):
+        found, uid = keys.lookup(rows, batch)
+        expected_found, expected_uid = _found_in_multilimb(rows, batch)
+        assert torch.equal(found, expected_found)
+        assert torch.equal(uid, expected_uid)
+    for unsupported in (rows[:0], rows[:, :1], queries.new_zeros((3, 3))):
+        assert _TwoLimbKeys.from_rows(unsupported) is None
+
+
+@pytest.mark.parametrize("size", [1, 127, 128, 129])
+@pytest.mark.parametrize("limbs", [2, 3, 4, 5, 8])
+def test_multilimb_fused_lookup(size: int, limbs: int) -> None:
+    """Check signed row ordering, block tails, hits and predecessor indices on CUDA."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    gen = torch.Generator().manual_seed(size)
+    raw = torch.randint(-64, 64, (2 * size, limbs), generator=gen)
+    raw[::2, :-1] = 0
+    raw[0, -1] = torch.iinfo(torch.int64).min
+    rows = torch.unique(raw, dim=0)[:size].cuda()
+    if not torch.version.cuda or lookup_backend.triton is None:
+        pytest.skip("requires supported NVIDIA Triton lookup")
+    assert lookup_backend.supports_multilimb_lookup(rows)
+    assert not lookup_backend.supports_multilimb_lookup(rows[:, :1].contiguous())
+    info = torch.iinfo(torch.int64)
+    extremes = rows.new_tensor([[info.min] * limbs, [info.max] * limbs])
+    random = torch.randint(-65, 65, (259, limbs), generator=gen).cuda()
+    random[::2, :-1] = 0
+    queries = torch.cat((rows, random, extremes))
+    for batch in (queries, queries[:0]):
+        actual = lookup_backend.lookup_multilimb_triton(rows, batch)
+        expected = _found_in_multilimb(rows, batch)
+        assert all(torch.equal(left, right) for left, right in zip(actual, expected, strict=True))
+
+
+@pytest.mark.parametrize("width", [2, 3, 5, 8])
+def test_multilimb_lookup_rejects_invalid_inputs(width: int) -> None:
+    """Reject unsafe inputs before dispatching a kernel."""
+    rows = torch.zeros(1, width, dtype=torch.int64)
+    lookup = lookup_backend.lookup_multilimb_triton
+    for queries in (rows[:, :1], rows.new_zeros((1, width + 1)), rows.to(torch.int32)):
+        with pytest.raises(ValueError, match="shape.*int64"):
+            lookup(rows, queries)
+    with pytest.raises(ValueError, match="same device"):
+        lookup(rows, rows.to("meta"))
+    with pytest.raises(ValueError, match="nonempty"):
+        lookup(rows[:0], rows)
 
 
 def canonical_strs(n_spinorb: int, n_particles: int) -> list[int]:
