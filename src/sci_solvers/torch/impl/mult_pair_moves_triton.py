@@ -17,11 +17,15 @@ SPDX-License-Identifier: Apache-2.0
 
 import math
 import os
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 
 from sci_solvers.torch.impl.pair_helpers import _sort_strings
+
+if TYPE_CHECKING:
+    from sci_solvers.torch.impl.spinless_helpers import SpinlessHelpers
 
 _WORKSPACE_BYTES = 16 << 20
 _BLOCK = 256
@@ -51,13 +55,15 @@ def moves_available(unique: Tensor, n_orb: int) -> bool:
     )
 
 
-def _layout(n_orb: int, n_particles: int, order: int, n_dst: int) -> tuple[int, bool, int]:
+def _layout(
+    n_orb: int, n_particles: int, order: int, n_dst: int, *, allow_pairwise: bool = True
+) -> tuple[int, bool, int]:
     """Choose discovery work and a source batch whose positions/counts fit the cap."""
     if order not in (1, 2):
         raise ValueError("Excitation order must be one or two")
     n_empty = n_orb - n_particles
     n_per = math.comb(n_particles, order) * math.comb(n_empty, order)
-    pairwise = n_dst <= n_per
+    pairwise = allow_pairwise and n_dst <= n_per
     tiles = ((n_dst if pairwise else n_per) + _BLOCK - 1) // _BLOCK
     per_source = 4 * n_orb + 16 * tiles
     return n_per, pairwise, max(1, _WORKSPACE_BYTES // max(1, per_source))
@@ -209,6 +215,7 @@ if _HAVE_TRITON:
         TARGET_UID_STRIDE: tl.constexpr,
         INDEXED_TARGETS: tl.constexpr,
         BLOCK: tl.constexpr,
+        Labels=None,
     ):
         """Count or compact one source/target tile; no candidate arrays reach global memory."""
         local_tile = tl.program_id(0).to(tl.int64)
@@ -283,8 +290,15 @@ if _HAVE_TRITON:
                     ordinal = an_rank * creations + cr_rank
         else:
             an0, an1, cr0, cr1 = _endpoints(Positions, row, candidate, NP, NORB, ORDER, active)
+            if Labels is not None:
+                parity = tl.load(Labels + an0, active, 0) ^ tl.load(Labels + cr0, active, 0)
+                if ORDER == 2:
+                    parity ^= tl.load(Labels + an1, active, 0) ^ tl.load(Labels + cr1, active, 0)
+                active &= parity == 0
             lo = tl.full((BLOCK,), 0, tl.int64)
             hi = tl.full((BLOCK,), N_DST, tl.int64)
+            if Labels is not None:
+                hi = tl.where(active, hi, 0)
             while tl.max(hi - lo, 0) > 0:
                 mid = (lo + hi) // 2
                 less = candidate < 0
@@ -302,7 +316,7 @@ if _HAVE_TRITON:
                         Dst,
                         DstUids,
                         mid,
-                        mid < N_DST,
+                        (mid < N_DST) & active,
                         limb,
                         N_UNIQUE,
                         LIMBS,
@@ -347,6 +361,10 @@ if _HAVE_TRITON:
             tl.store(Counts + local_tile, tl.sum(found.to(tl.int64), 0))
 
     @triton.jit
+    def _plane_offset(total, plane):
+        return total.to(tl.int64) * plane
+
+    @triton.jit
     def _decode_moves_kernel(
         Keys,
         Targets,
@@ -365,6 +383,7 @@ if _HAVE_TRITON:
         PAIRWISE: tl.constexpr,
         ORDERED_TARGETS: tl.constexpr,
         BLOCK: tl.constexpr,
+        ORBITAL_STRIDE: tl.constexpr = 2,
     ):
         """Restore portable move order and emit only the six/four required int64 arrays."""
         move = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
@@ -377,15 +396,16 @@ if _HAVE_TRITON:
         row, ordinal = key // n_per, key % n_per
         an0, an1, cr0, cr1 = _endpoints(Positions, row, ordinal, NP, NORB, ORDER, active)
         dst = target if ORDERED_TARGETS else tl.load(TargetOrder + target, active, other=0)
-        tl.store(Output + BASE + move, START + row, active)
-        tl.store(Output + TOTAL + BASE + move, dst, active)
-        tl.store(Output + 2 * TOTAL + BASE + move, 2 * cr0 + SPIN, active)
+        dest = Output + BASE + move
+        tl.store(dest, START + row, active)
+        tl.store(dest + _plane_offset(TOTAL, 1), dst, active)
+        tl.store(dest + _plane_offset(TOTAL, 2), ORBITAL_STRIDE * cr0 + SPIN, active)
         if ORDER == 1:
-            tl.store(Output + 3 * TOTAL + BASE + move, 2 * an0 + SPIN, active)
+            tl.store(dest + _plane_offset(TOTAL, 3), ORBITAL_STRIDE * an0 + SPIN, active)
         else:
-            tl.store(Output + 3 * TOTAL + BASE + move, 2 * cr1 + SPIN, active)
-            tl.store(Output + 4 * TOTAL + BASE + move, 2 * an0 + SPIN, active)
-            tl.store(Output + 5 * TOTAL + BASE + move, 2 * an1 + SPIN, active)
+            tl.store(dest + _plane_offset(TOTAL, 3), ORBITAL_STRIDE * cr1 + SPIN, active)
+            tl.store(dest + _plane_offset(TOTAL, 4), ORBITAL_STRIDE * an0 + SPIN, active)
+            tl.store(dest + _plane_offset(TOTAL, 5), ORBITAL_STRIDE * an1 + SPIN, active)
 
 
 def _targets_are_sorted(strings: Tensor, indices: Tensor | None = None) -> bool:
@@ -433,13 +453,13 @@ def _target_values(unique: Tensor, target_uids: Tensor) -> tuple[Tensor, bool, b
 
 
 def enumerate_moves(
-    source_uids: Tensor,
-    target_uids: Tensor,
-    unique: Tensor,
+    source_uids: Tensor | range,
+    target_uids: Tensor | None,
+    unique: Tensor | SpinlessHelpers,
     *,
-    n_orb: int,
-    n_particles: int,
-    spin_offset: int,
+    n_orb: int | None = None,
+    n_particles: int | None = None,
+    spin_offset: int | None = None,
     order: int,
 ) -> tuple[Tensor, ...] | None:
     """Return exact moves with bounded positions/count workspace and survivor-sized outputs.
@@ -449,21 +469,60 @@ def enumerate_moves(
     is sorted by excitation ordinal so forward and inverse consumers retain
     the portable enumerator's summation order. Large strictly ordered targets
     use a slice or UID-indexed reads without gathered/sorted copies or a permutation array.
+    A pair table requires explicit source and target UIDs and sector parameters.
+    A spinless helper takes a contiguous source range and no target UIDs. Its validated
+    basis supplies every target, the particle sector and any verified parity labels.
     """
+    verified_labels = None
+    if isinstance(unique, Tensor):
+        if not isinstance(target_uids, Tensor):
+            raise ValueError("Pair move discovery requires target UIDs")
+        if not isinstance(source_uids, Tensor) or None in (n_orb, n_particles, spin_offset):
+            raise ValueError("Pair move discovery requires source UIDs and sector parameters")
+    else:
+        from sci_solvers.torch.impl.spinless_helpers import SpinlessHelpers
+
+        if not isinstance(unique, SpinlessHelpers):
+            raise TypeError("Move discovery requires a pair table or spinless helper")
+        if target_uids is not None or not isinstance(source_uids, range):
+            raise ValueError("Flat moves require a source range and no target UIDs")
+        if (n_orb, n_particles, spin_offset) != (None, None, None):
+            raise ValueError("Flat moves take sector parameters from the basis")
+        helpers = unique
+        if (
+            helpers.basis.device.type == "cuda"
+            and helpers.basis.device.index != torch.cuda.current_device()
+        ):
+            raise ValueError("Flat move discovery requires the basis CUDA device to be current")
+        unique = helpers._fused_dets
+        if source_uids.step != 1 or not 0 <= source_uids.start <= source_uids.stop <= len(unique):
+            raise ValueError("Flat source range must be contiguous and within the basis")
+        n_orb, n_particles, spin_offset = helpers.basis.n_spinorb, helpers.basis.n_particles, 0
+        if source_uids:
+            verified_labels = helpers._verified_labels
+        source_uids = torch.arange(
+            source_uids.start, source_uids.stop, dtype=torch.int64, device=unique.device
+        )
     if not _HAVE_TRITON or (not unique.is_cuda and os.environ.get("TRITON_INTERPRET") != "1"):
         raise RuntimeError("Triton move discovery requires CUDA")
     if order not in (1, 2) or spin_offset not in (0, 1):
         raise ValueError("Use excitation order one/two and spin offset zero/one")
     if not 0 < n_orb <= 1024:
         raise ValueError("Triton enumeration supports 1–1024 spatial orbitals")
-    n_src, n_dst = source_uids.numel(), target_uids.numel()
+    flat = target_uids is None
+    n_src = source_uids.numel()
+    n_dst = unique.shape[0] if target_uids is None else target_uids.numel()
     if not n_src or not n_dst or n_particles < order or n_orb - n_particles < order:
         return None
-    n_per, pairwise, rows_per = _layout(n_orb, n_particles, order, n_dst)
+    n_per, pairwise, rows_per = _layout(n_orb, n_particles, order, n_dst, allow_pairwise=not flat)
     unique = unique.contiguous()
     source_uids = source_uids.to(device=unique.device, dtype=torch.int64).contiguous()
-    target_uids = target_uids.to(device=unique.device, dtype=torch.int64)
-    dst, ordered_targets, indexed_targets = _target_values(unique, target_uids)
+    if target_uids is None:
+        dst, ordered_targets, indexed_targets = unique, True, False
+        target_uids = source_uids
+    else:
+        target_uids = target_uids.to(device=unique.device, dtype=torch.int64)
+        dst, ordered_targets, indexed_targets = _target_values(unique, target_uids)
     if ordered_targets:
         target_order = target_uids  # unused: target positions already match the caller's order
     else:
@@ -515,6 +574,7 @@ def enumerate_moves(
             target_uids.stride(0),
             indexed_targets,
             _BLOCK,
+            Labels=verified_labels,
         )
         return counts
 
@@ -585,6 +645,7 @@ def enumerate_moves(
                 target_uids.stride(0),
                 indexed_targets,
                 _BLOCK,
+                Labels=verified_labels,
             )
             local_base += window_size
             del counts, offsets
@@ -607,6 +668,7 @@ def enumerate_moves(
             pairwise,
             ordered_targets,
             _BLOCK,
+            ORBITAL_STRIDE=1 if flat else 2,
         )
         base += size
         del positions, keys, targets, permutation

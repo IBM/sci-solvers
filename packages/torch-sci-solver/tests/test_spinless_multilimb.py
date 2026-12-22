@@ -83,7 +83,7 @@ def test_limb_width_smoke(limbs: int, device: str) -> None:
         pytest.skip("requires NVIDIA Triton lookup")
     assert basis.n_limbs == limbs
     assert lookup_backend.supports_multilimb_lookup(basis.dets) == (device == "cuda" and limbs > 1)
-    helpers = generate_spinless_helpers(basis)
+    helpers = generate_spinless_helpers(basis, fused_moves=False)
     fields = ("k_bra", "k_ket", "an0", "cr0")
     actual = [
         move

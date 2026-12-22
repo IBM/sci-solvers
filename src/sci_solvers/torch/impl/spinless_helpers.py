@@ -36,6 +36,7 @@ SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass, field
 from functools import cached_property
+from math import comb
 from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
@@ -43,7 +44,9 @@ import torch
 from torch import Tensor
 
 from sci_solvers.torch.impl.davidson import SEED_NOISE_SCALE
+from sci_solvers.torch.impl.determinants import _popcount64
 from sci_solvers.torch.impl.helpers import _n_limbs
+from sci_solvers.torch.impl.mult_pair_moves_triton import enumerate_moves, moves_available
 from sci_solvers.torch.impl.multilimb_lookup_triton import (
     lookup_multilimb_triton,
     supports_multilimb_lookup,
@@ -609,6 +612,11 @@ class SpinlessHelpers:
     budget_bytes: int = DEFAULT_BUDGET_BYTES
     last_nnz: dict[str, int] = field(default_factory=dict)
     parity_labels: tuple[int, ...] | None = None
+    fused_moves: bool = False
+
+    @cached_property
+    def _use_fused_moves(self) -> bool:
+        return self.fused_moves and moves_available(self.basis.dets, self.basis.n_spinorb)
 
     @cached_property
     def _verified_labels(self) -> Tensor | None:
@@ -629,6 +637,32 @@ class SpinlessHelpers:
         if not torch.all((folded & 1) == (folded[0] & 1)):
             return None
         return torch.tensor(labels, dtype=torch.bool, device=rows.device)
+
+    @cached_property
+    def _fused_dets(self) -> Tensor:
+        basis = self.basis
+        rows = basis.dets
+        if rows.ndim != 2 or rows.shape[1] != basis.n_limbs or rows.dtype != torch.int64:
+            raise ValueError("Fused moves require one int64 column per determinant limb")
+        invalid = torch.zeros((), dtype=torch.bool, device=rows.device)
+        last_bits = basis.n_spinorb % 64
+        for start in range(0, len(rows), 65_536):
+            batch = rows[start : start + 65_536]
+            invalid |= (_popcount64(batch).sum(dim=1) != basis.n_particles).any()
+            if last_bits:
+                invalid |= (batch[:, -1] >> last_bits != 0).any()
+            previous = rows[max(0, start - 1) : start + len(batch) - 1]
+            current = batch if start else batch[1:]
+            ordered = previous[:, -1] < current[:, -1]
+            for limb in reversed(range(basis.n_limbs - 1)):
+                left, right = previous[:, limb], current[:, limb]
+                ordered = (left < right) | ((left == right) & ordered)
+            invalid |= (~ordered).any()
+        if invalid:
+            raise ValueError(
+                "Fused moves require strictly sorted rows matching the orbital and particle counts"
+            )
+        return rows
 
     @cached_property
     def _two_limb_keys(self) -> _TwoLimbKeys | None:
@@ -676,6 +710,8 @@ class SpinlessHelpers:
         return connected, self._counted("connected_singles", chunks)
 
     def _stream(self, *, order: int, triton_lookup: bool) -> Iterator[dict[str, Tensor]]:
+        if self._use_fused_moves:
+            return self._flat_moves(order, 0, self.basis.dim)
         if triton_lookup and supports_multilimb_lookup(self.basis.dets):
             lookup = lookup_multilimb_triton
         else:
@@ -691,6 +727,30 @@ class SpinlessHelpers:
             lookup=lookup,
             verified_labels=self._verified_labels,
         )
+
+    def _flat_moves(self, order: int, start: int, stop: int) -> Iterator[dict[str, Tensor]]:
+        basis = self.basis
+        candidates = comb(basis.n_particles, order) * comb(
+            basis.n_spinorb - basis.n_particles, order
+        )
+        if not candidates:
+            return
+        kind = "singles" if order == 1 else "doubles"
+        chunk = _chunk_dets(candidates, kind, self.budget_bytes)
+        fields = (
+            ("k_bra", "k_ket", "cr0", "an0")
+            if order == 1
+            else ("k_bra", "k_ket", "cr0", "cr1", "an0", "an1")
+        )
+        for first in range(start, stop, chunk):
+            with torch.cuda.device_of(basis.dets):
+                values = enumerate_moves(
+                    range(first, min(first + chunk, stop)), None, self, order=order
+                )
+            if values is not None:
+                table = dict(zip(fields, values, strict=True))
+                table["k_bra"] = table["k_bra"] + first
+                yield table
 
     def _counted(self, name: str, gen: Iterator[dict[str, Tensor]]) -> Iterator[dict[str, Tensor]]:
         total = 0
@@ -712,6 +772,7 @@ def generate_spinless_helpers(
     *,
     budget_bytes: "int | None" = None,
     parity_labels: tuple[int, ...] | None = None,
+    fused_moves: bool = False,
 ) -> SpinlessHelpers:
     """Build the streaming excitation-table accessor for a :class:`SpinlessBasis`.
 
@@ -723,4 +784,5 @@ def generate_spinless_helpers(
         basis=basis,
         budget_bytes=resolve_budget_bytes(budget_bytes),
         parity_labels=parity_labels,
+        fused_moves=fused_moves,
     )
