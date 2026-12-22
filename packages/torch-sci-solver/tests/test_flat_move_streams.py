@@ -50,6 +50,39 @@ def test_flat_move_streams(device: str, mixed: bool, fused: bool, width: int) ->
 
 
 @pytest.mark.parametrize(
+    ("norb", "size", "policy", "supported", "expected"),
+    [
+        (64, 99_999, "auto", True, False),
+        (64, 100_000, "auto", True, True),
+        (65, 99_999, "auto", True, False),
+        (65, 100_000, "auto", True, True),
+        (64, 100_000, "auto", False, False),
+        (64, 100_000, False, True, False),
+        (105, 300_000, "auto", True, True),
+        (129, 300_000, "auto", True, False),
+        (105, 300_000, "auto", False, False),
+        (105, 300_000, False, True, False),
+        (105, 300_000, "off", True, False),
+        (105, 3, True, True, True),
+        (105, 3, "on", False, False),
+    ],
+)
+def test_move_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    norb: int,
+    size: int,
+    policy: str | bool,
+    supported: bool,
+    expected: bool,
+) -> None:
+    """Check the basis-size gate separately from accelerator availability."""
+    monkeypatch.setattr(spinless_helpers, "moves_available", lambda rows, width: supported)
+    basis = SpinlessBasis(torch.empty(size, (norb + 63) // 64, device="meta"), norb, 23)
+    options = {} if policy == "auto" else {"fused_moves": policy}
+    assert generate_spinless_helpers(basis, **options)._use_fused_moves is expected
+
+
+@pytest.mark.parametrize(
     ("rows", "norb", "error"),
     [
         ([[3]], 66, "column"),
