@@ -17,15 +17,22 @@ commands (`uv sync --extra fulqrum`, `pip install "sci-solvers[fulqrum]"`) still
 resolve, but you must install a patched fulqrum yourself until upstream publishes a
 release that uses `meteorjson` instead.
 
-A patched 0.4.5 source differs in two places: `fulqrum/utils/io.py` changes
-`import orjson` to `import meteorjson as orjson`, and `requirements.txt` replaces
-`orjson` with `meteorjson`. Install such a source without build isolation:
+The patch has two parts: in `fulqrum/utils/io.py`, change `import orjson` to
+`import meteorjson as orjson`; and in fulqrum's dependency metadata, replace `orjson`
+with `meteorjson`. The metadata is `requirements.txt` on the released 0.4.x and 0.5.x
+sources and `pyproject.toml` on main (1.0), so check out the revision you intend to
+use first. Install the patched source without build isolation:
 
 ```console
 git clone https://github.com/Qiskit/qiskit-fulqrum
+git -C qiskit-fulqrum checkout <release-or-commit>  # e.g. 0.4.5
 # apply the two changes above, then:
 uv pip install --no-build-isolation ./qiskit-fulqrum
 ```
+
+A manual install is not in sci-solvers' lock, so a later `uv sync` removes it.
+Reinstall it after syncing, or run `uv sync --inexact` to keep packages that are not
+in the lock. pip installs are unaffected.
 
 If you accept the orjson risk, the unpatched upstream package works the same way:
 `uv pip install --no-build-isolation fulqrum`.

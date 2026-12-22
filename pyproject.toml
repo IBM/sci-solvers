@@ -105,8 +105,8 @@ dice = ["qiskit-addon-dice-solver>=0.3.0"]
 # `orjson`, which has unfixed vulnerabilities, and import it unconditionally from
 # `fulqrum/utils/io.py`. Keeping the extra name means `sci-solvers[fulqrum]` and
 # `uv sync --extra fulqrum` still resolve; install a patched fulqrum (`meteorjson`
-# in place of `orjson`) manually as described in docs/solvers/fulqrum.md. Restore
-# the dependency once upstream releases the fix.
+# in its import and dependency metadata) manually as described in
+# docs/solvers/fulqrum.md. Restore the dependency once upstream releases the fix.
 fulqrum = []
 
 [build-system]
