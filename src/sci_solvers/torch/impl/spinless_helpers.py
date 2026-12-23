@@ -6,13 +6,9 @@ alpha/beta factorization: the wavefunction lives over an explicit list of
 or an ``(alpha, beta)`` pair list. This module is the flat-determinant
 analogue of :mod:`sci_solvers.torch.impl.pairs` (the basis container +
 initial-vector helper) and
-:mod:`sci_solvers.torch.impl.pair_helpers` (the streaming excitation-
-table generator) — genuinely simpler than both, since there is no per-spin
-partner/uid bookkeeping to maintain: each basis row already *is* the unique
-element, so membership testing is a single ``torch.searchsorted`` against the
-sorted determinant list, with no "expand over partners sharing a spectator"
-step (:func:`~sci_solvers.torch.impl.pair_helpers._stream_same_spin_dedup`'s
-whole reason to exist).
+:mod:`sci_solvers.torch.impl.pair_helpers` (the streaming excitation-table
+generator). Each basis row represents one determinant. Move discovery checks
+membership in the sorted determinant table without tracking spin partners.
 
 Excitation enumeration mirrors :func:`~sci_solvers.torch.impl.pair_helpers.
 _stream_same_spin` (the non-dedup reference there): for each determinant,
@@ -35,14 +31,22 @@ SPDX-License-Identifier: Apache-2.0
 
 
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Optional
+from functools import cached_property
+from math import comb
+from typing import Any, Callable, Iterator, Literal, Optional
 
 import numpy as np
 import torch
 from torch import Tensor
 
 from sci_solvers.torch.impl.davidson import SEED_NOISE_SCALE
+from sci_solvers.torch.impl.determinants import _popcount64
 from sci_solvers.torch.impl.helpers import _n_limbs
+from sci_solvers.torch.impl.mult_pair_moves_triton import enumerate_moves, moves_available
+from sci_solvers.torch.impl.multilimb_lookup_triton import (
+    lookup_multilimb_triton,
+    supports_multilimb_lookup,
+)
 from sci_solvers.torch.impl.pair_helpers import (
     DEFAULT_BUDGET_BYTES,
     _bit_positions_of_pattern_multilimb,
@@ -60,6 +64,18 @@ from sci_solvers.torch.impl.pairs import (
 # per-pair spectator key — just the candidate's excitation indices, its
 # target determinant, and the searchsorted result.
 _TEMPS_PER_CANDIDATE = {"singles": 8, "doubles": 12}
+_AUTO_FUSED_MIN_ROWS = 100_000
+FusedMoves = Literal["auto", "on", "off"] | bool
+
+
+def _fused_moves_policy(value: FusedMoves) -> Literal["auto", "on", "off"]:
+    if value is True:
+        return "on"
+    if value is False:
+        return "off"
+    if value not in ("auto", "on", "off"):
+        raise ValueError(f"fused_moves must be 'auto', 'on', 'off', True or False, got {value!r}")
+    return value
 
 
 def _chunk_dets(n_per_det: int, kind: str, budget_bytes: int) -> int:
@@ -154,9 +170,7 @@ class SpinlessBasis:
             determinants` for the per-limb bit layout — compares first),
             which is :func:`torch.unique`'s own ``dim=0`` row order and is
             *not* the dets' numeric order once ``n_limbs > 1``. Lookups only
-            need self-consistency with that order (every one goes through
-            :func:`~sci_solvers.torch.impl.pair_helpers.
-            _found_in_multilimb`, which compares limbs in the same order) —
+            need self-consistency with that order,
             but the sort order is *not* semantically neutral: the Davidson
             seed used to assume index 0 was the HF determinant, which this
             order only guarantees while ``n_limbs == 1``. The seed is now
@@ -369,6 +383,36 @@ def basis_init_vector_spinless_torch(
     return w
 
 
+@dataclass(frozen=True)
+class _TwoLimbKeys:
+    first: Tensor
+    second: Tensor
+    keys: Tensor
+
+    @classmethod
+    def from_rows(cls, rows: Tensor) -> "_TwoLimbKeys | None":
+        """Index sorted two-limb rows, or return None if no int64 index can be built."""
+        if rows.shape[1] != 2 or not rows.shape[0]:
+            return None
+        first, first_uid = torch.unique_consecutive(rows[:, 0], return_inverse=True)
+        second, second_uid = torch.unique(rows[:, 1], sorted=True, return_inverse=True)
+        if first.numel() * second.numel() >= 1 << 63:
+            return None
+        return cls(first, second, first_uid * second.numel() + second_uid)
+
+    def lookup(self, rows: Tensor, queries: Tensor) -> tuple[Tensor, Tensor]:
+        """Return exact hits and clamped predecessor indices in signed lexicographic order."""
+        first = queries[:, 0].contiguous()
+        first_uid = torch.searchsorted(self.first, first)
+        present = (first_uid < self.first.numel()) & (
+            self.first[first_uid.clamp(max=self.first.numel() - 1)] == first
+        )
+        past_second = torch.searchsorted(self.second, queries[:, 1].contiguous(), right=True)
+        past_key = first_uid * self.second.numel() + torch.where(present, past_second, 0)
+        uid = (torch.searchsorted(self.keys, past_key) - 1).clamp_min(0)
+        return (rows[uid] == queries).all(dim=1), uid
+
+
 def _stream_spinless(
     *,
     dets: Tensor,
@@ -379,14 +423,15 @@ def _stream_spinless(
     budget_bytes: int,
     src_dets: "Tensor | None" = None,
     target_dets: "Tensor | None" = None,
+    lookup: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]] = _found_in_multilimb,
+    verified_labels: Tensor | None = None,
 ) -> Iterator[dict[str, Tensor]]:
     """Yield chunks of flat single (``order=1``) or double (``order=2``) excitations.
 
     For each determinant in the chunk, enumerate every way to annihilate
     ``order`` occupied spin-orbitals and create ``order`` empty ones over the
-    whole ``[0, n_spinorb)`` space (no alpha/beta split), keep the candidates
-    whose excited determinant is also in ``target_dets``, via
-    :func:`sci_solvers.torch.impl.pair_helpers._found_in_multilimb`. Mirrors
+    whole ``[0, n_spinorb)`` space (no alpha/beta split). Use ``lookup`` to keep
+    the candidates whose excited determinant is also in ``target_dets``. Mirrors
     :func:`sci_solvers.torch.impl.pair_helpers._stream_same_spin` with
     the per-spin split removed (one enumeration over the full orbital space
     instead of one per spin sector).
@@ -429,7 +474,24 @@ def _stream_spinless(
         occ_pos = _bit_positions_of_pattern_multilimb(src_chunk, n_spinorb, n_particles)
         empty_pos = _bit_positions_of_pattern_multilimb(src_chunk ^ string_mask, n_spinorb, n_empty)
 
-        if order == 1:
+        if verified_labels is not None:
+            occupied_labels = verified_labels[occ_pos]
+            empty_labels = verified_labels[empty_pos]
+            if order == 2:
+                occupied_labels = occupied_labels[:, an_i] ^ occupied_labels[:, an_j]
+                empty_labels = empty_labels[:, cr_i] ^ empty_labels[:, cr_j]
+            allowed = occupied_labels.unsqueeze(2) == empty_labels.unsqueeze(1)
+            ordinal = allowed.flatten().nonzero().flatten()
+            local = ordinal // n_per_det
+            occupied = (ordinal % n_per_det) // empty_labels.shape[1]
+            empty = ordinal % empty_labels.shape[1]
+            k_bra = local + cs
+            if order == 1:
+                an0, cr0 = occ_pos[local, occupied], empty_pos[local, empty]
+            else:
+                an0, an1 = occ_pos[local, an_i[occupied]], occ_pos[local, an_j[occupied]]
+                cr0, cr1 = empty_pos[local, cr_i[empty]], empty_pos[local, cr_j[empty]]
+        elif order == 1:
             an0 = occ_pos.unsqueeze(-1).expand(-1, -1, n_empty).reshape(-1)
             cr0 = empty_pos.unsqueeze(-2).expand(-1, n_particles, -1).reshape(-1)
         else:
@@ -440,19 +502,20 @@ def _stream_spinless(
             cr0 = empty_pos[:, cr_i].unsqueeze(-2).expand(-1, n_op, -1).reshape(-1)
             cr1 = empty_pos[:, cr_j].unsqueeze(-2).expand(-1, n_op, -1).reshape(-1)
 
-        k_bra = (
-            torch
-            .arange(cs, ce, dtype=torch.int64, device=device)
-            .unsqueeze(-1)
-            .expand(-1, n_per_det)
-            .reshape(-1)
-        )
+        if verified_labels is None:
+            k_bra = (
+                torch
+                .arange(cs, ce, dtype=torch.int64, device=device)
+                .unsqueeze(-1)
+                .expand(-1, n_per_det)
+                .reshape(-1)
+            )
         if order == 1:
             target = _flip_bits(src_dets[k_bra], an0, cr0)
         else:
             target = _flip_bits(src_dets[k_bra], an0, cr0, an1, cr1)
 
-        found, k_ket = _found_in_multilimb(target_dets, target)
+        found, k_ket = lookup(target_dets, target)
         if not found.any():
             continue
 
@@ -553,14 +616,76 @@ class SpinlessHelpers:
     basis: SpinlessBasis
     budget_bytes: int = DEFAULT_BUDGET_BYTES
     last_nnz: dict[str, int] = field(default_factory=dict)
+    parity_labels: tuple[int, ...] | None = None
+    fused_moves: FusedMoves = "auto"
 
-    def singles(self) -> Iterator[dict[str, Tensor]]:
+    @cached_property
+    def _use_fused_moves(self) -> bool:
+        policy = _fused_moves_policy(self.fused_moves)
+        if policy == "off" or (
+            policy == "auto"
+            and (self.basis.n_limbs not in (1, 2) or self.basis.dim < _AUTO_FUSED_MIN_ROWS)
+        ):
+            return False
+        return moves_available(self.basis.dets, self.basis.n_spinorb)
+
+    @cached_property
+    def _verified_labels(self) -> Tensor | None:
+        labels = self.parity_labels
+        if labels is None:
+            return None
+        if len(labels) != self.basis.n_spinorb or any(label not in (0, 1) for label in labels):
+            raise ValueError("parity_labels must supply one binary label per orbital")
+        rows = self.basis.dets
+        folded = torch.zeros_like(rows[:, 0])
+        for limb in range(rows.shape[1]):
+            mask = sum(
+                int(label) << bit for bit, label in enumerate(labels[64 * limb : 64 * (limb + 1)])
+            )
+            folded ^= rows[:, limb] & _to_signed_int64(mask)
+        for shift in (32, 16, 8, 4, 2, 1):
+            folded ^= folded >> shift
+        if not torch.all((folded & 1) == (folded[0] & 1)):
+            return None
+        return torch.tensor(labels, dtype=torch.bool, device=rows.device)
+
+    @cached_property
+    def _fused_dets(self) -> Tensor:
+        basis = self.basis
+        rows = basis.dets
+        if rows.ndim != 2 or rows.shape[1] != basis.n_limbs or rows.dtype != torch.int64:
+            raise ValueError("Fused moves require one int64 column per determinant limb")
+        invalid = torch.zeros((), dtype=torch.bool, device=rows.device)
+        last_bits = basis.n_spinorb % 64
+        for start in range(0, len(rows), 65_536):
+            batch = rows[start : start + 65_536]
+            invalid |= (_popcount64(batch).sum(dim=1) != basis.n_particles).any()
+            if last_bits:
+                invalid |= (batch[:, -1] >> last_bits != 0).any()
+            previous = rows[max(0, start - 1) : start + len(batch) - 1]
+            current = batch if start else batch[1:]
+            ordered = previous[:, -1] < current[:, -1]
+            for limb in reversed(range(basis.n_limbs - 1)):
+                left, right = previous[:, limb], current[:, limb]
+                ordered = (left < right) | ((left == right) & ordered)
+            invalid |= (~ordered).any()
+        if invalid:
+            raise ValueError(
+                "Fused moves require strictly sorted rows matching the orbital and particle counts"
+            )
+        return rows
+
+    @cached_property
+    def _two_limb_keys(self) -> _TwoLimbKeys | None:
+        return _TwoLimbKeys.from_rows(self.basis.dets)
+
+    def singles(self, *, triton_lookup: bool = False) -> Iterator[dict[str, Tensor]]:
         """Stream flat single excitations, chunk by chunk."""
-        return self._counted("singles", self._stream(order=1))
+        return self._counted("singles", self._stream(order=1, triton_lookup=triton_lookup))
 
-    def doubles(self) -> Iterator[dict[str, Tensor]]:
+    def doubles(self, *, triton_lookup: bool = False) -> Iterator[dict[str, Tensor]]:
         """Stream flat double excitations, chunk by chunk."""
-        return self._counted("doubles", self._stream(order=2))
+        return self._counted("doubles", self._stream(order=2, triton_lookup=triton_lookup))
 
     def connected_singles(self) -> tuple[Tensor, Iterator[dict[str, Tensor]]]:
         """Connected-set singles table for the 2-RDM Gram term.
@@ -595,7 +720,14 @@ class SpinlessHelpers:
         )
         return connected, self._counted("connected_singles", chunks)
 
-    def _stream(self, *, order: int) -> Iterator[dict[str, Tensor]]:
+    def _stream(self, *, order: int, triton_lookup: bool) -> Iterator[dict[str, Tensor]]:
+        if self._use_fused_moves:
+            return self._flat_moves(order, 0, self.basis.dim)
+        if triton_lookup and supports_multilimb_lookup(self.basis.dets):
+            lookup = lookup_multilimb_triton
+        else:
+            keys = self._two_limb_keys
+            lookup = _found_in_multilimb if keys is None else keys.lookup
         return _stream_spinless(
             dets=self.basis.dets,
             n_spinorb=self.basis.n_spinorb,
@@ -603,7 +735,33 @@ class SpinlessHelpers:
             order=order,
             device=self.basis.device,
             budget_bytes=self.budget_bytes,
+            lookup=lookup,
+            verified_labels=self._verified_labels,
         )
+
+    def _flat_moves(self, order: int, start: int, stop: int) -> Iterator[dict[str, Tensor]]:
+        basis = self.basis
+        candidates = comb(basis.n_particles, order) * comb(
+            basis.n_spinorb - basis.n_particles, order
+        )
+        if not candidates:
+            return
+        kind = "singles" if order == 1 else "doubles"
+        chunk = _chunk_dets(candidates, kind, self.budget_bytes)
+        fields = (
+            ("k_bra", "k_ket", "cr0", "an0")
+            if order == 1
+            else ("k_bra", "k_ket", "cr0", "cr1", "an0", "an1")
+        )
+        for first in range(start, stop, chunk):
+            with torch.cuda.device_of(basis.dets):
+                values = enumerate_moves(
+                    range(first, min(first + chunk, stop)), None, self, order=order
+                )
+            if values is not None:
+                table = dict(zip(fields, values, strict=True))
+                table["k_bra"] = table["k_bra"] + first
+                yield table
 
     def _counted(self, name: str, gen: Iterator[dict[str, Tensor]]) -> Iterator[dict[str, Tensor]]:
         total = 0
@@ -624,6 +782,8 @@ def generate_spinless_helpers(
     basis: SpinlessBasis,
     *,
     budget_bytes: "int | None" = None,
+    parity_labels: tuple[int, ...] | None = None,
+    fused_moves: FusedMoves = "auto",
 ) -> SpinlessHelpers:
     """Build the streaming excitation-table accessor for a :class:`SpinlessBasis`.
 
@@ -631,4 +791,9 @@ def generate_spinless_helpers(
     flat analogue of
     :func:`~sci_solvers.torch.impl.pair_helpers.generate_pair_helpers`.
     """
-    return SpinlessHelpers(basis=basis, budget_bytes=resolve_budget_bytes(budget_bytes))
+    return SpinlessHelpers(
+        basis=basis,
+        budget_bytes=resolve_budget_bytes(budget_bytes),
+        parity_labels=parity_labels,
+        fused_moves=fused_moves,
+    )

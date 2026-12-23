@@ -129,6 +129,8 @@ _SOLVER_INIT_KEYS = frozenset({
     "mode",
     # These were previously left in the per-call kwargs and silently ignored.
     "matvec_impl",
+    "fused_moves",
+    "parity_labels",
     "distributed",
     "davidson_dtype",
     "davidson_fp32_shift",

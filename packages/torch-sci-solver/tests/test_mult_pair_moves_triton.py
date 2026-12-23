@@ -19,6 +19,10 @@ import pytest
 import torch
 from torch_sci_solver.torch_impl import mult_pair_blocks as blocks
 from torch_sci_solver.torch_impl import mult_pair_moves_triton as moves
+from torch_sci_solver.torch_impl.spinless_helpers import (
+    generate_spinless_helpers,
+    spinless_basis_from_array,
+)
 
 
 @pytest.mark.parametrize("order", [1, 2])
@@ -35,6 +39,52 @@ def test_discovery_layout_counts_and_bounds(order: int) -> None:
 def test_optional_discovery_preserves_cpu_import() -> None:
     """A CPU tensor never dispatches to the optional GPU enumerators."""
     assert not moves.moves_available(torch.tensor([3, 5]), 4)
+
+
+def test_pair_entry_rejects_unchecked_flat_dispatch() -> None:
+    """Raw flat inputs cannot bypass the helper's checks through pair discovery."""
+    with pytest.raises(ValueError, match="requires target UIDs"):
+        moves.enumerate_moves(
+            torch.tensor([0]),
+            None,
+            torch.tensor([[1]]),
+            n_orb=5,
+            n_particles=2,
+            spin_offset=0,
+            order=1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("sources", "targets", "overrides", "error"),
+    [
+        (range(2), torch.tensor([0]), {}, "no target UIDs"),
+        (torch.tensor([0]), None, {}, "source range"),
+        (range(-1, 1), None, {}, "within the basis"),
+        (range(1, 4), None, {}, "within the basis"),
+        (range(0, 3, 2), None, {}, "contiguous"),
+        (range(2), None, {"n_particles": 2}, "sector parameters"),
+    ],
+)
+def test_flat_entry_rejects_mismatched_inputs(
+    sources: range | torch.Tensor, targets: torch.Tensor | None, overrides: dict, error: str
+) -> None:
+    """Reject mismatches before dispatch even when no GPU is available."""
+    basis = spinless_basis_from_array([1, 2, 4], 3, 1)
+    with pytest.raises(ValueError, match=error):
+        moves.enumerate_moves(
+            sources, targets, generate_spinless_helpers(basis), order=1, **overrides
+        )
+
+
+def test_flat_entry_searches_all_rows_for_partial_source_range() -> None:
+    """Source indices in the output are chunk-local; target indices span the entire basis."""
+    device = _device()
+    basis = spinless_basis_from_array([1, 2, 4], 3, 1, device=device)
+    helpers = generate_spinless_helpers(basis, parity_labels=(1, 1, 1))
+    result = moves.enumerate_moves(range(1, 2), None, helpers, order=1)
+    assert result is not None
+    assert [field.tolist() for field in result] == [[0, 0], [0, 2], [0, 2], [1, 1]]
 
 
 @pytest.mark.parametrize(
@@ -89,7 +139,13 @@ def test_small_target_tables_keep_the_original_gather_path(monkeypatch: pytest.M
 
 
 @pytest.mark.parametrize(
-    "module", ["mult_pair_moves_triton", "connectivity_triton", "connectivity"]
+    "module",
+    [
+        "mult_pair_moves_triton",
+        "connectivity_triton",
+        "connectivity",
+        "multilimb_lookup_triton",
+    ],
 )
 def test_optional_kernels_handle_broken_triton_import(
     module: str,
@@ -105,7 +161,10 @@ def test_optional_kernels_handle_broken_triton_import(
 
     monkeypatch.setattr(builtins, "__import__", broken_triton_import)
     namespace = runpy.run_path(str(Path(moves.__file__).with_name(f"{module}.py")))
-    assert not namespace["_HAVE_TRITON"]
+    if module == "multilimb_lookup_triton":
+        assert namespace["triton"] is None
+    else:
+        assert not namespace["_HAVE_TRITON"]
 
 
 def _device() -> torch.device:
@@ -116,6 +175,27 @@ def _device() -> torch.device:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("NVIDIA CUDA is required")
     return torch.device("cuda")
+
+
+if moves._HAVE_TRITON:
+    import triton
+    import triton.language as tl
+
+    from sci_solvers.torch.impl.mult_pair_moves_triton import _plane_offset
+
+    @triton.jit
+    def _record_offsets(output, total):
+        planes = tl.arange(0, 8)
+        tl.store(output + planes, _plane_offset(total, planes))
+
+
+@pytest.mark.parametrize("total", [1, 429_496_729, 429_496_730])
+def test_move_plane_offsets_are_int64(total: int) -> None:
+    """Cover the specialized single move and int32 overflow without allocating the full table."""
+    device = _device()
+    offsets = torch.empty(8, dtype=torch.int64, device=device)
+    _record_offsets[(1,)](offsets, total)
+    assert offsets.tolist() == [plane * total for plane in range(8)]
 
 
 def _fixture(norb: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -192,7 +272,10 @@ def test_discovery_matches_portable_moves(
     unique, source, target = _fixture(norb, device)
     original = moves._layout
 
-    def layout(n_orb: int, n_particles: int, excitation_order: int, n_dst: int) -> tuple:
+    def layout(
+        n_orb: int, n_particles: int, excitation_order: int, n_dst: int, *, allow_pairwise: bool
+    ) -> tuple:
+        assert allow_pairwise
         n_per, _, rows = original(n_orb, n_particles, excitation_order, n_dst)
         return n_per, pairwise, rows
 
@@ -233,7 +316,10 @@ def test_ordered_targets_skip_sort_and_keep_exact_move_order(
     assert moves._targets_are_sorted(unique[target])
     original = moves._layout
 
-    def layout(n_orb: int, particles: int, excitation_order: int, n_dst: int) -> tuple:
+    def layout(
+        n_orb: int, particles: int, excitation_order: int, n_dst: int, *, allow_pairwise: bool
+    ) -> tuple:
+        assert allow_pairwise
         n_per, _, rows = original(n_orb, particles, excitation_order, n_dst)
         return n_per, pairwise, rows
 

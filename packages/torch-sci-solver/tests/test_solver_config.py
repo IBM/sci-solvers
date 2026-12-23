@@ -100,6 +100,42 @@ def test_config_is_json_friendly_and_normalized() -> None:
     assert resolved["unknown_call_kwargs"] == "ignore"
 
 
+@pytest.mark.parametrize(
+    "options, policy",
+    [
+        ({}, "auto"),
+        ({"fused_moves": False}, "off"),
+        ({"fused_moves": "off"}, "off"),
+        ({"fused_moves": True}, "on"),
+    ],
+)
+def test_spinless_move_policy_transport(options: dict, policy: str) -> None:
+    """Preserve the move policy through the public factory and worker boundary."""
+    init, call = qiskit_shim._split_kwargs(options)
+    assert init == options and not call
+    solver = qiskit_shim.make_torch_sci_solver(apply_ab_projection=False, **init)
+    assert solver.config["resolved"]["fused_moves"] == solver._worker_cfg()["fused_moves"] == policy
+
+
+def test_parity_hint_transport() -> None:
+    """Copy orbital labels at construction and retain them across the worker boundary."""
+    labels = [1, 0, 0, 1]
+    init, call = qiskit_shim._split_kwargs({"parity_labels": labels})
+    assert not call and init == {"parity_labels": labels}
+    solver = qiskit_shim.make_torch_sci_solver(**init)
+    labels.clear()
+    assert solver.config["requested"]["parity_labels"] == [1, 0, 0, 1]
+    assert solver.config["resolved"]["parity_labels"] == [1, 0, 0, 1]
+    assert solver._worker_cfg()["parity_labels"] == (1, 0, 0, 1)
+
+
+@pytest.mark.parametrize("invalid", [1, 0, None, "false", "enabled"])
+def test_invalid_fused_moves(invalid: object) -> None:
+    """Reject ambiguous policies instead of treating strings as booleans."""
+    with pytest.raises(ValueError, match="fused_moves"):
+        _base(fused_moves=invalid)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
 def test_gdb_auto_backend_uses_device_and_dtype(
