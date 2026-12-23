@@ -362,7 +362,7 @@ if _HAVE_TRITON:
 
     @triton.jit
     def _plane_offset(total, plane):
-        return total.to(tl.int64) * plane
+        return tl.cast(total, tl.int64) * plane
 
     @triton.jit
     def _decode_moves_kernel(
