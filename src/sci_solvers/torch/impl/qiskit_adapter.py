@@ -59,6 +59,7 @@ import dataclasses
 import inspect
 import logging
 import multiprocessing
+import operator
 import os
 import pathlib
 import queue
@@ -101,6 +102,7 @@ from sci_solvers.torch.impl.rdm import (
     make_two_rdm_torch,
 )
 from sci_solvers.torch.impl.sbdiag import _to_int64_python
+from sci_solvers.torch.impl.spinless_helpers import FusedMoves, _fused_moves_policy
 
 # For large workloads, we alter the Tensor allocation policy.
 # Smaller devices enable the fragmentation policy sooner.
@@ -2606,6 +2608,8 @@ class TorchSCISolver:
         seed_strategy: str = "smallest_int",
         apply_ab_projection: bool = True,
         matvec_impl: str = "auto",
+        fused_moves: FusedMoves = "auto",
+        parity_labels: tuple[int, ...] | list[int] | None = None,
         mode: Literal["tpb", "gdb"] = "tpb",
         n_roots: int = 1,
         davidson_dtype: Optional[torch.dtype] = None,
@@ -2852,6 +2856,13 @@ class TorchSCISolver:
                               and logs a future-removal warning. Use ``"torch"``
                               for identical behavior; prefer ``"auto"`` for
                               available Triton acceleration.
+            fused_moves:      Spinless single-device move discovery. ``"auto"`` uses fused
+                              discovery on supported CUDA bases. ``False`` or ``"off"`` disables it.
+                              ``True`` or ``"on"`` bypasses the automatic size and width thresholds,
+                              not device or backend requirements.
+            parity_labels:    Optional binary orbital labels, indexed by determinant bit.
+                              Single-device flat move generation checks every basis row;
+                              mixed parity or absent labels leave discovery unrestricted.
             mode:             Basis-space mode, ``"tpb"`` (default) or ``"gdb"``.
 
                               ``"tpb"`` — *tensor product basis*, the historical
@@ -3191,6 +3202,10 @@ class TorchSCISolver:
         self.unknown_call_kwargs = unknown_call_kwargs
         self.memory_budget_bytes = None if memory_budget_bytes is None else int(memory_budget_bytes)
         self.table_dtype = table_dtype
+        self.fused_moves = _fused_moves_policy(fused_moves)
+        self.parity_labels = (
+            None if parity_labels is None else tuple(map(operator.index, parity_labels))
+        )
         self._table_dtype_torch = TABLE_DTYPES[table_dtype]
         self.compact_eri = compact_eri
         self.triton_block = triton_block
@@ -3537,6 +3552,7 @@ class TorchSCISolver:
                 raise NotImplementedError("distributed=True supports the default restart mode only")
         self._factory_kwargs = {
             **_factory_kwargs,
+            "parity_labels": self.parity_labels,
             "triton_block": triton_block,
             "diagnostics": dict(diagnostics),
             "distributed": None,
@@ -3557,6 +3573,8 @@ class TorchSCISolver:
             "mode": knobs["mode"],
             "matvec_impl": knobs["matvec_impl"],
             "matvec_impl_requested": self._matvec_impl_requested,
+            "fused_moves": knobs["fused_moves"],
+            "parity_labels": knobs["parity_labels"],
             "dtype": knobs["dtype"],
             "davidson_dtype": knobs["davidson_dtype"]
             if knobs["davidson_dtype"] is not None
@@ -3643,6 +3661,8 @@ class TorchSCISolver:
             "apply_ab_projection": knobs["apply_ab_projection"],
             "mode": knobs["mode"],
             "matvec_impl": knobs["matvec_impl"],  # already resolved from "auto"
+            "fused_moves": knobs["fused_moves"],
+            "parity_labels": knobs["parity_labels"],
             # Must be forwarded: _solve_one_subspace reads self.n_roots, so a
             # worker rebuilt without it would silently solve for the ground
             # state only and drop every excited root under multi-GPU.
@@ -4155,6 +4175,7 @@ class TorchSCISolver:
                 "gdb_structural": False,
                 "gdb_move_cache": False,
                 "triton_passes": spinless_triton_passes,
+                "fused_moves": ["auto", "on", "off"],
                 "table_dtype": ["torch.int64"],
             },
         }
@@ -11947,7 +11968,9 @@ class TorchSCISolver:
 
         flat_ci_strs = dets_to_python_ints(basis.dets)
         helpers = (
-            generate_spinless_helpers(basis, budget_bytes=self.memory_budget_bytes)
+            generate_spinless_helpers(
+                basis, budget_bytes=self.memory_budget_bytes, fused_moves=False
+            )
             if want_full_rdm and dist_ctx is None
             else None
         )
@@ -12077,7 +12100,9 @@ class TorchSCISolver:
         if rank == 0:
             full.copy_(torch.as_tensor(flat_vector, dtype=self.dtype, device=device))
         _broadcast_result(full, root, group)
-        helpers = generate_spinless_helpers(basis, budget_bytes=self.memory_budget_bytes)
+        helpers = generate_spinless_helpers(
+            basis, budget_bytes=self.memory_budget_bytes, fused_moves=False
+        )
         nmo = int(basis.n_spinorb)
         can_partition = can_partition_spinless_rdm(basis, world_size=world_size, dtype=self.dtype)
         path = self._rdm_accumulation_path(
@@ -12307,8 +12332,15 @@ class TorchSCISolver:
                 if build_output_states and output_state is not None:
                     output_states[sub_idx] = output_state
                 continue
-            helpers = generate_spinless_helpers(basis, budget_bytes=self.memory_budget_bytes)
             _ctx = self._distributed_ctx
+            helpers = generate_spinless_helpers(
+                basis,
+                budget_bytes=self.memory_budget_bytes,
+                parity_labels=self.parity_labels if _ctx is None else None,
+                fused_moves=self.fused_moves
+                if self.matvec_impl == "triton" and _ctx is None
+                else False,
+            )
             _auto_cap = max(30, self.n_roots + 3)
             _block_cap = (
                 int(self.davidson_block_size) if self.davidson_block_size is not None else _auto_cap

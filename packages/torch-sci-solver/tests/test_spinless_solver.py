@@ -63,6 +63,69 @@ def test_torch_sci_is_complex_capable() -> None:
 
 
 @pytest.mark.parametrize("device", DEVICE_PARAMS)
+def test_spinless_move_policy_reaches_davidson(
+    device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disabling move discovery must not disable Triton entry accumulation and vice versa."""
+    from torch_sci_solver.torch_impl import spinless_helpers
+
+    hcore, eri = _random_complex_hermitian_spinorbital_integrals(5, 41)
+    rows = np.asarray(cistring.make_strings(range(5), 2))
+    expected = _dense_ground_energy(hcore, eri, 2, rows)
+    original = spinless_helpers.generate_spinless_helpers
+    selections = []
+
+    def capture(*args, **kwargs):
+        helpers = original(*args, **kwargs)
+        selections.append(helpers._use_fused_moves)
+        return helpers
+
+    monkeypatch.setattr(spinless_helpers, "generate_spinless_helpers", capture)
+    supported = spinless_helpers.moves_available(
+        torch.empty(0, dtype=torch.int64, device=device), 5
+    )
+    default_backend = "torch" if device == "cuda" and not supported else "auto"
+    for backend, options, enabled in (
+        (default_backend, {}, False),
+        (default_backend, {"fused_moves": False}, False),
+        (default_backend, {"fused_moves": True}, supported),
+        ("torch", {"fused_moves": True}, False),
+    ):
+        selections.clear()
+        solver = make_torch_sci_solver(
+            device=device, dtype=torch.complex128, matvec_impl=backend, **options
+        )
+        state = solver([rows], hcore, eri, 5, 2)[0].states[0]
+        assert selections == [enabled]
+        assert abs(state.energy - expected) < 1e-9
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_parity_hint_reaches_flat_solver(mixed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep pair transfers and recover the unrestricted solve for mixed bases."""
+    from torch_sci_solver.torch_impl import spinless_helpers
+
+    labels = [1, 0, 1, 0, 0]
+    rows = np.asarray(cistring.make_strings(range(5), 2))
+    if not mixed:
+        rows = rows[[(int(row) & 5).bit_count() % 2 == 0 for row in rows]]
+    hcore, eri = _random_complex_hermitian_spinorbital_integrals(5, 41)
+    original = spinless_helpers.generate_spinless_helpers
+    selections = []
+
+    def capture(*args, **kwargs):
+        helpers = original(*args, **kwargs)
+        selections.append((helpers.parity_labels, helpers._verified_labels is not None))
+        return helpers
+
+    monkeypatch.setattr(spinless_helpers, "generate_spinless_helpers", capture)
+    solver = make_torch_sci_solver(device="cpu", dtype=torch.complex128, parity_labels=labels)
+    state = solver([rows], hcore, eri, 5, 2)[0].states[0]
+    assert selections == [(tuple(labels), not mixed)]
+    assert state.energy == pytest.approx(_dense_ground_energy(hcore, eri, 2, rows), abs=1e-9, rel=0)
+
+
+@pytest.mark.parametrize("device", DEVICE_PARAMS)
 def test_solver_call_dispatches_on_scalar_nelec(device: str) -> None:
     """A scalar nelec dispatches to the spinless path and matches the dense oracle."""
     nmo, n, seed = 5, 2, 42
