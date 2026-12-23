@@ -99,10 +99,15 @@ dice = ["qiskit-addon-dice-solver>=0.3.0"]
 # on Linux the system GCC suffices, while macOS sets
 # CXX=scripts/energy_solvers/clang_omp.sh (Apple clang, linked to torch's libomp; the
 # `fulqrum`/`all` pixi envs set it themselves). Built without isolation (see [tool.uv]) so
-# torch is installed first. Kept out of the base dependencies so a plain `uv sync` never
-# builds it; opt in with `uv sync --extra fulqrum`. The `<0.5` pin guards against API
-# changes in fulqrum's unreleased 0.5.
-fulqrum = ["fulqrum>=0.4.5,<0.5"]
+# torch is installed first.
+#
+# The extra is intentionally EMPTY for now: fulqrum 0.4.5 and 0.5.0 depend on
+# `orjson`, which has unfixed vulnerabilities, and import it unconditionally from
+# `fulqrum/utils/io.py`. Keeping the extra name means `sci-solvers[fulqrum]` and
+# `uv sync --extra fulqrum` still resolve; install a patched fulqrum (`meteorjson`
+# in its import and dependency metadata) manually as described in
+# docs/solvers/fulqrum.md. Restore the dependency once upstream releases the fix.
+fulqrum = []
 
 [build-system]
 requires = ["setuptools>=83.0.0", "wheel", "pybind11>=2.12"]

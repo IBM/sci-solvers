@@ -1,6 +1,8 @@
 name: CI
 
-# scripts/local_ci.sh runs these same steps locally; keep the two in sync.
+# scripts/local_ci.sh runs these same checks locally. CI additionally shards the tests
+# (core, torch a-g, torch multilimb, torch h-z rest) so each job finishes well within the
+# hosted-runner lifetime.
 
 on:
   push:
@@ -24,9 +26,39 @@ jobs:
         run: uvx ruff@0.17.3 format --check
 
   test:
+    name: test (${{ matrix.name }})
     runs-on: ubuntu-latest
     # A hung distributed test would otherwise block the job for GitHub's 6 h default.
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Test file names are split at g/h so every file is covered; keep new test
+          # files starting with a letter for this to hold. The split separates the
+          # distributed/gdb family (a-g) from the rest (h-z), and the multilimb family
+          # runs alone: its 70-orbital tests use ~3.6 GB each, so four xdist workers of
+          # them exceed the runner's memory.
+          - name: core
+            paths: "tests benchmark/tests"
+            workers: "auto"
+            dist: load
+            exclude: ""
+          - name: torch-a
+            paths: "packages/torch-sci-solver/tests/test_[a-g]*.py"
+            workers: "auto"
+            dist: loadscope
+            exclude: ""
+          - name: torch-multilimb
+            paths: "packages/torch-sci-solver/tests/test_*multilimb*.py"
+            workers: "2"
+            dist: loadscope
+            exclude: ""
+          - name: torch-b
+            paths: "packages/torch-sci-solver/tests/test_[h-z]*.py"
+            workers: "auto"
+            dist: loadscope
+            exclude: "multilimb"
     env:
       # Pin the interpreter to the tested one; uv otherwise picks the newest release.
       UV_PYTHON: "3.13"
@@ -36,14 +68,55 @@ jobs:
       MKL_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       NUMBA_NUM_THREADS: "1"
+      # glibc creates a malloc arena per thread; cap it so the multi-process test runs
+      # (xdist workers plus spawned gloo ranks) do not inflate RSS on the 16 GB runner.
+      MALLOC_ARENA_MAX: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+      - name: Runner resources
+        run: nproc && free -h && df -h /
       - name: Install
         run: uv sync --extra cpu --group benchmark
       - name: mypy
         run: uv run --extra cpu --group benchmark mypy
-      - name: Tests
-        run: uv run --extra cpu --group benchmark pytest -m "not slow" -n auto -v --durations=15
+      - name: Tests (${{ matrix.name }})
+        run: |
+          set -euo pipefail
+          read -r -a patterns <<< "${{ matrix.paths }}"
+          files=()
+          for pattern in "${patterns[@]}"; do
+            while IFS= read -r file; do
+              files+=("$file")
+            done < <(compgen -G "$pattern")
+          done
+          if [ -n "${{ matrix.exclude }}" ]; then
+            keep=()
+            for file in "${files[@]}"; do
+              case "$file" in
+                *"${{ matrix.exclude }}"*) ;;
+                *) keep+=("$file") ;;
+              esac
+            done
+            files=("${keep[@]}")
+          fi
+          uv run --extra cpu --group benchmark pytest -m "not slow" \
+            -n ${{ matrix.workers }} --dist ${{ matrix.dist }} -v --durations=15 \
+            "${files[@]}"
+
+  test-status:
+    # Branch protection requires a check named `test`; the shards above are named
+    # `test (<shard>)`, so this aggregator reports the single required context.
+    name: test
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check test shards
+        run: |
+          if [ "${{ needs.test.result }}" != "success" ]; then
+            echo "test shards: ${{ needs.test.result }}"
+            exit 1
+          fi

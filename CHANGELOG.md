@@ -44,6 +44,16 @@ First release on PyPI.
 - The source distribution now includes `kernels.cpp`; before, installing from it silently
   skipped the C++ kernel.
 
+### Security
+
+- The `fulqrum` extra is temporarily empty. fulqrum 0.4.5 and 0.5.0 depend on `orjson`,
+  which has unfixed vulnerabilities, and import it from `fulqrum/utils/io.py` at package
+  import. The extra keeps its name, so existing install commands still resolve, but it no
+  longer pulls `orjson`; install a patched fulqrum (replace `orjson` with `meteorjson`
+  in its import and dependency metadata) manually as described in
+  [`docs/solvers/fulqrum.md`](https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md).
+  Restore the dependency once upstream releases the fix.
+
 ### Upgrading from a git checkout or an older environment
 
 Older environments may have `torch-sci-solver` installed. It owns files that now belong to
