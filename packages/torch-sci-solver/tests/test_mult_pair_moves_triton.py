@@ -189,9 +189,9 @@ if moves._HAVE_TRITON:
         tl.store(output + planes, _plane_offset(total, planes))
 
 
-@pytest.mark.parametrize("total", [429_496_729, 429_496_730])
+@pytest.mark.parametrize("total", [1, 429_496_729, 429_496_730])
 def test_move_plane_offsets_are_int64(total: int) -> None:
-    """Cross the signed int32 limit without allocating the full output table."""
+    """Cover the specialized single move and int32 overflow without allocating the full table."""
     device = _device()
     offsets = torch.empty(8, dtype=torch.int64, device=device)
     _record_offsets[(1,)](offsets, total)
@@ -272,7 +272,10 @@ def test_discovery_matches_portable_moves(
     unique, source, target = _fixture(norb, device)
     original = moves._layout
 
-    def layout(n_orb: int, n_particles: int, excitation_order: int, n_dst: int) -> tuple:
+    def layout(
+        n_orb: int, n_particles: int, excitation_order: int, n_dst: int, *, allow_pairwise: bool
+    ) -> tuple:
+        assert allow_pairwise
         n_per, _, rows = original(n_orb, n_particles, excitation_order, n_dst)
         return n_per, pairwise, rows
 
@@ -313,7 +316,10 @@ def test_ordered_targets_skip_sort_and_keep_exact_move_order(
     assert moves._targets_are_sorted(unique[target])
     original = moves._layout
 
-    def layout(n_orb: int, particles: int, excitation_order: int, n_dst: int) -> tuple:
+    def layout(
+        n_orb: int, particles: int, excitation_order: int, n_dst: int, *, allow_pairwise: bool
+    ) -> tuple:
+        assert allow_pairwise
         n_per, _, rows = original(n_orb, particles, excitation_order, n_dst)
         return n_per, pairwise, rows
 
