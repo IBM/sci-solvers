@@ -105,3 +105,18 @@ jobs:
           uv run --extra cpu --group benchmark pytest -m "not slow" \
             -n ${{ matrix.workers }} --dist ${{ matrix.dist }} -v --durations=15 \
             "${files[@]}"
+
+  test-status:
+    # Branch protection requires a check named `test`; the shards above are named
+    # `test (<shard>)`, so this aggregator reports the single required context.
+    name: test
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check test shards
+        run: |
+          if [ "${{ needs.test.result }}" != "success" ]; then
+            echo "test shards: ${{ needs.test.result }}"
+            exit 1
+          fi
