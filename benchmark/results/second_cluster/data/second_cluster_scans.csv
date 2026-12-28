@@ -1,0 +1,13 @@
+role,molecule,solver,mode,last_pass,stop
+main,fe4s4,arpack,gpu,7000.0,int32
+main,fe4s4,lobpcg,gpu,15000.0,done
+main,fe4s4,torch_sci,gpu,8000.0,cuda-oom
+main,moebius,arpack,gpu,12000.0,int32
+main,moebius,lobpcg,gpu,15000.0,done
+main,moebius,torch_sci,gpu,15000.0,done
+main,fe4s4,arpack,batched,7000.0,int32
+main,fe4s4,lobpcg,batched,15000.0,done
+main,moebius,arpack,batched,7000.0,job-time-limit
+main,moebius,lobpcg,batched,12000.0,job-time-limit
+next-size,moebius,arpack,batched,8000.0,done
+next-size,moebius,lobpcg,batched,15000.0,done

@@ -33,8 +33,8 @@ repos:
           - id: check-yaml
           - id: check-added-large-files
             args: ["--maxkb=2000"]
-            # Shipped sample data (9 MB).
-            exclude: ^packages/torch-sci-solver/torch_sci_solver/data/benzoic_acid_182\.fcidump$
+            # Shipped sample data (9 MB) and the benchmark's per-run results (3.5 MB).
+            exclude: ^(packages/torch-sci-solver/torch_sci_solver/data/benzoic_acid_182\.fcidump|benchmark/results/data/runs\.csv)$
     - repo: https://github.com/astral-sh/ruff-pre-commit
       # Ruff version.
       rev: v0.17.3
