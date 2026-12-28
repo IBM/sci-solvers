@@ -126,6 +126,11 @@ peak memory, errors), `summary/summary.md` and `summary/per_molecule/<molecule>.
 Each per-run JSON also records the SHA-256 of its FCIDUMP and shots file, the full
 configuration, and the CPU, RAM and GPU of the machine.
 
+## Results
+
+[`results/`](results) holds the measurements of the benchmark reported in the paper and the
+scripts that rebuild its figures and tables from them.
+
 ## Layout
 
 This directory, `benchmark/`, holds the Python package `sci_solvers_benchmark` (its
@@ -146,5 +151,6 @@ benchmark/
   configs/solvers/         # the main solver configurations
   configs/kernels/         # kernel and Hamiltonian-backend comparison
   scripts/run_ladder.sh    # size ladder for one (molecule, configuration)
+  results/                 # measurements of the paper's benchmark, and the scripts that plot them
   tests/
 ```
