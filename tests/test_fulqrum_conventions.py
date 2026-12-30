@@ -7,7 +7,7 @@ integrals:
 
 * **Half-string (TPB) layout:** ``Subspace([alpha_strs, beta_strs])`` indexes the
   product as ``ib * n_a + ia`` (beta-major), so a vector maps to
-  ``vec.reshape(n_b, n_a).T``; duplicate strings are *not* removed.
+  ``vec.reshape(n_b, n_a).T``; duplicate strings are rejected.
 * **Signs:** fulqrum's basis differs from the PySCF spin-block one by one global
   sign, so no per-determinant fix is needed.
 * **Complex ERIs:** ``integrals_to_fq_fermionic_op`` reads a complex chemist ERI
@@ -108,11 +108,12 @@ def test_half_string_index_is_beta_major() -> None:
             assert sub.get_bitstring_index(_bits(b, NORB) + _bits(a, NORB)) == ib * len(strs_a) + ia
 
 
-def test_duplicate_strings_are_not_removed() -> None:
-    """fulqrum keeps duplicate half strings, so the adapter must deduplicate first."""
+def test_duplicate_strings_are_rejected() -> None:
+    """fulqrum rejects duplicate half strings, so the adapter checks uniqueness first."""
     strs_a, strs_b = _full_strs(NORB, NELEC)
     alpha = [_bits(strs_a[0], NORB), _bits(strs_a[0], NORB), _bits(strs_a[1], NORB)]
-    assert len(fq.Subspace([alpha, [_bits(strs_b[0], NORB)]])) == 3
+    with pytest.raises(ValueError, match="unique"):
+        fq.Subspace([alpha, [_bits(strs_b[0], NORB)]])
 
 
 def test_real_tpb_matches_eigen_problem() -> None:

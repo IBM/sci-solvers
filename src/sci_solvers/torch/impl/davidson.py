@@ -4,8 +4,9 @@ Almost a literal numpy → torch translation. Same algorithm, same
 restart structure, same SBD-traceable line numbers. The differences:
 
   - All vector storage is torch tensors on the integrals device.
-  - ``np.linalg.eigh`` → ``torch.linalg.eigh``, run **on-device**. The
-    subspace matrix is tiny (≤ davidson_block_size × davidson_block_size, e.g. 30×30) so
+  - ``np.linalg.eigh`` → ``torch.linalg.eigh``, run **on-device** (except on
+    MPS, where the tiny subspace matrix is diagonalized on the CPU; see
+    ``_eigh``). The subspace matrix is tiny (≤ davidson_block_size × davidson_block_size, e.g. 30×30) so
     cuSOLVER syevd is fast, and keeping it on the device avoids a
     host<->device round-trip (``.cpu()`` + ``.to(device)``) every inner
     iteration. That round-trip was a hard CUDA synchronization point that
@@ -372,6 +373,22 @@ def davidson_torch(
     return energies, vecs, info
 
 
+def _eigh(matrix: Tensor) -> Tuple[Tensor, Tensor]:
+    """``torch.linalg.eigh`` on ``matrix``, computed on the CPU for MPS.
+
+    The Davidson subspace matrix is tiny (at most ``davidson_block_size`` wide).
+    torch's MPS ``eigh`` has a larger residual than the CPU one (about 3e-5 vs
+    2e-6 for a 40 x 40 float32 matrix), which pushes the MPS Davidson residual
+    above its convergence floor even for converged vectors. MPS is a
+    single-device target, so the host round-trip has no multi-GPU
+    serialization cost.
+    """
+    if matrix.device.type == "mps":
+        energies, vectors = torch.linalg.eigh(matrix.cpu())
+        return energies.to(matrix.device), vectors.to(matrix.device)
+    return torch.linalg.eigh(matrix)
+
+
 def _orthonormal_span(columns: Tensor) -> Tensor:
     """An orthonormal basis of the span of the ``(N, k)`` ``columns``.
 
@@ -563,7 +580,7 @@ def _davidson_single(
         # Since the whole space fits in one block anyway, we skip the Krylov loop
         # and diagonalize directly.
         H_dense = torch.stack([matvec(e) for e in torch.eye(N, dtype=dtype, device=device)], dim=1)
-        E, U = torch.linalg.eigh(H_dense)
+        E, U = _eigh(H_dense)
         W_cur = U[:, 0]
         n_matvecs = N
         if project_fn is not None:
@@ -706,7 +723,7 @@ def _davidson_single(
             # returned eigenvector is sign-invariant (energy = E[0]; ⟨S²⟩ and
             # occupancies are quadratic in ψ).
             U_sub = H_proj[: ib + 1, : ib + 1]
-            E, U = torch.linalg.eigh(U_sub)
+            E, U = _eigh(U_sub)
 
             # Ritz vector for lowest eigenvalue: W_new = Σ_kb U[kb, 0] * C[kb]
             # Use matmul (cuBLAS GEMV) to avoid the (ib+1, N) broadcast temporary
@@ -1059,14 +1076,14 @@ def _davidson_multi(
             projector = torch.stack(
                 [project_fn(e) for e in torch.eye(N, dtype=dtype, device=device)], dim=1
             )
-            p_values, p_vectors = torch.linalg.eigh(projector)
+            p_values, p_vectors = _eigh(projector)
             basis = p_vectors[:, p_values > 0.5]  # (N, projected_dimension)
             if n_roots > basis.shape[1]:
                 raise ValueError(
                     f"n_roots ({n_roots}) exceeds the projected CI dimension ({basis.shape[1]})."
                 )
             H_dense = basis.conj().T @ H_dense @ basis
-        E_all, U_all = torch.linalg.eigh(H_dense)
+        E_all, U_all = _eigh(H_dense)
         if basis is not None:
             U_all = basis @ U_all
         n_avail = n_roots
