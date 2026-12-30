@@ -343,12 +343,9 @@ class GeneralAlgebraSolverBase(EnergyCalculatorBase):
                 device = "cpu"
             if importlib.util.find_spec("fulqrum") is None:
                 raise ImportError(
-                    "hamiltonian_backend='fulqrum' needs the optional fulqrum package. The "
-                    "`fulqrum` extra is temporarily empty because fulqrum 0.4.5 and 0.5.0 "
-                    "depend on orjson, which has unfixed security vulnerabilities. Install a "
-                    "patched fulqrum manually: replace orjson with meteorjson in "
-                    "fulqrum/utils/io.py and in its dependency metadata (requirements.txt on "
-                    "0.4.x/0.5.x, pyproject.toml on main), then retry. See "
+                    "hamiltonian_backend='fulqrum' needs the optional fulqrum package. In a "
+                    "clone of sci-solvers, install it with `uv sync --extra fulqrum`; "
+                    "otherwise install the fulqrum revision pinned in pyproject.toml. See "
                     "https://github.com/IBM/sci-solvers/blob/main/docs/solvers/fulqrum.md."
                 )
         from sci_solvers.fulqrum_ci_problem import FULQRUM_MODES

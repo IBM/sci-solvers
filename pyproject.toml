@@ -99,15 +99,16 @@ dice = ["qiskit-addon-dice-solver>=0.3.0"]
 # on Linux the system GCC suffices, while macOS sets
 # CXX=scripts/energy_solvers/clang_omp.sh (Apple clang, linked to torch's libomp; the
 # `fulqrum`/`all` pixi envs set it themselves). Built without isolation (see [tool.uv]) so
-# torch is installed first.
+# torch is installed first. Kept out of the base dependencies so a plain `uv sync` never
+# builds it; opt in with `uv sync --extra fulqrum`.
 #
-# The extra is intentionally EMPTY for now: fulqrum 0.4.5 and 0.5.0 depend on
-# `orjson`, which has unfixed vulnerabilities, and import it unconditionally from
-# `fulqrum/utils/io.py`. Keeping the extra name means `sci-solvers[fulqrum]` and
-# `uv sync --extra fulqrum` still resolve; install a patched fulqrum (`meteorjson`
-# in its import and dependency metadata) manually as described in
-# docs/solvers/fulqrum.md. Restore the dependency once upstream releases the fix.
-fulqrum = []
+# The released fulqrum versions (0.4.5, 0.5.0 and 1.0.0rc1) depend on `orjson` and
+# import it unconditionally from `fulqrum/utils/io.py`; the switch to `meteorjson` is on
+# upstream main but not in a release yet. In a clone, `[tool.uv.sources]` pins the commit
+# that contains it; outside a clone install that revision yourself (see
+# docs/solvers/fulqrum.md). Drop the pin once a release includes the fix. `cython` is in
+# the extra because fulqrum's non-isolated build needs it in the environment first.
+fulqrum = ["fulqrum>=1.0.0rc1", "cython>=3.0.5"]
 
 [build-system]
 requires = ["setuptools>=83.0.0", "wheel", "pybind11>=2.12"]
@@ -189,6 +190,9 @@ requires-dist = ["numpy>=1.19", "petsc4py>=3.26,<3.27"]
 # #111), which no release contains yet (latest is 0.3.0), and
 # sci_solvers.energy_solvers._dice_compat patches two private upstream functions.
 qiskit-addon-dice-solver = { git = "https://github.com/Qiskit/qiskit-addon-dice-solver", rev = "58c45f4106396914ce496c09e21dcb2be073dc34" }
+# Upstream main, pinned to the exact commit that replaced `orjson` with `meteorjson` in
+# its import and dependency metadata; no release contains that change yet.
+fulqrum = { git = "https://github.com/Qiskit/qiskit-fulqrum", rev = "9130976462236aaeadcebd30a3c5c66f8005985f" }
 sci-solvers-benchmark = { workspace = true }
 # The benchmark member depends on this root package, which uv resolves from the workspace.
 sci-solvers = { workspace = true }
@@ -399,6 +403,18 @@ sci-solvers-benchmark = { path = "benchmark", editable = true }
 qiskit-addon-dice-solver = { git = "https://github.com/Qiskit/qiskit-addon-dice-solver", rev = "58c45f4106396914ce496c09e21dcb2be073dc34" }
 # Security floor: setuptools < 83 has a MANIFEST.in Unicode-normalization advisory.
 setuptools = ">=83.0.0"
+
+# Like [tool.uv.sources]: pixi ignores that table, so pin fulqrum's fixed revision here
+# for the feature built from the `fulqrum` extra.
+[tool.pixi.feature.fulqrum.pypi-dependencies]
+fulqrum = { git = "https://github.com/Qiskit/qiskit-fulqrum", rev = "9130976462236aaeadcebd30a3c5c66f8005985f" }
+
+# fulqrum's non-isolated build needs its build requirements in the conda environment,
+# which pixi uses while resolving the git source's metadata.
+[tool.pixi.feature.fulqrum.dependencies]
+numpy = ">=2.0"
+cython = ">=3.0.5"
+setuptools = ">=77"
 
 # Like [tool.uv] no-build-isolation-package: fulqrum builds in the env, after torch.
 [tool.pixi.pypi-options]

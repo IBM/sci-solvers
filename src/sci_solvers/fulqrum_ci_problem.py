@@ -1,6 +1,6 @@
 """Selected-CI problems whose projected Hamiltonian is built by fulqrum.
 
-`fulqrum <https://github.com/qiskit-community/fulqrum>`_ (IBM, optional ``fulqrum``
+`fulqrum <https://github.com/Qiskit/qiskit-fulqrum>`_ (IBM, optional ``fulqrum``
 extra) builds the projection of a Hamiltonian onto a set of bitstrings as a CSR
 matrix, much faster than the torch Slater-Condon kernel behind
 :class:`~sci_solvers.eigen_problem.EigenProblem`. This module wraps that matrix as a
